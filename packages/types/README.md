@@ -59,6 +59,68 @@ emits the latest version, and consumers must continue to decode older versions.
 - Parser fixtures under the contract test suite cover both `_v1` and `_v2`
   symbols for payment, refund, and admin events.
 
+## API and contract compatibility policy
+
+This section is the single source of truth for how the public HTTP API, the
+shared TypeScript types in this package, and the Soroban contract interface
+(events, functions, error codes) may change. It reflects the current
+implementation; where behavior differs by environment, that is called out
+explicitly.
+
+### What counts as a public contract
+
+- **HTTP API** — request/response shapes, status codes, and error envelopes
+  exposed by the backend service.
+- **Shared types** — exported types and generated bindings in `@refund/types`.
+- **Contract interface** — public contract functions, emitted event symbols and
+  payloads, and numeric error codes.
+
+Anything not listed above (internal modules, unexported helpers, log formats)
+may change without notice.
+
+### Compatibility rules
+
+- **Additive by default.** New optional fields, new endpoints, new event
+  versions, and new error codes may be added in a minor release. Existing
+  fields are never removed, renamed, or reordered within a major version.
+- **Breaking changes require a major version.** Removing/renaming a field,
+  changing a field's type or meaning, tightening validation, or changing an
+  error code's numeric value is breaking and must ship behind a new major
+  version (or a new `_v<N>` event symbol for contract events).
+- **Error codes are append-only.** Numeric codes are never reused or
+  renumbered; retired codes stay reserved.
+- **Auth requirements are part of the contract.** Adding `require_auth()` to a
+  previously unauthenticated function is a breaking change for callers and must
+  be documented in the changelog and reflected in regenerated bindings.
+
+### Deprecation and rollout
+
+1. **Announce** — document the deprecated field/function/event in this README
+   and the changelog, naming the replacement and the target removal version.
+2. **Support both** — keep the old and new shapes working simultaneously for at
+   least one minor release. For events, emit the new `_v<N>` symbol while
+   consumers continue to decode older versions.
+3. **Remove** — remove the deprecated surface only in the next major version,
+   after the support window has elapsed.
+
+Rollout for contract changes: regenerate bindings from the compiled WASM,
+commit them alongside the contract change, and let the ABI compatibility checks
+(below) gate the release. Rollout for HTTP changes: deploy the additive change
+first, then update clients; never require clients to upgrade before the server
+accepts the new shape.
+
+### Environment-specific behavior
+
+- **Local / test** — the backend may run against a local Soroban network and
+  stub auth; auth failures surface as contract errors rather than HTTP 401.
+- **Staging / production** — `get_refund_balance` and withdrawal functions
+  enforce `require_auth()`; callers must supply a valid authorization entry or
+  receive an auth error. Error envelopes never include credentials, signing
+  material, or private payloads.
+- **Assumptions for integrators** — clients must tolerate unknown extra fields
+  in responses and event payloads, and must not depend on field ordering in
+  serialized payloads.
+
 ## Regenerating bindings
 
 After contract changes, regenerate the TypeScript bindings so the client
