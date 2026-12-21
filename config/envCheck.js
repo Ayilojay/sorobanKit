@@ -31,6 +31,79 @@ const PRODUCTION_DB_PATTERNS = [
   /\.herokuapp\.com/i,
 ];
 
+// Per-service container log retention limits. Each service may override the
+// defaults via LOG_MAX_SIZE_<SERVICE> / LOG_MAX_FILE_<SERVICE> (e.g.
+// LOG_MAX_SIZE_API=20m, LOG_MAX_FILE_API=5). Values are validated so unsafe
+// or unbounded configurations fail visibly instead of silently falling back.
+const LOG_RETENTION_DEFAULTS = {
+  maxSize: '10m',
+  maxFile: 3,
+};
+
+const LOG_RETENTION_SERVICES = ['api', 'worker', 'postgres', 'redis'];
+
+// Docker's json-file driver accepts a size with a unit suffix (k, m, g).
+const LOG_MAX_SIZE_PATTERN = /^\d+[kmg]$/i;
+const MAX_LOG_MAX_FILE = 100;
+
+function parseLogMaxSize(value) {
+  if (value === undefined || value === null) return null;
+  const normalized = String(value).trim().toLowerCase();
+  if (!LOG_MAX_SIZE_PATTERN.test(normalized)) return null;
+  const amount = Number.parseInt(normalized, 10);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  return normalized;
+}
+
+function parseLogMaxFile(value) {
+  if (value === undefined || value === null) return null;
+  const normalized = String(value).trim();
+  if (!/^\d+$/.test(normalized)) return null;
+  const amount = Number.parseInt(normalized, 10);
+  if (!Number.isFinite(amount) || amount < 1 || amount > MAX_LOG_MAX_FILE) return null;
+  return amount;
+}
+
+function checkLogRetention(env = {}) {
+  const errors = [];
+  const services = {};
+
+  for (const service of LOG_RETENTION_SERVICES) {
+    const upper = service.toUpperCase();
+    const sizeVar = `LOG_MAX_SIZE_${upper}`;
+    const fileVar = `LOG_MAX_FILE_${upper}`;
+
+    let maxSize = LOG_RETENTION_DEFAULTS.maxSize;
+    if (env[sizeVar] !== undefined && String(env[sizeVar]).trim() !== '') {
+      const parsed = parseLogMaxSize(env[sizeVar]);
+      if (parsed === null) {
+        errors.push(
+          `Invalid ${sizeVar}="${env[sizeVar]}". Expected a positive size with a unit suffix ` +
+            '(e.g. "10m", "500k", "1g"). Unbounded container logs are not allowed.'
+        );
+      } else {
+        maxSize = parsed;
+      }
+    }
+
+    let maxFile = LOG_RETENTION_DEFAULTS.maxFile;
+    if (env[fileVar] !== undefined && String(env[fileVar]).trim() !== '') {
+      const parsed = parseLogMaxFile(env[fileVar]);
+      if (parsed === null) {
+        errors.push(
+          `Invalid ${fileVar}="${env[fileVar]}". Expected an integer between 1 and ${MAX_LOG_MAX_FILE}.`
+        );
+      } else {
+        maxFile = parsed;
+      }
+    }
+
+    services[service] = { maxSize, maxFile };
+  }
+
+  return { errors, services };
+}
+
 function parseMajor(version) {
   if (version === undefined || version === null) return null;
   const match = String(version).trim().match(/^v?(\d+)/);
@@ -140,6 +213,9 @@ function checkEnv(env = process.env, options = {}) {
     errors.push(...checkNotProduction(env));
   }
 
+  const logRetention = checkLogRetention(env);
+  errors.push(...logRetention.errors);
+
   const redisUrl = env.REDIS_URL && String(env.REDIS_URL).trim();
   if (!redisUrl) {
     const enabledFeatures = REDIS_DEPENDENT_FLAGS.filter((flag) => isEnabled(env[flag]));
@@ -152,7 +228,7 @@ function checkEnv(env = process.env, options = {}) {
     }
   }
 
-  return { errors, warnings };
+  return { errors, warnings, logRetention: logRetention.services };
 }
 
 function validateEnv(env = process.env, logger = console, options = {}) {
@@ -181,8 +257,14 @@ module.exports = {
   validateEnv,
   checkToolVersions,
   checkNotProduction,
+  checkLogRetention,
+  parseLogMaxSize,
+  parseLogMaxFile,
   REQUIRED_VARS,
   REDIS_DEPENDENT_FLAGS,
+  LOG_RETENTION_DEFAULTS,
+  LOG_RETENTION_SERVICES,
+  MAX_LOG_MAX_FILE,
   MIN_NODE_MAJOR,
   MIN_POSTGRES_MAJOR,
   MIN_REDIS_MAJOR,
