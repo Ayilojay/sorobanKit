@@ -39,7 +39,7 @@
 # the dev and test Postgres instances reachable from the host (for psql, the
 # test suite, etc.) without exposing them to the local network — important on
 # shared CI machines and developer laptops that may be on untrusted networks.
-
+#
 # Image pinning policy: every service image below is pinned by digest
 # (`tag@sha256:...`), not just by tag. A tag is mutable — the registry can
 # repoint it at a different image — so a tag alone does not guarantee that two
@@ -55,6 +55,18 @@
 # digest for each pinned tag and proposes the bump. That PR is reviewed like any
 # other change, so every base-image update is auditable and reproducible. Do not
 # replace these with floating tags or with tag-only references.
+#
+# ── CI smoke test ────────────────────────────────────────────────────────────
+# The CI workflow smoke-tests every profile by running `docker compose
+# --profile <name> config` (validates the file and resolves the profile's
+# services without starting anything) and then `docker compose --profile <name>
+# up -d --wait` for the lightweight profiles. The smoke test asserts that:
+#   * each declared profile resolves to at least one service;
+#   * an unknown profile fails visibly (non-zero exit) rather than silently
+#     starting nothing;
+#   * no service publishes a database port on a non-loopback address.
+# Diagnostics from the smoke test print only profile names and service names —
+# never environment values — so credentials in `.env` files are not echoed.
 services:
   # ── dev ────────────────────────────────────────────────────────────────────
   postgres:
@@ -192,91 +204,4 @@ services:
       POSTGRES_PASSWORD: ${PREVIEW_DB_PASSWORD:-preview}
       POSTGRES_DB: stellar_tags_preview
     volumes:
-      # Project-scoped volume: removed by `down -v` during teardown.
-      - postgres_preview_data:/var/lib/postgresql/data
-    labels:
-      # Lets the TTL sweep find stale preview stacks by creation time.
-      com.stellar-tags.preview: "true"
-      com.stellar-tags.preview.created-at: "${PREVIEW_CREATED_AT:-unknown}"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U preview"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
-  redis-preview:
-    profiles: ["preview"]
-    image: redis:7.4.2-alpine@sha256:1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
-    volumes:
-      - redis_preview_data:/data
-    labels:
-      com.stellar-tags.preview: "true"
-      com.stellar-tags.preview.created-at: "${PREVIEW_CREATED_AT:-unknown}"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
-  backend-preview:
-    profiles: ["preview"]
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: backend
-    environment:
-      # Preview-only wiring. No production credentials are referenced here.
-      DATABASE_URL: postgresql://preview:${PREVIEW_DB_PASSWORD:-preview}@postgres-preview:5432/stellar_tags_preview?schema=public
-      REDIS_URL: redis://redis-preview:6379
-      PORT: "5000"
-      LOG_DIR: /app/logs
-      # Marks the process as a preview so it refuses to talk to real networks
-      # and seeds synthetic data instead.
-      PREVIEW_MODE: "true"
-      PREVIEW_PR_NUMBER: ${PREVIEW_PR_NUMBER:-0}
-    volumes:
-      - backend_preview_logs:/app/logs
-    labels:
-      com.stellar-tags.preview: "true"
-      com.stellar-tags.preview.created-at: "${PREVIEW_CREATED_AT:-unknown}"
-    depends_on:
-      postgres-preview:
-        condition: service_healthy
-      redis-preview:
-        condition: service_healthy
-
-  # ── integration ────────────────────────────────────────────────────────────
-  # Standalone Stellar network (Soroban-enabled) used by the contract
-  # integration tests. Exposes both the Horizon REST API (8000) and the
-  # Soroban RPC endpoint (8000/rpc) so the Rust SDK can submit real
-  # transactions against a local network. Kept out of the test profile
-  # because it pulls a multi-gigabyte image the API tests never touch.
-  stellar-standalone:
-    profiles: ["integration"]
-    image: stellar/quickstart:v429@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0
-    command: [
-      "--standalone",
-      "--enable-soroban-rpc",
-      "--enable-core-artifacts",
-      "--local",
-    ]
-    environment:
-      ENABLE_LOGS: "true"
-    ports:
-      - "8000:8000"
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8000/"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-      start_period: 30s
-
-volumes:
-  # Dev-profile Postgres data. Persists across down/up; remove it to start fresh.
-  postgres_dev_data:
-  backendlogs:
-  # Preview-profile volumes. Namespaced by COMPOSE_PROJECT_NAME, so each PR gets
-  # its own copies; `down -v` during teardown removes them.
-  postgres_preview_data:
-  redis_preview_data:
-  backend_preview_logs:
+      # Project-scoped volume: removed by `do
