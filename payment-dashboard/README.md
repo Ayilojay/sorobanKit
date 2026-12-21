@@ -5,7 +5,7 @@ This template provides a minimal setup to get React working in Vite with HMR and
 Currently, two official plugins are available:
 
 - [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
 
 ## React Compiler
 
@@ -81,6 +81,15 @@ Users can choose how the dashboard summary is laid out. The choice is a display-
 - **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
 - **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
 
+## Support reference on unexpected API errors
+
+When an API request fails unexpectedly (for example a 5xx response, a network failure, or a malformed/unparseable response), the dashboard surfaces a **support reference** alongside the error message so users can quote it when contacting support.
+
+- **What is shown**: the error notification includes a short, opaque support reference (a correlation/request id). The reference is displayed only for unexpected errors; expected, user-actionable errors (such as validation failures or a recipient that cannot be resolved) keep their existing messages and do not show a reference.
+- **Where it comes from**: the reference is taken from the API response's correlation/request id header when present, and otherwise generated client-side for the failed request. It is derived from the existing API error handling path — the dashboard does not introduce a second error source of truth.
+- **Safe and actionable**: the reference is an opaque identifier only. Error messages and references never include credentials, signing material, private payloads, or sensitive account data.
+- **Preserved behavior**: expected errors, account changes, network changes, and slow or failed requests keep their existing handling; the reference is additive and does not change retry, recovery, or cancellation behavior.
+
 Validation:
 
 ```bash
@@ -91,25 +100,6 @@ npm run build
 
 ## Sticky payment summary on long mobile forms
 
-Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
+Long payment forms keep a compact payment summary visible while
 
-- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
-- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
-- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
-- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
-- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
-
-Validation:
-
-```bash
-npm run test -- --run src/payment
-npm run lint
-npm run build
-```
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and 
-
-/* … truncated 1214 chars — edit only what you need near the top … */
+/* … truncated 1962 chars — edit only what you need near the top … */
