@@ -74,20 +74,18 @@ On narrow (mobile) viewports the payment review surface switches to a one-handed
 - **Failure handling**: errors shown in the one-handed bar follow the same rules as the rest of the review — actionable, and never including credentials, signing material, or private payloads.
 - **Assumption for clients and operators**: the one-handed layout is a presentation-only change driven by viewport width; it does not alter the payment draft, simulation, or signing contract, and desktop behavior is unchanged.
 
+## Active history filters as removable chips
+
+The payment history view renders each active filter as a removable chip so users can see and clear the filters currently applied to the history query.
+
+- **Single source of truth**: chips are derived from the same filter state used to build the history query — the dashboard does not keep a separate list of active filters.
+- **Removal**: each chip has a clear/remove control that updates the existing filter state and refreshes the history results, resetting pagination to the first page.
+- **Boundary cases**: when no filters are active, no chips are rendered. Multiple active filters each render their own chip. Removing the last active filter returns the history to its unfiltered state without breaking pagination or the empty-state view.
+- **Invalid or stale values**: filter values that no longer match a known option are still shown as chips so they can be removed, and are never silently applied to the query.
+- **Assumption for clients and operators**: this is a presentation-only change over the existing history filter state; it does not alter the history query contract.
+
 ## Resuming pending payments after reload
 
-If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
+If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitt
 
-- **Versioned reference only**: the dashboard persists only a small, versioned operation reference (an operation id plus a schema version) — never the full payment payload, amounts, or signing material.
-- **Bound to account and network**: the persisted reference is stored together with the account and network it was created for. On reload it is only resumed when the currently connected account and network match; otherwise it is discarded.
-- **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
-- **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
-
-## App submission vs. network confirmation
-
-The dashboard distinguishes two separate stages of a payment so users never mistake a local submission for on-chain finality.
-
-- **App submission**: once the user signs and the dashboard hands the transaction to the network/provider, the payment enters the *submitted* state. This only means the app has accepted and broadcast the request — it is **not** proof that the payment has been confirmed.
-- **Network confirmation**: the payment is only shown as *confirmed* after the network reports it as included/finalized. Until then the UI keeps the payment in a pending/confirming state and never labels it as complete.
-- **Single source of truth**: both states are derived from the same operation reference and server-side status lookup used for resuming pending payments — the dashboard does not track a separate confirmation state locally.
-- **Boundary and failure handling**: if the status lookup fails or times out, the payment remains *submitted / confirming* with an actionable retry option rather than being marked confirmed or failed. A submission error is reported a
+/* … truncated 1949 chars — edit only what you need near the top … */
