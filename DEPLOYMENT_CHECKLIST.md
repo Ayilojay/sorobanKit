@@ -57,6 +57,31 @@ services:
 - [ ] Retention changes preserve existing service behavior; no unrelated
       service configuration is altered.
 
+### Deployment environment validation
+
+Before any rollout, validate the deployment environment variables using the
+shared checker in `config/envCheck.js` (the single source of truth for
+required variables and their validation rules). Do not duplicate the list of
+required variables elsewhere.
+
+- [ ] Run the environment check against the target environment before
+      rollout (e.g. `npm run env:check` or the equivalent CI step) and confirm
+      it exits `0` on a valid environment.
+- [ ] Every required deployment variable is present and non-empty; missing
+      variables fail fast with a clear message naming the variable.
+- [ ] Variables with format or range constraints (e.g. URLs, ports, enum
+      values) are validated; invalid values fail with an actionable message
+      describing the expected format.
+- [ ] Unsafe conditions (e.g. production profile with debug mode enabled or
+      placeholder/default credentials) fail visibly rather than proceeding.
+- [ ] Error and diagnostic output names the offending variable and the
+      reason, but never echoes the variable's value — credentials, signing
+      material, tokens, and production secrets must not appear in logs or CI
+      output.
+- [ ] When a new required deployment variable is introduced, add it to
+      `config/envCheck.js` and document it here with its purpose and a safe
+      default where one exists.
+
 ### Boundary and failure cases
 
 - [ ] Invalid or missing required environment variables fail fast with a
@@ -81,3 +106,6 @@ services:
   update this checklist when profiles are added or renamed.
 - Log retention limits apply to the `json-file` driver; if a service switches
   to another driver, document its equivalent retention options here.
+- Deployment environment validation relies on `config/envCheck.js` as the
+  single source of truth; operators should update that module rather than
+  maintaining a parallel list of required variables.

@@ -6,7 +6,8 @@
   "scripts": {
     "test": "node --test tests/*.test.js",
     "test:logs": "node --test tests/log-retention.test.js",
-    "validate:compose": "node scripts/validate-compose-log-retention.js"
+    "validate:compose": "node scripts/validate-compose-log-retention.js",
+    "validate:env": "node config/envCheck.js"
   },
   "engines": {
     "node": ">=18"

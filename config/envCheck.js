@@ -46,6 +46,14 @@ const LOG_RETENTION_SERVICES = ['api', 'worker', 'postgres', 'redis'];
 const LOG_MAX_SIZE_PATTERN = /^\d+[kmg]$/i;
 const MAX_LOG_MAX_FILE = 100;
 
+// Deployment rollout validation. These checks run before a rollout so unsafe
+// or incomplete deployment configuration fails visibly instead of surfacing
+// as a runtime outage. Error messages never echo secret values.
+const VALID_STELLAR_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'standalone'];
+const MIN_JWT_SECRET_LENGTH = 32;
+const PLACEHOLDER_SECRET_PATTERN = /^(changeme|change-me|secret|password|default|example|test|todo|xxx+)$/i;
+const VALID_DATABASE_PROTOCOLS = ['postgres:', 'postgresql:'];
+
 function parseLogMaxSize(value) {
   if (value === undefined || value === null) return null;
   const normalized = String(value).trim().toLowerCase();
@@ -195,6 +203,96 @@ function isEnabled(value) {
   return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
 }
 
+/**
+ * Validate deployment environment variables before a rollout.
+ *
+ * Returns actionable errors for missing or malformed values and unsafe
+ * combinations. Secret values (JWT_SECRET, credentials embedded in URLs) are
+ * never included in error messages.
+ */
+function checkDeploymentEnv(env = {}) {
+  const errors = [];
+
+  for (const name of REQUIRED_VARS) {
+    if (!env[name] || String(env[name]).trim() === '') {
+      errors.push(`Missing required environment variable: ${name}`);
+    }
+  }
+
+  const jwtSecret = env.JWT_SECRET && String(env.JWT_SECRET).trim();
+  if (jwtSecret) {
+    if (jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
+      errors.push(
+        `JWT_SECRET is too short (${jwtSecret.length} chars). ` +
+          `Use a random secret of at least ${MIN_JWT_SECRET_LENGTH} characters.`
+      );
+    } else if (PLACEHOLDER_SECRET_PATTERN.test(jwtSecret)) {
+      errors.push(
+        'JWT_SECRET appears to be a placeholder value. ' +
+          'Generate a unique random secret before rolling out.'
+      );
+    }
+  }
+
+  const stellarNetwork = env.STELLAR_NETWORK && String(env.STELLAR_NETWORK).trim().toLowerCase();
+  if (stellarNetwork && !VALID_STELLAR_NETWORKS.includes(stellarNetwork)) {
+    errors.push(
+      `Invalid STELLAR_NETWORK="${env.STELLAR_NETWORK}". ` +
+        `Expected one of: ${VALID_STELLAR_NETWORKS.join(', ')}.`
+    );
+  }
+
+  const databaseUrl = env.DATABASE_URL && String(env.DATABASE_URL).trim();
+  if (databaseUrl) {
+    let parsed = null;
+    try {
+      parsed = new URL(databaseUrl);
+    } catch (err) {
+      parsed = null;
+    }
+    if (!parsed || !VALID_DATABASE_PROTOCOLS.includes(parsed.protocol)) {
+      errors.push(
+        'DATABASE_URL is not a valid Postgres connection string. ' +
+          'Expected a URL starting with postgres:// or postgresql://.'
+      );
+    }
+  }
+
+  const redisUrl = env.REDIS_URL && String(env.REDIS_URL).trim();
+  if (redisUrl) {
+    let parsed = null;
+    try {
+      parsed = new URL(redisUrl);
+    } catch (err) {
+      parsed = null;
+    }
+    if (!parsed || (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:')) {
+      errors.push(
+        'REDIS_URL is not a valid Redis connection string. ' +
+          'Expected a URL starting with redis:// or rediss://.'
+      );
+    }
+  }
+
+  const nodeEnv = env.NODE_ENV && String(env.NODE_ENV).trim().toLowerCase();
+  if (nodeEnv === 'production') {
+    if (stellarNetwork && stellarNetwork !== 'mainnet') {
+      errors.push(
+        `NODE_ENV=production requires STELLAR_NETWORK=mainnet (got "${env.STELLAR_NETWORK}").`
+      );
+    }
+    if (!redisUrl) {
+      errors.push(
+        'NODE_ENV=production requires REDIS_URL to be set for rate limiting and idempotency.'
+      );
+    }
+  }
+
+  errors.push(...checkLogRetention(env).errors);
+
+  return { errors };
+}
+
 function checkEnv(env = process.env, options = {}) {
   const errors = [];
   const warnings = [];
@@ -211,6 +309,10 @@ function checkEnv(env = process.env, options = {}) {
 
   if (options.checkProduction) {
     errors.push(...checkNotProduction(env));
+  }
+
+  if (options.checkDeployment) {
+    errors.push(...checkDeploymentEnv(env).errors);
   }
 
   const logRetention = checkLogRetention(env);
@@ -246,28 +348,20 @@ function validateEnv(env = process.env, logger = console, options = {}) {
         logger.error(`[env] ${error}`);
       }
     }
-    throw new Error(`Invalid environment configuration:\n${errors.join('\n')}`);
+    const err = new Error(`Environment validation failed:\n- ${errors.join('\n- ')}`);
+    err.errors = errors;
+    throw err;
   }
 
-  return true;
+  return { warnings };
 }
 
 module.exports = {
+  REQUIRED_VARS,
   checkEnv,
-  validateEnv,
+  checkDeploymentEnv,
+  checkLogRetention,
   checkToolVersions,
   checkNotProduction,
-  checkLogRetention,
-  parseLogMaxSize,
-  parseLogMaxFile,
-  REQUIRED_VARS,
-  REDIS_DEPENDENT_FLAGS,
-  LOG_RETENTION_DEFAULTS,
-  LOG_RETENTION_SERVICES,
-  MAX_LOG_MAX_FILE,
-  MIN_NODE_MAJOR,
-  MIN_POSTGRES_MAJOR,
-  MIN_REDIS_MAJOR,
-  MIN_DOCKER_MAJOR,
-  PRODUCTION_DB_PATTERNS,
+  validateEnv,
 };
