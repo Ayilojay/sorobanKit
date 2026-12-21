@@ -255,6 +255,96 @@ const webhookDlqOldestAge = new client.Gauge({
   help: 'Age in seconds of the oldest webhook event in the dead-letter queue (0 when empty)',
 });
 
+// --- Outbox retry metrics -------------------------------------------------
+// These back the operational dashboard and alerts for the transactional
+// outbox. Retries are bounded per event by the outbox worker; once an event
+// exhausts its retry budget it is parked as dead-lettered so an operator can
+// inspect and replay it. All label values are bounded enums (event type and
+// outcome) — event ids, payloads and recipient data must never be labels.
+
+// Counter: outbox delivery attempts by event type and outcome. `outcome` is a
+// fixed enum: success | retry | dead_letter | skipped.
+const outboxDeliveryAttemptsTotal = new client.Counter({
+  name: 'stellar_tags_outbox_delivery_attempts_total',
+  help: 'Outbox delivery attempts by event type and outcome',
+  labelNames: ['event_type', 'outcome'],
+});
+
+// Counter: outbox events that exhausted their retry budget and were parked as
+// dead-lettered, by event type. Kept separate from the attempts counter so
+// alerting can fire on terminal failures without summing outcomes.
+const outboxDeadLetteredTotal = new client.Counter({
+  name: 'stellar_tags_outbox_dead_lettered_total',
+  help: 'Outbox events that exhausted their retry budget and were dead-lettered, by event type',
+  labelNames: ['event_type'],
+});
+
+// Gauge: number of outbox events currently parked in the dead-letter state.
+// Updated by the outbox worker after each sweep; reported as 0 when empty.
+const outboxDeadLetteredEvents = new client.Gauge({
+  name: 'stellar_tags_outbox_dead_lettered_events',
+  help: 'Outbox events currently parked as dead-lettered (0 when empty)',
+});
+
+// Gauge: age in seconds of the oldest dead-lettered outbox event, clamped to 0
+// when the dead-letter set is empty so dashboards show a flat line.
+const outboxDeadLetteredOldestAge = new client.Gauge({
+  name: 'stellar_tags_outbox_dead_lettered_oldest_age_seconds',
+  help: 'Age in seconds of the oldest dead-lettered outbox event (0 when empty)',
+});
+
+const OUTBOX_OUTCOMES = Object.freeze({
+  success: 'success',
+  retry: 'retry',
+  dead_letter: 'dead_letter',
+  skipped: 'skipped',
+});
+
+/**
+ * Records one outbox delivery attempt. Unknown outcomes are collapsed to
+ * 'unknown' and a missing event type to 'unknown' so a bad caller cannot
+ * create unbounded label cardinality.
+ * @param {object} params
+ * @param {string} params.eventType - bounded outbox event type enum
+ * @param {string} params.outcome - success | retry | dead_letter | skipped
+ */
+function recordOutboxDeliveryAttempt({ eventType, outcome } = {}) {
+  const outcomeLabel = Object.prototype.hasOwnProperty.call(OUTBOX_OUTCOMES, outcome)
+    ? OUTBOX_OUTCOMES[outcome]
+    : 'unknown';
+  outboxDeliveryAttemptsTotal.inc({
+    event_type: eventType || 'unknown',
+    outcome: outcomeLabel,
+  });
+}
+
+/**
+ * Records that an outbox event exhausted its retry budget and was parked as
+ * dead-lettered.
+ * @param {object} params
+ * @param {string} params.eventType - bounded outbox event type enum
+ */
+function recordOutboxDeadLettered({ eventType } = {}) {
+  outboxDeadLetteredTotal.inc({ event_type: eventType || 'unknown' });
+}
+
+/**
+ * Publishes the current dead-letter backlog size and the age of the oldest
+ * dead-lettered event. Negative or non-finite inputs are clamped to 0.
+ * @param {object} params
+ * @param {number} params.count - number of dead-lettered events
+ * @param {number} [params.oldestAgeSeconds] - age of the oldest dead-lettered event
+ */
+function setOutboxDeadLetterBacklog({ count, oldestAgeSeconds } = {}) {
+  const countValue = Number(count);
+  outboxDeadLetteredEvents.set(Number.isFinite(countValue) && countValue > 0 ? countValue : 0);
+
+  if (oldestAgeSeconds !== undefined && oldestAgeSeconds !== null) {
+    const ageValue = Number(oldestAgeSeconds);
+    outboxDeadLetteredOldestAge.set(Number.isFinite(ageValue) && ageValue > 0 ? ageValue : 0);
+  }
+}
+
 // --- Canary rollout metrics ----------------------------------------------
 // These back the automated canary promotion/rollback gate. Every series is
 // labelled by the release version (a bounded, operator-supplied identifier
@@ -478,6 +568,15 @@ module.exports = {
   sliLatencySeconds,
   ledgerFinalitySeconds,
   oldestUnreconciledIntentAgeSeconds,
+  // Outbox retry metrics
+  OUTBOX_OUTCOMES,
+  outboxDeliveryAttemptsTotal,
+  outboxDeadLetteredTotal,
+  outboxDeadLetteredEvents,
+  outboxDeadLetteredOldestAge,
+  recordOutboxDeliveryAttempt,
+  recordOutboxDeadLettered,
+  setOutboxDeadLetterBacklog,
   // Canary rollout metrics
   CANARY_GATE_STATES,
   canaryRequestsTotal,

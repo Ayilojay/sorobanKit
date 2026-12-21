@@ -3,7 +3,7 @@
   "info": {
     "title": "Stellar Tags API",
     "version": "1.0.0",
-    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.",
+    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Asynchronous payment work (202 Accepted)\n\n- **Accepted, not completed**: endpoints that start asynchronous payment work return `202 Accepted` with a JSON body containing at least `id` and `status` (the initial status is `pending`). A `202` means the request was validated and durably accepted; it does not mean the payment work has completed.\n- **Polling**: the `Location` response header points to the status resource for the accepted work. Clients poll that URL (or subscribe to `/api/payments/events`) until the status reaches a terminal state (`succeeded`, `failed`, or `cancelled`).\n- **Idempotency**: retries of the same logical request with the same `X-Idempotency-Key` return the original `202` outcome with `X-Idempotent-Replay: true` and the same `id`; they never create duplicate work.\n- **Compatibility**: clients must treat `202` as accepted-and-pending rather than completed. Existing synchronous success responses (`200`/`201`) are unchanged; `202` is only returned for work that is processed asynchronously.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.",
     "license": {
       "name": "MIT"
     }
@@ -445,6 +445,63 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/payments": {
+      "post": {
+        "tags": ["Payments"],
+        "summary": "Submit an asynchronous payment",
+        "operationId": "createPayment",
+        "description": "Validates and durably accepts a payment for asynchronous processing. Returns `202 Accepted` with the accepted work `id` and initial `status` (`pending`), plus a `Location` header pointing to the status resource. A `202` means accepted-and-pending, not completed: clients poll the `Location` URL or subscribe to `/api/payments/events` until the status is terminal. Supports idempotent submission via `X-Idempotency-Key`; replays return the original `202` outcome with `X-Idempotent-Replay: true` and the same `id`.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKeyParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PaymentInput" }
+            }
+          }
+        },
+        "responses": {
+          "202": { "$ref": "#/components/responses/PaymentAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
+        }
+      }
+    },
+    "/api/payments/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/PaymentIdParam" }
+      ],
+      "get": {
+        "tags": ["Payments"],
+        "summary": "Get asynchronous payment status",
+        "operationId": "getPayment",
+        "description": "Returns the current status of an accepted asynchronous payment. Only the payment owner may read it; other authenticated callers receive `403 Forbidden`. Poll this resource (the URL returned in the `Location` header of the `202` response) until `status` is terminal (`succeeded`, `failed`, or `cancelled`).",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Current payment status",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/PrivateNoStoreCacheControlHeader" },
+              "Vary": { "$ref": "#/components/headers/VaryHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentStatus" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
@@ -926,6 +983,14 @@
       "VaryHeader": {
         "description": "Response varies on these request headers",
         "schema": { "type": "string", "example": "Accept, Accept-Encoding" }
+      },
+      "LocationHeader": {
+        "description": "URL of the status resource for accepted asynchronous work. Clients poll this URL until the work reaches a terminal status.",
+        "schema": { "type": "string", "format": "uri-reference" }
+      },
+      "IdempotentReplayHeader": {
+        "description": "Present and `true` when the response replays the outcome of an earlier request with the same `X-Idempotency-Key`.",
+        "schema": { "type": "boolean" }
       }
     },
     "parameters": {
@@ -959,6 +1024,13 @@
         "in": "path",
         "required": true,
         "description": "Tag identifier",
+        "schema": { "type": "string" }
+      },
+      "PaymentIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Identifier of an accepted asynchronous payment",
         "schema": { "type": "string" }
       },
       "AddressParam": {
@@ -1062,6 +1134,18 @@
         "description": "Connection limit exceeded for this client",
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "PaymentAccepted": {
+        "description": "Payment work accepted for asynchronous processing. A `202` means accepted-and-pending, not completed: poll the `Location` URL or subscribe to `/api/payments/events` until the status is terminal.",
+        "headers": {
+          "Location": { "$ref": "#/components/headers/LocationHeader" },
+          "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/PaymentAccepted" }
+          }
         }
       }
     },
@@ -1431,6 +1515,54 @@
       "PaymentEventStream": {
         "type": "string",
         "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`)."
+      },
+      "PaymentInput": {
+        "type": "object",
+        "required": ["amount", "asset"],
+        "properties": {
+          "amount": { "type": "string", "description": "Payment amount as a decimal string" },
+          "asset": { "type": "string", "description": "Asset code or contract address" },
+          "destination": { "type": "string", "description": "Destination Stellar address" },
+          "memo": { "type": "string" }
+        }
+      },
+      "PaymentAccepted": {
+        "type": "object",
+        "description": "Body of a `202 Accepted` response for asynchronous payment work. `status` is the initial status (`pending`); the work is not complete.",
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "string", "description": "Identifier of the accepted payment work; use it with the `Location` URL" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "processing", "succeeded", "failed", "cancelled"],
+            "description": "Initial status of accepted work is `pending`"
+          },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "PaymentStatus": {
+        "type": "object",
+        "description": "Current status of an accepted asynchronous payment.",
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "processing", "succeeded", "failed", "cancelled"],
+            "description": "Terminal statuses are `succeeded`, `failed`, and `cancelled`"
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "completedAt": { "type": "string", "format": "date-time" },
+          "error": {
+            "type": "object",
+            "description": "Safe failure summary when status is `failed`",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
       },
       "RestoreTagInput": {
         "type": "object",

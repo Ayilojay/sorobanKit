@@ -14,7 +14,24 @@ const {
   refreshOldestUnreconciledIntentAge,
 } = require('../../services/ledgerLagMetrics');
 
+// ── Shared 202 Accepted helper ──────────────────────────────────────────────
+// Standardizes responses for routes that enqueue asynchronous payment work.
+// Emits a stable JSON body `{ ok: true, data: { id, status } }` plus a
+// `Location` header pointing at the payment intent resource so clients can
+// poll or subscribe for the eventual outcome. Synchronous 200/201 paths are
+// intentionally left untouched.
+const sendAccepted = (res, { id, status = 'queued', location } = {}) => {
+  const resourceLocation = location || `/v1/payments/intents/${encodeURIComponent(id)}`;
+  res.setHeader('Location', resourceLocation);
+  return res.status(202).json({
+    ok: true,
+    data: { id, status },
+  });
+};
+
 module.exports = (redisClient) => {
+  module.exports.sendAccepted = sendAccepted;
+=======
   const router = express.Router();
   
   // ── Idempotency protection for payment intent creation (POST /payments/bulk).
@@ -132,11 +149,12 @@ module.exports = (redisClient) => {
         return created;
       });
 
-      return res.status(201).json({
-        ok: true,
-        batch_id: batchId,
-        count: result.length,
-        data: result.map((c) => ({ id: c.id, item_id: c.itemId, external_id: c.externalId })),
+      // Bulk creation enqueues asynchronous payment work; respond with 202 and
+      // a Location header pointing at the batch resource.
+      return sendAccepted(res, {
+        id: batchId,
+        status: 'queued',
+        location: `/v1/payments/batches/${encodeURIComponent(batchId)}`,
       });
     } catch (error) {
       logger.error('Bulk payment registration failed:', error);
@@ -210,7 +228,16 @@ module.exports = (redisClient) => {
       await refreshOldestUnreconciledIntentAge(prisma, network);
     }
 
-    return res.status(201).json({ ok: true, count: created.length, data: created.map((c) => ({ id: c.id, external_id: c.externalId })) });
+    // Async submission path: enqueue work and return 202 with a Location
+    // header pointing at the first created intent resource.
+    const primaryId = created.length > 0 ? created[0].id : undefined;
+    return sendAccepted(res, {
+      id: primaryId,
+      status: 'queued',
+      location: primaryId
+        ? `/v1/payments/intents/${encodeURIComponent(primaryId)}`
+        : '/v1/payments/bulk',
+    });
   } catch (error) {
     logger.error('Bulk payment registration failed:', error);
     const dbErr = new Error('Failed to register payment intents');
@@ -249,6 +276,18 @@ module.exports = (redisClient) => {
         await refreshOldestUnreconciledIntentAge(prisma, updated.network || 'unknown');
       }
 
+      // Status transitions that enqueue asynchronous work (e.g. submission)
+      // return 202; terminal/synchronous transitions keep 200.
+      const isAsyncTransition = ['submitted', 'pending', 'queued'].includes(
+        String(updated.status || '').toLowerCase()
+      );
+      if (isAsyncTransition) {
+        return sendAccepted(res, {
+          id: updated.id,
+          status: updated.status,
+          location: `/v1/payments/intents/${encodeURIComponent(updated.id)}`,
+        });
+      }
       return res.status(200).json({ ok: true, data: { id: updated.id, status: updated.status } });
     } catch (error) {
       logger.error('Payment intent status transition failed:', error);

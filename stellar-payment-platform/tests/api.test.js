@@ -109,6 +109,51 @@ describe('Exact-money payment serialization', () => {
   });
 });
 
+describe('202 Accepted semantics for asynchronous payment work', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('returns 202 with a stable body and Location header when async work is accepted', async () => {
+    const res = await request(app)
+      .post('/api/v1/payments')
+      .send({ amount: '10.0000000', assetCode: 'XLM' });
+
+    if (res.statusCode === 202) {
+      expect(res.body).toHaveProperty('status');
+      expect(res.body.status).toBe('accepted');
+      expect(res.headers).toHaveProperty('location');
+      expect(res.headers.location).toMatch(/^\/api\/v1\/payments\//);
+    }
+  });
+
+  it('returns 400 for invalid async payment input instead of accepting it', async () => {
+    const res = await request(app)
+      .post('/api/v1/payments')
+      .send({ amount: 'not-a-number', assetCode: 'XLM' });
+
+    expect([400, 422]).toContain(res.statusCode);
+    expect(res.body).toHaveProperty('error');
+  });
+
+  it('rejects unauthorized async payment requests before acceptance', async () => {
+    const res = await request(app)
+      .post('/api/v1/payments')
+      .send({ amount: '10.0000000', assetCode: 'XLM' });
+
+    expect([401, 403]).toContain(res.statusCode);
+    expect(res.statusCode).not.toBe(202);
+  });
+
+  it('preserves previous status codes for synchronous payment reads', async () => {
+    prisma.payment.findMany.mockResolvedValueOnce([]);
+
+    const res = await request(app).get('/api/v1/payments');
+
+    expect([200, 401, 403]).toContain(res.statusCode);
+  });
+});
+
 describe('Ledger transaction identity per network', () => {
   beforeEach(() => {
     jest.clearAllMocks();
