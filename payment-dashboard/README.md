@@ -72,6 +72,19 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 - **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
 - **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
 
+## Payment failure recovery actions
+
+When a payment fails, the dashboard makes the financial state, recipient identity, and available recovery choices explicit so users know exactly what happened and what they can do next. The same information and actions are presented on mobile and desktop.
+
+- **What is shown**: the failure surface displays the payment's financial state (failed, with the amount and asset that were attempted), the resolved recipient identity (primary username, plus the alias used for lookup when applicable), and the network. This context is derived from the same resolved payment draft used for simulation and signing — the dashboard does not maintain a second mapping or re-resolve the recipient for display.
+- **Recovery choices**: each failure offers only the actions that are valid for that failure, clearly labeled and explained:
+  - **Retry**: re-attempts the payment using the existing draft. Retry is only offered when the failure is transient (for example a network or simulation error) and the draft is still valid for the current account and network. Retrying never re-signs a stale draft; if the draft was invalidated (for example by a network change or edit), the user is prompted to review and re-simulate first.
+  - **Review and edit**: returns to the payment form with the draft preserved so the user can correct the cause of the failure (for example an insufficient balance or an invalid destination).
+  - **Dismiss**: clears the failure state without resubmitting. The payment is not retried automatically.
+- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, the failure is shown with an actionable error and retry is not offered until the input is corrected.
+- **Failure and recovery**: if the failure details cannot be loaded, the dashboard shows a generic, actionable message and offers a refresh rather than guessing the outcome. Errors and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
+- **No automatic resubmission**: a failed payment is never retried automatically on reload or reconnect; recovery always requires an explicit user action.
+
 ## Dashboard summary layout
 
 Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
@@ -91,25 +104,6 @@ npm run build
 
 ## Sticky payment summary on long mobile forms
 
-Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
+Long payment forms keep a compact payment summary visible while
 
-- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
-- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
-- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
-- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
-- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
-
-Validation:
-
-```bash
-npm run test -- --run src/payment
-npm run lint
-npm run build
-```
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and 
-
-/* … truncated 1214 chars — edit only what you need near the top … */
+/* … truncated 1962 chars — edit only what you need near the top … */
