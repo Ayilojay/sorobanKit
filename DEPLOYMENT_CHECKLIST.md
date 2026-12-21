@@ -144,37 +144,38 @@ documented in the target environment:
 - [ ] Confirm readiness failures remove the instance from traffic without
       restarting it, and liveness failures trigger a restart
 
-## Canary Rollout (Backend)
+## Troubleshooting Index
 
-- [ ] Deploy the new backend digest to the canary slice first (documented
-      traffic percentage) and hold the rest on the current stable digest.
-- [ ] Observe the canary for the full evaluation window before promoting.
-- [ ] Confirm user-visible indicators stay within policy thresholds (latency
-      and error-rate thresholds as documented). If any threshold is breached,
-      promotion must halt and the backend must roll back automatically to the
-      previous stable digest.
-- [ ] Any manual override of the canary gate must be recorded in the audit log
-      with the operator, reason, and timestamp.
-- [ ] Confirm the automatic rollback completed and the stable digest is serving
-      all traffic before closing the deployment.
+Use this index when a deployment or environment check fails. Each entry lists
+where the failure is most likely to originate, how to confirm it, and the
+recovery step. Diagnostics must never print secrets, signing material, private
+payloads, or account data — redact values before pasting logs into tickets.
 
-## Post-Deployment
+### Local development
 
-- [ ] Verify the deployed version/commit and image digest match the intended
-      release and the recorded deployment identity
-- [ ] Confirm the post-deploy smoke-check results are published and keyed by
-      the deployment ID, and that the on-chain WASM hash matches the release
-      manifest
-- [ ] Monitor logs and metrics for errors
-- [ ] Notify the team that the deployment is complete
-- [ ] If a rollback is required, follow the rollback procedure in the relevant
-      runbook under `docs/runbooks/` rather than improvising steps
+| Symptom | Likely cause | Confirm | Recovery |
+| --- | --- | --- | --- |
+| API exits at boot with a missing/invalid env error | Required variable absent or malformed in `.env` | Run the env check (`node config/envCheck.js`) and compare against `.env.example` | Copy the missing keys from `.env.example`, fill local-only values, restart |
+| `MIGRATION_POLICY` error on start | Pending migrations with `strict` policy | Check migration status output | Run pending migrations locally, or set the documented local policy only for throwaway databases |
+| Contract calls fail with identity/interface mismatch | Local contract ID or network passphrase does not match the deployed contract | Run the governance contract identity preflight | Point the local env at the correct contract ID/network and re-run the preflight |
+| Webhook deliveries never arrive locally | No public tunnel / callback URL unreachable | Check the webhook delivery log for retry/backoff entries | Expose the local API via a tunnel and update the callback URL; replay from the delivery log |
+| Dashboard cannot reach the API | `API_URL` points at the wrong host/port | Check browser network tab and the dashboard env | Align `API_URL` with the running API and restart the dashboard dev server |
 
-## Local Development Bootstrap
+### Production / staging
 
-- [ ] For local verification, use the one-command bootstrap
-      (`scripts/bootstrap.sh` or the documented `make bootstrap` target) instead
-      of manual service setup. It validates tool versions, starts isolated
-      services, applies migrations, and reports readiness, and fails with
-      actionable prerequisite messages. It must never target production
-      resources.
+| Symptom | Likely cause | Confirm | Recovery |
+| --- | --- | --- | --- |
+| Deploy blocked at provenance or signature verification | Digest mismatch or unsigned image | Re-run `gh attestation verify` / `cosign verify` against the promoted digest | Stop the rollout; do not override. Investigate the artifact, or follow the break-glass procedure above |
+| Instance restarted repeatedly during boot | Startup probe not configured before liveness | Inspect probe configuration and restart events | Configure the startup probe ahead of liveness/readiness so slow boots are not killed |
+| Instance removed from rotation but not restarted | Readiness failing on a routing dependency (e.g. database) | Check readiness output and dependency health | Restore the routing dependency; readiness recovers without a restart |
+| Instance restarted under load | Liveness failing due to a transient dependency outage | Check liveness output vs. dependency status | Liveness must not depend on transient dependencies; fix probe wiring, then investigate the outage |
+| Deploy fails fast on pending migrations | `MIGRATION_POLICY: strict` in `render.yaml` | Check the deploy log for the migration gate | Apply migrations through the release process, then redeploy the same digest |
+| Post-deploy `/health` check fails | `TESTNET_API_URL` unset or API not yet up | Confirm the secret is set and hit `/health` directly | Set `TESTNET_API_URL`, confirm `200 OK` with `status: "up"`, re-run the check |
+| Delayed settlement or webhook backlog alerts | Settlement lag or delivery retries | Follow the matching runbook in `docs/runbooks/` | Execute the runbook's recovery steps and escalate per the on-call rotation |
+| Preview environment holds production data or credentials | Preview isolation misconfigured | Inspect preview env secrets and database target | Tear down the preview immediately and rotate the affected secrets |
+
+> Environment-specific behavior: local runs read configuration from `.env`
+> (see `.env.example`), while staging and production receive configuration
+> exclusively from environment variables/secrets. A fix that works locally by
+> editing a committed file will not carry to production — change the external
+> configuration instead.

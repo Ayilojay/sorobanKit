@@ -18,6 +18,29 @@ This runbook covers procedures for diagnosing and resolving delayed settlement e
 - Customer reports of funds not received
 - Alerts firing: `SettlementDelayHigh`, `SettlementBatchFailed`, `ReconciliationMismatch`
 
+## Troubleshooting Index
+
+Use this index to jump to the most common local and production failures. Each entry lists the symptom, the likely cause, the environment where it applies, and the recovery step. For deeper diagnostics, follow the linked section.
+
+| Symptom | Likely cause | Environment | Recovery |
+| --- | --- | --- | --- |
+| Service never becomes ready; `/readyz` returns `503` | Invalid `settlement-config` ConfigMap or missing secret | Staging, production | Fix the offending key and restart — see [Validate settlement configuration](#5-validate-settlement-configuration) |
+| Startup logs show `settlement config validated` but warnings about relaxed bounds | Local-only relaxed validation | Local development | Expected; no action unless testing strict behavior |
+| `SettlementBatchFailed` alert; batch job in `Failed` state | Downstream provider outage or timeout | All | Check provider connectivity — see [Verify downstream settlement provider connectivity](#4-verify-downstream-settlement-provider-connectivity) |
+| `SettlementDelayHigh` alert; queue depth climbing | Backlog or stalled consumer | All | Inspect queue depth and batch jobs — see [Inspect settlement queue depth](#2-inspect-settlement-queue-depth) |
+| Payments stuck in `AUTHORIZED`/`PENDING_SETTLEMENT` beyond SLA | Stuck settlements or failed batch | All | Query stuck settlements — see [Query database for stuck settlements](#3-query-database-for-stuck-settlements) |
+| `ReconciliationMismatch` alert | Mismatched totals after partial settlement | All | Run reconciliation check — see [Recovery Verification](#recovery-verification) |
+| Provider calls fail with `http://` endpoint rejected | Plain `http://` provider URL outside local dev | Staging, production | Use an `https://` provider endpoint in the ConfigMap |
+| Validation error naming a key but no value | Missing required secret | Staging, production | Provision the secret in the cluster secret store; the error reports only the key name |
+| Local service starts but does not settle | Provider endpoint unreachable from local network | Local development | Confirm the local provider stub is running and reachable |
+
+**Environment-specific behavior:**
+- **Local development:** `http://` provider endpoints and relaxed timeout bounds are permitted; validation warnings are logged but do not block startup. Local failures are usually caused by an unreachable provider stub or a stale local database.
+- **Staging and production:** validation is strict and blocks readiness on any error. Secrets come from the cluster secret store, not the ConfigMap. Most production failures trace to a misconfigured ConfigMap, a missing secret, or a downstream provider outage.
+- **API integrators:** configuration changes that alter validation rules are backward compatible within a major version; new required keys are introduced with defaults so existing configurations continue to validate.
+
+> **Security note:** never paste raw ConfigMap output or environment variables containing credentials, signing keys, or provider tokens into incident channels or tickets. Redact secret values before sharing diagnostics.
+
 ## Diagnostics
 
 ### 1. Check settlement service health
