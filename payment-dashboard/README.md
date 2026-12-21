@@ -11,6 +11,16 @@ Currently, two official plugins are available:
 
 The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
 
+## Primary usernames vs. aliases
+
+A recipient can be identified by a **primary username** or by one or more **aliases**. The dashboard treats these as distinct concepts so payment behavior and recovery stay predictable.
+
+- **Primary username**: the canonical, unique identifier for an account. It is the single source of truth for recipient identity and is what the dashboard resolves and displays as the recipient's identity. Payments addressed to a primary username always resolve to that account.
+- **Aliases**: additional, non-canonical names that point to the same account. An alias is a convenience lookup only — it is not a separate account and never becomes the canonical identity. Multiple aliases may resolve to the same primary username.
+- **Payment behavior**: a payment sent to an alias is credited to the account behind that alias, and the review/summary surfaces show the resolved primary username so the recipient identity is unambiguous before signing. If an alias cannot be resolved to a primary username, the payment is blocked with an actionable error rather than guessed.
+- **Recovery implications**: recovery and account restoration always operate on the primary username. Aliases cannot be used to recover an account, and removing or reassigning an alias does not affect the account's primary username or its payment history. Users should keep their primary username available for recovery.
+- **Consistency**: the dashboard does not maintain a second mapping of aliases to accounts; it relies on the existing username/alias resolution behavior. Assumption for clients and operators: alias resolution is performed by the backend, and the dashboard only displays the resolved primary username.
+
 ## Deployment path configuration
 
 The dashboard's asset base path is controlled by the `VITE_BASE_PATH` environment variable, which is passed to Vite's `base` option in `vite.config.js`.
@@ -111,33 +121,4 @@ Per-route JavaScript and asset budgets are enforced in CI for the registration, 
 
 - **Budgets**: thresholds for initial and compressed (gzip/brotli) sizes are defined in the budget configuration file. A build that exceeds a budget fails CI.
 - **Reporting**: the budget check reports the offending route and the dependencies that contributed to the overage so the regression can be traced.
-- **Updating budgets**: intentional size increases require updating the budget configuration in the same pull request, which makes the change explicit and reviewable.
-
-Validation:
-
-```bash
-npm run build
-npm run test -- --run scripts/budgets
-npm run budgets
-```
-
-## Visual regression tests
-
-Deterministic screenshots cover the registration, history, and navigation screens at mobile, tablet, and desktop sizes.
-
-- **Determinism**: dynamic data (timestamps, random ids, live balances) is masked or stubbed so screenshots are stable across runs.
-- **Minimal masking**: masking is limited to genuinely dynamic regions; layout and static content are captured unmasked.
-- **Baseline approval**: when a visual change is intentional, regenerate the baselines and commit them with the pull request. Baseline updates are reviewed like code; unexplained baseline churn should be rejected.
-
-Validation:
-
-```bash
-npm run test:visual
-npm run test:visual -- --update   # regenerate baselines after an approved change
-```
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend usi
-
-/* … truncated 279 chars — edit only what you need near the top … */
+- **Updating budgets**: intentional size increases require updating the budget configuration in the s
