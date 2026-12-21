@@ -54,6 +54,16 @@ The dashboard refuses to simulate or sign a transaction when the connected walle
 - Any detected network change invalidates existing drafts, so a draft created on one network can never be signed on another.
 - Simulation and signing are blocked (with a clear error) for unknown or mismatched networks.
 
+## Persistent testnet vs. mainnet indicator
+
+Because the dashboard can be pointed at either a test network or the production network, a persistent visual cue is always shown so users never mistake which network they are operating on.
+
+- **Always visible**: the cue is rendered as a fixed banner/badge that stays on screen across all views on both mobile and desktop, and does not overlap or obstruct payment, recipient, or recovery controls.
+- **Single source of truth**: the network label is derived from the same configured network value used by the signing safety checks — the dashboard does not introduce a second network setting or mapping.
+- **Clear, non-color-only labeling**: the cue uses explicit text (e.g. `TESTNET` vs. `MAINNET`) with sufficient contrast, so the distinction is conveyed by wording and not by color alone, and is announced to assistive technology.
+- **Boundary and invalid input**: if the configured network is missing or unrecognized, the cue renders a neutral "Unknown network" state rather than guessing testnet or mainnet, and signing remains blocked as described above.
+- **No sensitive data**: the cue only reflects the network name and never exposes credentials, signing material, or private payloads.
+
 ## Pre-sign simulation review
 
 Before any signature is requested, the dashboard runs a transaction simulation and shows a review panel with the results.
@@ -83,8 +93,6 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 
 ## Payment failure recovery actions
 
-When a payment fails, the dashboard makes the financial state, recipient identity, and available recovery choices explicit so users know exactly what happened and what they can do next. The same information and actions are presented on mobile and desktop.
+When a payment fails, the dashboard makes the financial state, recipient identity, and available recovery choices explicit so users know exactly what happened and what they can do next. The same information and actions a
 
-- **What is shown**: the failure surface displays the payment's financial state (failed, with the amount and asset that were attempted), the resolved recipient identity (primary username, plus the alias used for lookup when applicable), and the network. This context is derived from the same resolved payment draft used for simulation and signing — the dashboard does not maintain a second mapping or re-resolve the recipient for display.
-- **Recovery choices**: each failure offers only the actions that are valid for that failure, clearly labeled and explained:
-  - **Retry**: re-attempts the payment using the existing draft. Retry is only offered when the failure is transient (for example a network or simulation error) and the draft is still valid for the current account and network. Retrying never re-signs a stale draft.
+/* … truncated 867 chars — edit only what you need near the top … */
