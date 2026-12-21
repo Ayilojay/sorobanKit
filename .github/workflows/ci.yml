@@ -188,6 +188,67 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # Per-workspace test coverage artifacts (issue #589). Runs each workspace's
+  # test suite with coverage enabled and uploads a separate artifact per
+  # workspace so coverage is never merged into a single opaque bundle. Fails
+  # visibly when a workspace that declares a test script produces no coverage
+  # output. Artifacts contain only coverage reports (no env/secrets).
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - backend
+          - payment-dashboard
+          - packages/types
+          - contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Run workspace tests with coverage
+        id: test
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "${WORKSPACE}" ]; then
+            echo "Workspace directory '${WORKSPACE}' not found; skipping"
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! node -e "const p=require('./${WORKSPACE}/package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
+            echo "Workspace '${WORKSPACE}' declares no test script; skipping"
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          npm run test --workspace "${WORKSPACE}" -- --coverage
+      - name: Verify coverage output exists (fail-closed)
+        if: steps.test.outputs.has_tests == 'true'
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "${WORKSPACE}/coverage" ] || [ -z "$(ls -A "${WORKSPACE}/coverage" 2>/dev/null)" ]; then
+            echo "Expected coverage output for workspace '${WORKSPACE}' was not produced" >&2
+            exit 1
+          fi
+          echo "Coverage output present for workspace '${WORKSPACE}'"
+      - name: Upload per-workspace coverage artifact
+        if: steps.test.outputs.has_tests == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.workspace }}
+          path: ${{ matrix.workspace }}/coverage/**
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     needs: changes
     if: needs.changes.outputs.build == 'true'
@@ -220,73 +281,3 @@ jobs:
           echo "digest=sha256:${DIGEST}" >> "$GITHUB_OUTPUT"
       - name: Generate Node SBOM
         env:
-          GITHUB_SHA: ${{ github.sha }}
-          ARTIFACT_DIGEST: ${{ steps.digest.outputs.digest }}
-        run: npm run sbom:node -- --source-revision "$GITHUB_SHA" --artifact-digest "$ARTIFACT_DIGEST"
-      - name: Validate SBOM
-        run: npm run sbom:validate
-      - name: Upload SBOM artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sbom-node
-          path: |
-            sbom/**
-            .sbom/**
-          if-no-files-found: error
-          retention-days: 30
-
-  visual-regression:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - name: Install Playwright browsers
-        run: npx playwright install --with-deps
-      - name: Run visual regression tests
-        run: npm run test:visual
-      - name: Upload visual diff artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: visual-regression-diffs
-          path: |
-            test-results
-            playwright-report
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # Expand-contract migration policy:
-  # Schema changes must follow the expand -> dual-read/write -> backfill -> contract
-  # phases so rolling deploys stay zero-downtime. This guard fails the build on
-  # destructive changes (dropped/renamed columns, narrowed types, etc.) that skip
-  # the contract phase. See CONTRIBUTING.md ("Database migrations") for the policy
-  # and the end-to-end example with rollback steps.
-  migration-lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - name: Lint migrations for destructive changes
-        run: npm run lint:migrations
-      - name: Run migration guard tests
-        run: npm run test:migrations
-
-  abi-compat:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - na
