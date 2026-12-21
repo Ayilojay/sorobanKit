@@ -5,7 +5,7 @@ This template provides a minimal setup to get React working in Vite with HMR and
 Currently, two official plugins are available:
 
 - [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
 
 ## React Compiler
 
@@ -20,6 +20,17 @@ A recipient can be identified by a **primary username** or by one or more **alia
 - **Payment behavior**: a payment sent to an alias is credited to the account behind that alias, and the review/summary surfaces show the resolved primary username so the recipient identity is unambiguous before signing. If an alias cannot be resolved to a primary username, the payment is blocked with an actionable error rather than guessed.
 - **Recovery implications**: recovery and account restoration always operate on the primary username. Aliases cannot be used to recover an account, and removing or reassigning an alias does not affect the account's primary username or its payment history. Users should keep their primary username available for recovery.
 - **Consistency**: the dashboard does not maintain a second mapping of aliases to accounts; it relies on the existing username/alias resolution behavior. Assumption for clients and operators: alias resolution is performed by the backend, and the dashboard only displays the resolved primary username.
+
+## Asset identity in selectors
+
+Asset selectors (wallets, API data, and payment history) identify an asset by its full **asset identity** rather than by ticker alone. A ticker is not unique: the same code can exist as a native asset and as multiple issued assets from different issuers.
+
+- **Identity**: an asset is identified by its code plus its issuer, with the native asset distinguished from issued assets (the native asset has no issuer). Two assets with the same ticker but different issuers are treated as different assets everywhere in the dashboard.
+- **Selectors**: wallet balances, API responses, and payment history entries are matched and grouped by asset identity. Selecting or displaying an asset never falls back to ticker-only matching, so an issued asset is never confused with the native asset or with another issuer's asset of the same code.
+- **Account and network changes**: selectors are re-evaluated against the currently connected account and network. A selection made on one account or network is not carried over to another; if the previously selected asset identity is not present on the new account/network, the selection is cleared rather than silently mapped to a same-ticker asset.
+- **Slow or failed requests**: while asset data is loading or when a request fails, selectors do not guess an identity from a partial or stale response. Failed lookups surface an actionable error and leave the selection unset until a successful response provides the full identity.
+- **Invalid input**: entries missing a code, or issued entries missing an issuer, are treated as invalid and are not matched by ticker alone.
+- **Consistency**: the dashboard derives asset identity from the existing asset data returned by the API and does not maintain a second ticker-to-asset mapping. Assumption for clients and operators: API responses include the issuer (or native marker) needed to construct the full asset identity.
 
 ## Deployment path configuration
 
@@ -91,25 +102,4 @@ npm run build
 
 ## Sticky payment summary on long mobile forms
 
-Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
-
-- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
-- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
-- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
-- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
-- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
-
-Validation:
-
-```bash
-npm run test -- --run src/payment
-npm run lint
-npm run build
-```
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and 
-
-/* … truncated 1214 chars — edit only what you need near the top … */
+Long payment forms keep a compact payment summary visible while
