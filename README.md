@@ -1111,6 +1111,37 @@ Deprecated endpoints (configured in `stellar-payment-platform/src/config/depreca
 | GET | `/api/v1/stats` | 2027-01-31 | `/api/v2/stats` |
 | POST | `/api/v1/payments/bulk` | 2027-03-31 | `/api/v2/payments/bulk` |
 
+## Contract storage costs and record lifecycle
+
+Soroban charges rent for every ledger entry a contract keeps alive, so the
+`payment_router` contract's storage layout and TTL policy are part of its cost
+model, not an implementation detail. The canonical reference — covering the
+storage cost model (entry types, rent, TTL extension and archival), the record
+lifecycle states and transitions, and the environment-specific differences
+between testnet and mainnet — is
+[docs/contract-storage-and-lifecycle.md](docs/contract-storage-and-lifecycle.md).
+Read it before changing storage keys, TTL handling, or lifecycle states; this
+section is only a summary and the linked document is the single source of truth.
+
+At a high level:
+
+- **Storage tiers.** Small, frequently read configuration lives in instance
+  storage; per-user and per-record state (balances, refund ledger entries,
+  routing records) lives in persistent storage; short-lived scratch data uses
+  temporary storage. Each tier has a different rent profile and archival
+  behaviour.
+- **Rent and TTL.** Every persistent and temporary entry carries a TTL measured
+  in ledgers. When the TTL lapses the entry is archived (persistent) or dropped
+  (temporary), and reads of an archived entry fail until it is restored.
+  Extension is bounded by the network's maximum TTL, so long-lived records must
+  be renewed rather than extended once at creation.
+- **Record lifecycle.** Records move through creation, active use, renewal, and
+  eventual archival or removal. Removal is explicit and reclaims rent; archival
+  is implicit and requires a restore before the record can be used again.
+- **Environment differences.** Testnet and mainnet differ in ledger close time,
+  rent rates, and maximum TTL, so TTL budgets and renewal cadences must be
+  derived from the target network's parameters rather than hard-coded.
+
 ## Smart Contract Refund Mechanism
 
 When a recipient cannot receive routed tokens (e.g. missing trustline, invalid contract recipient, or transfer rejection), the `PaymentRouter` smart contract prevents whole-transaction aborts by capturing the unrouteable tokens into the contract and crediting the sender's internal refund ledger (`DataKey::RefundBalance(user, token)`).
@@ -1349,6 +1380,14 @@ cd payment_router && cargo test
 cd stellar-payment-platform && npm run test:contract
 cd payment-dashboard && npm run api:check
 ```
+
+## Contributing to contract storage
+
+Before changing contract storage keys, TTL handling, or record lifecycle states,
+read [docs/contract-storage-and-lifecycle.md](docs/contract-storage-and-lifecycle.md).
+It is the single source of truth for the storage cost model and lifecycle, and
+changes that alter storage layout or TTL policy should update it in the same
+pull request.
 
 ## Architecture notes
 

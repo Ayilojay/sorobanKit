@@ -43,6 +43,19 @@ If bootstrap fails, read the reported prerequisite or service error, fix the
 underlying cause, and re-run. Do not work around a failed prerequisite check by
 pointing the bootstrap at shared or production resources.
 
+## Local test setup by workspace
+
+The canonical guide for reproducible local test setup is
+[`docs/local-test-setup.md`](docs/local-test-setup.md). It documents, per
+workspace, the exact commands to run tests, the environment variables each
+workspace expects, and any environment-specific behavior (such as services that
+are required locally but stubbed or unavailable in CI).
+
+This section intentionally keeps only the one-command bootstrap summary above.
+Do not duplicate per-workspace commands or environment variables here; update
+`docs/local-test-setup.md` instead so there is a single source of truth.
+=======
+
 ## Security and operations references
 
 Before changing wallet signing, admin actions, webhooks, persistence, RPC, or
@@ -61,6 +74,11 @@ the runbooks up to date when your change affects those procedures.
 Before opening a pull request, run the focused workspace tests and the
 applicable build, lint, typecheck, migration, or contract checks. Report the
 exact commands you ran and their results in the pull request description.
+
+For the per-workspace test commands and required environment variables, follow
+[`docs/local-test-setup.md`](docs/local-test-setup.md) rather than copying
+commands into this file.
+=======
 
 ## CI hardening policies
 

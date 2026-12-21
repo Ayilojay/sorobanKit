@@ -1,11 +1,12 @@
-# React + Vite
+# Payment Dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The payment dashboard is a React + Vite single-page application for connecting a wallet, reviewing and simulating payments, and tracking payment history. It is built with Vite and linted with ESLint.
 
-Currently, two official plugins are available:
+For reproducible local test setup and the full list of test commands for this workspace, see [docs/local-test-setup.md](docs/local-test-setup.md).
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs)
+## Browser and wallet compatibility
+
+Supported browsers and wallets are documented in the canonical compatibility matrix at [docs/browser-wallet-compatibility.md](docs/browser-wallet-compatibility.md). That document is the single source of truth for compatibility; this README does not duplicate its contents.
 
 ## React Compiler
 

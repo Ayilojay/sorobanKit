@@ -4,6 +4,14 @@ Every webhook POST sent by Stellar Tags includes an HMAC-SHA256 signature so
 merchants can confirm the request genuinely came from the platform and has not
 been tampered with in transit.
 
+> **Related documentation**
+> - [Webhook Events and Versioning](./webhook-events-and-versioning.md) — the
+>   canonical reference for event schemas, payload fields, retry and dead-letter
+>   queue (DLQ) behavior, and versioning rules.
+> - This document is the single source of truth for HMAC signature computation
+>   and verification. Event schemas and versioning rules live in the events doc
+>   linked above.
+
 ## Headers
 
 | Header | Description |
@@ -251,3 +259,18 @@ encrypted format in place; the migration is idempotent and safe to re-run.
 When the KMS key is rotated, Stellar Tags re-wraps each stored data key under the
 new key version without changing the underlying signing secret, so previously
 issued signatures continue to verify.
+
+## Event schemas, retries, and versioning
+
+This document covers **signature verification only**. For everything else about
+webhook deliveries, see
+[Webhook Events and Versioning](./webhook-events-and-versioning.md), which is the
+canonical reference for:
+
+- Event type names and payload schemas (including required and optional fields).
+- Retry schedule, backoff behavior, and dead-letter queue (DLQ) handling.
+- Versioning rules, backward-compatibility guarantees, and deprecation policy.
+
+Signature verification is independent of event versioning: the HMAC is computed
+over the raw body bytes exactly as delivered, so the verification steps above
+apply unchanged to every event version documented in the events reference.
