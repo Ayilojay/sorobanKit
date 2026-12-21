@@ -76,15 +76,23 @@ Before a signature is requested, the review surface shows the complete destinati
 
 ## First-payment guided onboarding flow
 
-The dashboard guides a user through their first payment with a step-by-step flow that makes financial state, recipient identity, and recovery choices explicit before anything is signed.
+The dashboard guides a user through their first payment with a step-by-step flow that makes financial state, recipient identity, and recovery choices explicit before any signature is requested.
 
-- **Steps**: the flow walks through (1) connecting the wallet and confirming the network, (2) showing the current financial state (available balance for the selected asset identity), (3) choosing the recipient and confirming the resolved primary username, (4) entering the amount and asset, and (5) reviewing the full destination context and simulation result before signing. The same steps and information are presented on mobile and desktop.
-- **Single source of truth**: the onboarding flow reuses the existing payment draft, asset identity, recipient resolution, simulation, and destination-context logic. It does not introduce a second draft, balance, or recipient mapping.
-- **Success path**: after a successful simulation and signature, the flow shows a confirmation with the transaction result and a clear way to finish onboarding or make another payment.
-- **Boundary and invalid input**: an empty or insufficient balance, an unresolved recipient, a missing or malformed destination, or an invalid amount blocks progression with an actionable message on the relevant step rather than advancing with guessed values.
-- **Failure and recovery**: network mismatches, failed simulations, and stale destination context stop the flow at the affected step and offer recovery choices (reconnect/switch network, edit the draft, or refresh the context). Retrying re-runs the affected step against the current draft; errors never include credentials, signing material, private payloads, or sensitive account data.
-- **Assumptions for clients and operators**: onboarding state is derived from the existing draft and wallet/network state, so refreshing or reconnecting resumes from the current state rather than a separate stored progress record.
+- **Steps**: the flow walks the user through selecting the asset and amount, confirming the recipient identity, reviewing the destination context and simulation result, and choosing a recovery option before signing.
+- **Financial state**: each step shows the current balance and the effect of the payment so the user can see what will remain after the payment completes.
+- **Recipient identity**: the resolved primary username (and the alias used for lookup, when applicable) is shown at every step where the recipient matters, so the user always knows who is being paid.
+- **Recovery choices**: before signing, the user is presented with explicit recovery options (for example, keeping the primary username available for account recovery) and must acknowledge them.
+- **Boundary and failure behavior**: if any step cannot be completed (for example, the recipient cannot be resolved or the simulation fails), the flow stops at that step with an actionable error and does not allow signing to proceed. Errors never include credentials, signing material, or private payloads.
+- **Consistency**: the onboarding flow uses the same resolved payment draft, destination context, and simulation results as the rest of the dashboard; it does not maintain a second source of truth.
 
-## In-view recovery for lazy route chunk failures
+## Dashboard summary grouped by actionable payment state
 
-Route-level screens are loaded lazily, so a deploy or a flaky connection can leave the browser requesting a chunk that no longer exists. Instead of a b
+The dashboard summary groups payment items by their **actionable payment state** so users can immediately see what needs attention and what recovery choices are available.
+
+- **Grouping**: summary items are grouped by actionable payment state (for example, payments that need action, payments in progress, and completed payments) rather than by raw status codes or a flat list. Each group is labeled with the action the user can take.
+- **Financial state**: each group shows the relevant financial state (amount and asset identity) so the user understands the money involved without opening every item.
+- **Recipient identity**: each item shows the resolved primary username (with the alias used for lookup when applicable) so the recipient is unambiguous.
+- **Recovery choices**: groups that require action surface the available recovery choices (for example, retrying a failed payment or refreshing stale context) directly in the summary, so the user knows how to proceed.
+- **Mobile and desktop**: the grouped summary presents the same information and actions on mobile and desktop; groups collapse/expand without hiding the actionable state.
+- **Boundary and failure behavior**: items whose state cannot be determined are not silently dropped or guessed into a group; they are surfaced with an actionable error so the user can resolve them. Errors never include credentials, signing material, or private payloads.
+- **Consistency**: the grouped summary is derived from the same payment data used elsewhere in the dashboard and does not maintain a second source of truth.

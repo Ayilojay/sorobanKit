@@ -148,3 +148,137 @@ export interface PaymentSummaryValidation {
   /** Recovery choices relevant to the current validation state. */
   recovery: RecoveryChoice[];
 }
+
+/**
+ * Actionable payment states used to group the dashboard summary (issue #543):
+ *
+ * The dashboard summary groups payment items by the action a user can take
+ * next, rather than by raw status strings. Each state maps to a clear
+ * financial meaning and a set of recovery choices so the summary stays
+ * actionable on both mobile and desktop.
+ *
+ * - `action_required` — the payment needs user input or confirmation before
+ *   it can proceed (e.g. missing destination context or signature).
+ * - `pending` — the payment has been submitted and is awaiting network
+ *   confirmation; no user action is required yet.
+ * - `recoverable` — the payment failed in a way the user can retry or recover
+ *   from using the provided recovery choices.
+ * - `completed` — the payment settled successfully; no further action.
+ * - `failed` — the payment failed terminally and cannot be retried without
+ *   starting a new payment.
+ */
+export type ActionablePaymentState =
+  | 'action_required'
+  | 'pending'
+  | 'recoverable'
+  | 'completed'
+  | 'failed';
+
+/**
+ * A single payment item rendered in the grouped dashboard summary. It carries
+ * the recipient identity, financial state, and recovery choices so the
+ * summary can present them unambiguously without becoming a second source of
+ * truth.
+ */
+export interface DashboardSummaryItem {
+  /** Stable identifier for the payment item. */
+  id: string;
+  /** Actionable state used to group this item in the summary. */
+  state: ActionablePaymentState;
+  /** Resolved recipient identity for the payment. */
+  recipient: UsernameIdentity;
+  /** Amount as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset identity for the payment; match on identity, not ticker alone. */
+  asset: AssetIdentity;
+  /** Recovery choices available for this item, if any. */
+  recovery: RecoveryChoice[];
+  /** Actionable, user-safe message describing the current state. */
+  message?: string;
+}
+
+/**
+ * A group of dashboard summary items sharing the same actionable payment
+ * state. Groups are ordered by actionability so the most urgent states appear
+ * first on both mobile and desktop.
+ */
+export interface DashboardSummaryGroup {
+  /** Actionable state shared by every item in this group. */
+  state: ActionablePaymentState;
+  /** User-facing label for the group. */
+  label: string;
+  /** Items in this group, preserving their relative order. */
+  items: DashboardSummaryItem[];
+}
+
+/**
+ * Grouped dashboard summary (issue #543). `groups` contains only non-empty
+ * groups, ordered by actionability, and `total` is the number of items across
+ * all groups. Clients render `groups` directly so financial state, recipient
+ * identity, and recovery choices stay clear on mobile and desktop.
+ */
+export interface DashboardSummary {
+  /** Non-empty groups ordered by actionability. */
+  groups: DashboardSummaryGroup[];
+  /** Total number of items across all groups. */
+  total: number;
+}
+
+/**
+ * Presentation metadata for each actionable payment state, in the order
+ * groups should be rendered. Kept here so clients do not duplicate labels or
+ * ordering rules.
+ */
+export const ACTIONABLE_PAYMENT_STATE_ORDER: ActionablePaymentState[] = [
+  'action_required',
+  'recoverable',
+  'pending',
+  'failed',
+  'completed',
+];
+
+/** User-facing labels for each actionable payment state. */
+export const ACTIONABLE_PAYMENT_STATE_LABELS: Record<ActionablePaymentState, string> = {
+  action_required: 'Action required',
+  recoverable: 'Needs recovery',
+  pending: 'Pending',
+  failed: 'Failed',
+  completed: 'Completed',
+};
+
+/**
+ * Group dashboard summary items by actionable payment state (issue #543).
+ *
+ * Items are bucketed by `state`, empty groups are omitted, and groups are
+ * ordered by `ACTIONABLE_PAYMENT_STATE_ORDER` so the most actionable states
+ * appear first. Item order within each group is preserved. This is a pure
+ * presentation helper over the existing items and does not introduce a second
+ * source of truth.
+ */
+export function groupDashboardSummary(
+  items: DashboardSummaryItem[],
+): DashboardSummary {
+  const buckets = new Map<ActionablePaymentState, DashboardSummaryItem[]>();
+  for (const item of items) {
+    const bucket = buckets.get(item.state);
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      buckets.set(item.state, [item]);
+    }
+  }
+
+  const groups: DashboardSummaryGroup[] = [];
+  for (const state of ACTIONABLE_PAYMENT_STATE_ORDER) {
+    const bucket = buckets.get(state);
+    if (bucket && bucket.length > 0) {
+      groups.push({
+        state,
+        label: ACTIONABLE_PAYMENT_STATE_LABELS[state],
+        items: bucket,
+      });
+    }
+  }
+
+  return { groups, total: items.length };
+}
