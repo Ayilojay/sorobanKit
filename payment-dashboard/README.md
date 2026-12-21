@@ -74,20 +74,17 @@ Before a signature is requested, the review surface shows the complete destinati
 - **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, signing is blocked and an actionable error is shown instead of a partial or guessed destination.
 - **Failure and recovery**: if the destination context cannot be loaded or becomes stale (for example after a network change or draft edit), the review is invalidated and the user must refresh the context before signing. Errors never include credentials, signing material, or private payloads.
 
+## First-payment guided onboarding flow
+
+The dashboard guides a user through their first payment with a step-by-step flow that makes financial state, recipient identity, and recovery choices explicit before anything is signed.
+
+- **Steps**: the flow walks through (1) connecting the wallet and confirming the network, (2) showing the current financial state (available balance for the selected asset identity), (3) choosing the recipient and confirming the resolved primary username, (4) entering the amount and asset, and (5) reviewing the full destination context and simulation result before signing. The same steps and information are presented on mobile and desktop.
+- **Single source of truth**: the onboarding flow reuses the existing payment draft, asset identity, recipient resolution, simulation, and destination-context logic. It does not introduce a second draft, balance, or recipient mapping.
+- **Success path**: after a successful simulation and signature, the flow shows a confirmation with the transaction result and a clear way to finish onboarding or make another payment.
+- **Boundary and invalid input**: an empty or insufficient balance, an unresolved recipient, a missing or malformed destination, or an invalid amount blocks progression with an actionable message on the relevant step rather than advancing with guessed values.
+- **Failure and recovery**: network mismatches, failed simulations, and stale destination context stop the flow at the affected step and offer recovery choices (reconnect/switch network, edit the draft, or refresh the context). Retrying re-runs the affected step against the current draft; errors never include credentials, signing material, private payloads, or sensitive account data.
+- **Assumptions for clients and operators**: onboarding state is derived from the existing draft and wallet/network state, so refreshing or reconnecting resumes from the current state rather than a separate stored progress record.
+
 ## In-view recovery for lazy route chunk failures
 
-Route-level screens are loaded lazily, so a deploy or a flaky connection can leave the browser requesting a chunk that no longer exists. Instead of a blank screen or a dead end, the dashboard recovers in place.
-
-- **Detection**: a failed dynamic import (for example `ChunkLoadError`, `Loading chunk … failed`, or a failed module fetch) is caught by the route error boundary and rendered as an in-view recovery panel rather than an unhandled error.
-- **Recovery actions**: the panel offers **Retry** (re-attempts loading the route chunk without a full page reload) and **Reload** (a full page reload, which fetches the current asset manifest after a deploy). Retry is attempted automatically once before the panel is shown, so a transient network blip recovers without user action.
-- **Repeated failures**: after the automatic retry fails, the panel stays visible and further retries are user-initiated only — the dashboard does not loop or hammer the network. Each manual retry resets the attempt counter.
-- **Network and account changes**: a network change or account switch while the panel is shown clears the pending retry state and re-evaluates the route against the new context, so a chunk failure on one network/account is never carried over to another.
-- **Offline**: when the browser reports it is offline, the panel explains that the connection is unavailable and disables Retry until connectivity returns, then re-enables it.
-- **Diagnostics**: the panel shows an actionable message and a non-sensitive error code (for example the failing chunk name). It never includes credentials, signing material, private payloads, or account data.
-- **Preserved behavior**: non-chunk errors continue to use the existing error handling path; only chunk-load failures get this recovery surface.
-
-## Resuming pending payments after reload
-
-If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the paym
-
-/* … truncated 1938 chars — edit only what you need near the top … */
+Route-level screens are loaded lazily, so a deploy or a flaky connection can leave the browser requesting a chunk that no longer exists. Instead of a b
