@@ -63,6 +63,17 @@ Before a signature is requested, the review surface shows the complete destinati
 - **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, signing is blocked and an actionable error is shown instead of a partial or guessed destination.
 - **Failure and recovery**: if the destination context cannot be loaded or becomes stale (for example after a network change or draft edit), the review is invalidated and the user must refresh the context before signing. Errors never include credentials, signing material, or private payloads.
 
+## One-handed controls on narrow-screen payment review
+
+On narrow (mobile) viewports the payment review surface switches to a one-handed layout so the primary actions stay within thumb reach while the financial state and recipient identity remain visible.
+
+- **Thumb-reachable action bar**: the primary review actions (simulate, sign, and the recovery/retry action) are pinned to the bottom of the viewport on narrow screens, sized for touch, and ordered so the safe/primary action is easiest to reach. Desktop keeps the existing inline action placement.
+- **Financial state and recipient identity stay in view**: the amount, asset, network, and resolved recipient identity (primary username, plus the alias used for lookup when applicable) are shown in a compact summary above the action bar, derived from the same resolved payment draft used for simulation and signing — no second source of truth.
+- **Recovery choices are explicit**: when the review is blocked or stale (unresolved recipient, malformed destination, network mismatch, failed simulation, or a stale simulation result), the action bar surfaces the actionable recovery choice (e.g. refresh destination context, re-run simulation, or fix the draft) instead of a disabled sign button with no explanation.
+- **Boundary and invalid input**: on very short viewports the action bar must not cover the summary; the review content scrolls above it. If the recipient or destination cannot be resolved, signing stays blocked and the actionable error is shown in the bar.
+- **Failure handling**: errors shown in the one-handed bar follow the same rules as the rest of the review — actionable, and never including credentials, signing material, or private payloads.
+- **Assumption for clients and operators**: the one-handed layout is a presentation-only change driven by viewport width; it does not alter the payment draft, simulation, or signing contract, and desktop behavior is unchanged.
+
 ## Resuming pending payments after reload
 
 If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
@@ -79,29 +90,4 @@ The dashboard distinguishes two separate stages of a payment so users never mist
 - **App submission**: once the user signs and the dashboard hands the transaction to the network/provider, the payment enters the *submitted* state. This only means the app has accepted and broadcast the request — it is **not** proof that the payment has been confirmed.
 - **Network confirmation**: the payment is only shown as *confirmed* after the network reports it as included/finalized. Until then the UI keeps the payment in a pending/confirming state and never labels it as complete.
 - **Single source of truth**: both states are derived from the same operation reference and server-side status lookup used for resuming pending payments — the dashboard does not track a separate confirmation state locally.
-- **Boundary and failure handling**: if the status lookup fails or times out, the payment remains *submitted / confirming* with an actionable retry option rather than being marked confirmed or failed. A submission error is reported as a submission failure (the payment was not broadcast), which is distinct from a confirmation failure (the payment was broadcast but not yet confirmed).
-- **Recovery**: users can retry the read-only status lookup at any time; retrying never resubmits the payment. Errors and diagnostics never include credentials, signing material, or private payloads.
-- **Assumption for clients and operators**: confirmation is determined by the backend/network status endpoint; the dashboard only reflects the reported state and does not infer confirmation from submission success.
-
-## Dashboard summary layout
-
-Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
-
-- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
-- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
-- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
-- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
-
-Validation:
-
-```bash
-npm run test -- --run src/dashboard
-npm run lint
-npm run build
-```
-
-## Sticky payment summary on long mobile forms
-
-Long payment forms keep a compact payment summary visible while
-
-/* … truncated 1962 chars — edit only what you need near the top … */
+- **Boundary and failure handling**: if the status lookup fails or times out, the payment remains *submitted / confirming* with an actionable retry option rather than being marked confirmed or failed. A submission error is reported a
