@@ -109,3 +109,46 @@ export interface PaymentSummaryValidation {
   /** Recovery choices relevant to the current validation state. */
   recovery: RecoveryChoice[];
 }
+
+/**
+ * Payment lifecycle stages (issue #546):
+ *
+ * App submission and network confirmation are distinct states and must not be
+ * conflated. `submitted` means the app has accepted and dispatched the
+ * payment request; it does NOT mean the payment has settled. `confirmed`
+ * means the network has confirmed the payment. Clients must present these
+ * stages separately so users understand whether a payment is merely in flight
+ * or actually settled, and must offer recovery choices appropriate to the
+ * current stage.
+ *
+ * - `submitted` is the app-side acknowledgement; it is the single source of
+ *   truth for "the app accepted this payment".
+ * - `confirmed` is the network-side acknowledgement; it is the single source
+ *   of truth for "the network settled this payment".
+ * - `failed` indicates the payment did not complete; `recovery` lists the
+ *   choices available to the user from this state.
+ *
+ * Clients should never render `submitted` as if it were `confirmed`, and
+ * should surface `recovery` whenever the payment is not yet confirmed.
+ */
+export type PaymentStage = 'submitted' | 'confirmed' | 'failed';
+
+/**
+ * Payment status distinguishing app submission from network confirmation
+ * (issue #546). `stage` is the authoritative lifecycle state; `submittedAt`
+ * and `confirmedAt` are optional timestamps for the respective stages and
+ * must not be inferred from one another. `recovery` lists the choices
+ * available to the user for the current stage.
+ */
+export interface PaymentStatus {
+  /** Authoritative lifecycle stage of the payment. */
+  stage: PaymentStage;
+  /** When the app accepted and dispatched the payment, if submitted. */
+  submittedAt?: string;
+  /** When the network confirmed the payment, if confirmed. */
+  confirmedAt?: string;
+  /** Actionable, user-safe message describing the current stage. */
+  message?: string;
+  /** Recovery choices available to the user for the current stage. */
+  recovery: RecoveryChoice[];
+}

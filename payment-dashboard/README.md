@@ -5,7 +5,7 @@ This template provides a minimal setup to get React working in Vite with HMR and
 Currently, two official plugins are available:
 
 - [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
 
 ## React Compiler
 
@@ -72,6 +72,17 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 - **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
 - **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
 
+## App submission vs. network confirmation
+
+The dashboard distinguishes two separate stages of a payment so users never mistake a local submission for on-chain finality.
+
+- **App submission**: once the user signs and the dashboard hands the transaction to the network/provider, the payment enters the *submitted* state. This only means the app has accepted and broadcast the request — it is **not** proof that the payment has been confirmed.
+- **Network confirmation**: the payment is only shown as *confirmed* after the network reports it as included/finalized. Until then the UI keeps the payment in a pending/confirming state and never labels it as complete.
+- **Single source of truth**: both states are derived from the same operation reference and server-side status lookup used for resuming pending payments — the dashboard does not track a separate confirmation state locally.
+- **Boundary and failure handling**: if the status lookup fails or times out, the payment remains *submitted / confirming* with an actionable retry option rather than being marked confirmed or failed. A submission error is reported as a submission failure (the payment was not broadcast), which is distinct from a confirmation failure (the payment was broadcast but not yet confirmed).
+- **Recovery**: users can retry the read-only status lookup at any time; retrying never resubmits the payment. Errors and diagnostics never include credentials, signing material, or private payloads.
+- **Assumption for clients and operators**: confirmation is determined by the backend/network status endpoint; the dashboard only reflects the reported state and does not infer confirmation from submission success.
+
 ## Dashboard summary layout
 
 Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
@@ -91,25 +102,6 @@ npm run build
 
 ## Sticky payment summary on long mobile forms
 
-Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
+Long payment forms keep a compact payment summary visible while
 
-- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
-- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
-- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
-- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
-- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
-
-Validation:
-
-```bash
-npm run test -- --run src/payment
-npm run lint
-npm run build
-```
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and 
-
-/* … truncated 1214 chars — edit only what you need near the top … */
+/* … truncated 1962 chars — edit only what you need near the top … */
