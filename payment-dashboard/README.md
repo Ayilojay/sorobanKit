@@ -5,7 +5,7 @@ This template provides a minimal setup to get React working in Vite with HMR and
 Currently, two official plugins are available:
 
 - [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
 
 ## React Compiler
 
@@ -52,6 +52,23 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 - **Bound to account and network**: the persisted reference is stored together with the account and network it was created for. On reload it is only resumed when the currently connected account and network match; otherwise it is discarded.
 - **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
 - **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
+
+## Dashboard summary layout
+
+Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
+
+- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
+- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
+- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
+- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
+
+Validation:
+
+```bash
+npm run test -- --run src/dashboard
+npm run lint
+npm run build
+```
 
 ## Theming (light / dark)
 
@@ -121,4 +138,6 @@ npm run test:visual -- --update   # regenerate baselines after an approved chang
 
 ## Expanding the ESLint configuration
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+If you are developing a production application, we recommend usi
+
+/* … truncated 279 chars — edit only what you need near the top … */
