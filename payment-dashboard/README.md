@@ -81,25 +81,18 @@ Users can choose how the dashboard summary is laid out. The choice is a display-
 - **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
 - **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
 
+## Virtualized payment history
+
+Long payment histories are rendered with windowed virtualization so only the rows near the viewport are mounted, keeping scrolling smooth as history grows.
+
+- **Preserved content and interactions**: each row renders the same payment item content and interactions (status, amount, counterparty, and row actions) as before; virtualization only changes how many rows are mounted at once.
+- **Single source of truth**: the virtualized list renders directly from the existing payment history data returned by the API — the dashboard does not keep a second copy or re-fetch per row.
+- **Account and network changes**: when the connected account or network changes, the list resets its scroll position and discards in-flight history requests so rows from a previous account/network are never shown.
+- **Slow or failed requests**: while history is loading, a loading state is shown; on failure, an actionable, non-sensitive error is surfaced with a retry action. Responses that arrive after the account/network changed or after a newer request was issued are ignored (stale-response protection).
+- **Errors and diagnostics**: history errors never include credentials, signing material, private payloads, or sensitive account data.
+
 ## Support reference on unexpected API errors
 
-When an API request fails unexpectedly (for example a 5xx response, a network failure, or a malformed/unparseable response), the dashboard surfaces a **support reference** alongside the error message so users can quote it when contacting support.
+When an API request fails unexpectedly (for example a 5xx response, a network failure, or a malformed/unparseable response), the dashboard surfaces a **
 
-- **What is shown**: the error notification includes a short, opaque support reference (a correlation/request id). The reference is displayed only for unexpected errors; expected, user-actionable errors (such as validation failures or a recipient that cannot be resolved) keep their existing messages and do not show a reference.
-- **Where it comes from**: the reference is taken from the API response's correlation/request id header when present, and otherwise generated client-side for the failed request. It is derived from the existing API error handling path — the dashboard does not introduce a second error source of truth.
-- **Safe and actionable**: the reference is an opaque identifier only. Error messages and references never include credentials, signing material, private payloads, or sensitive account data.
-- **Preserved behavior**: expected errors, account changes, network changes, and slow or failed requests keep their existing handling; the reference is additive and does not change retry, recovery, or cancellation behavior.
-
-Validation:
-
-```bash
-npm run test -- --run src/dashboard
-npm run lint
-npm run build
-```
-
-## Sticky payment summary on long mobile forms
-
-Long payment forms keep a compact payment summary visible while
-
-/* … truncated 1962 chars — edit only what you need near the top … */
+/* … truncated 1415 chars — edit only what you need near the top … */
