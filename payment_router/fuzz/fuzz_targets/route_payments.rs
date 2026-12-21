@@ -114,6 +114,16 @@ fuzz_target!(|input: FuzzInput| {
         });
     }
 
+    // Snapshot state before routing so we can assert that a rejected batch
+    // leaves the contract untouched (atomicity) and that accepted batches
+    // respect the configured amount limit and fee accounting invariants.
+    let balances_before: Vec<i128> = recipients
+        .iter()
+        .map(|r| sac.balance(r))
+        .collect();
+    let treasury_before = sac.balance(&treasury);
+    let total_fees_before = client.get_total_fees();
+
     // Only the absence of a panic/trap matters here — any `Err` is a graceful
     // rejection, which is the behavior this fuzz target verifies. When the
     // batch contains a negative amount, the contract must reject it with
@@ -121,6 +131,56 @@ fuzz_target!(|input: FuzzInput| {
     let result = client.try_route_payments(&payments);
     if has_negative_amount {
         assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+    }
+
+    let has_over_limit_amount = input
+        .payments
+        .iter()
+        .take(MAX_PAYMENTS)
+        .any(|p| p.amount > MAX_AMOUNT);
+
+    match &result {
+        Ok(()) => {
+            // Accepted batches must never contain an amount above the
+            // configured limit (issue #609).
+            assert!(
+                !has_over_limit_amount,
+                "accepted a payment amount above the configured limit"
+            );
+            // Fee totals must be monotonic and must never overflow or wrap
+            // (issue #610).
+            let total_fees_after = client.get_total_fees();
+            assert!(
+                total_fees_after >= total_fees_before,
+                "total fees decreased after routing"
+            );
+            let treasury_after = sac.balance(&treasury);
+            assert!(
+                treasury_after >= treasury_before,
+                "treasury balance decreased after routing"
+            );
+        }
+        Err(_) => {
+            // A rejected batch must not mutate any recipient balance, the
+            // treasury balance, or the accumulated fee total.
+            for (i, recipient) in recipients.iter().enumerate() {
+                assert_eq!(
+                    sac.balance(recipient),
+                    balances_before[i],
+                    "rejected batch mutated a recipient balance"
+                );
+            }
+            assert_eq!(
+                sac.balance(&treasury),
+                treasury_before,
+                "rejected batch mutated the treasury balance"
+            );
+            assert_eq!(
+                client.get_total_fees(),
+                total_fees_before,
+                "rejected batch mutated the total fee accumulator"
+            );
+        }
     }
 
     // Interleave refund operations with the routing call above. Each call is

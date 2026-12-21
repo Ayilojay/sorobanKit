@@ -411,6 +411,58 @@ Because the window is time-based, it no longer drifts with ledger close times
 (which average ~5 seconds but are not guaranteed), so the limit resets when
 users expect it to.
 
+#### Amount-limit boundaries
+
+The daily limit is enforced per user and per token, and the comparison is
+**inclusive**: a payment is accepted when the resulting total for the current
+window is less than or equal to the configured limit, and rejected with
+`DailyLimitExceeded` only when it would push the total strictly above it.
+
+- A payment that brings the window total to exactly the limit succeeds; the
+  next payment in the same window fails, even for the smallest unit.
+- The window is half-open: `[last_reset, last_reset + 86_400)`. A payment at
+  `last_reset + 86_399` still counts against the current window; a payment at
+  `last_reset + 86_400` (or later) opens a fresh window and resets the counter
+  before the limit is checked.
+- A single payment larger than the limit fails regardless of the current total.
+- Failed payments never consume limit headroom, because the whole batch is
+  rolled back.
+
+#### Fee accumulation overflow
+
+Fee totals are accumulated with checked arithmetic. If adding a payment's fee
+to the running total would exceed the `i128` range, the call fails with
+`FeeOverflow` and the entire batch is rolled back — no partial transfers, fee
+credits, or events are persisted. Clients should treat `FeeOverflow` as a
+non-retryable configuration error (the fee rate or batch size is too large) and
+surface it rather than retrying the same payload.
+
+#### Supported token interface
+
+Before a token can be routed, the contract validates that it implements the
+supported Soroban token interface. A token that does not is rejected with
+`UnsupportedToken` when routing is enabled for it (and on any `route_payments`
+call that references it), so an incompatible asset can never be enabled for
+routing by mistake.
+
+The required interface is the standard Soroban token contract surface used by
+the router: `transfer`, `transfer_from`, `balance`, `decimals`, `name`, and
+`symbol`, with the standard argument and return types. Validation is performed
+on-chain; there is no off-chain allow-list to keep in sync. If a token is
+upgraded to a compatible interface later, re-enable routing for it and the
+check runs again.
+
+#### Refund-liability protection
+
+Tokens credited to users' refund ledgers (`DataKey::RefundBalance(user, token)`)
+are liabilities of the contract and are never recoverable by an admin. The
+emergency withdrawal path refuses to move any amount that would leave the
+contract's token balance below the sum of outstanding refund balances for that
+token, failing with `RefundLiabilityExceeded`. Only the surplus above total
+refund liabilities can be withdrawn. This preserves the invariant that every
+credited refund remains fully backed and claimable via `withdraw_refund` /
+`claim_all_refunds`.
+
 ### Contract TypeScript bindings
 
 The TypeScript client for the `payment_router` contract lives in
@@ -1121,6 +1173,10 @@ Users can query and withdraw their credited refunds at any time using the pull-b
 - `withdraw_refund(user: Address, token: Address, amount: i128) -> Result<(), Error>`: Withdraw a specific amount of credited tokens.
 - `claim_all_refunds(user: Address, token: Address) -> Result<i128, Error>`: Claim and withdraw the entire available refund balance in a single transaction.
 
+Refund balances are contract liabilities: emergency admin withdrawals cannot
+touch tokens backing them (see
+[Refund-liability protection](#refund-liability-protection)).
+
 ## Smart Contract Deployment & Upgrades
 
 The repository includes a dedicated CLI tool (`scripts/deploy.js` and `./scripts/deploy_contract.sh`) to automate WASM compilation, optimization, network deployment, contract initialization, and contract upgrades.
@@ -1394,3 +1450,15 @@ See [LICENSE](LICENSE).
 
 <!-- handsoff-issue-474 -->
 - #474: SLO definitions for registration, federation lookup, and payment flows are documented but not yet wired to alerting
+
+<!-- handsoff-issue-609 -->
+- #609: Amount-limit transitions are covered at every boundary (exact limit, one unit over, window expiry at 86,400s)
+
+<!-- handsoff-issue-610 -->
+- #610: Fee-total accumulation uses checked arithmetic and fails with `FeeOverflow` instead of wrapping
+
+<!-- handsoff-issue-611 -->
+- #611: Emergency withdrawal refuses to move tokens backing outstanding refund liabilities (`RefundLiabilityExceeded`)
+
+<!-- handsoff-issue-612 -->
+- #612: Routing enablement validates the supported token interface and rejects incompatible tokens with `UnsupportedToken`

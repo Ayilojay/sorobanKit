@@ -102,6 +102,10 @@ fuzz_target!(|data: &[u8]| {
                 let _ = client.try_claim_all_refunds(&user);
             }
         }
+
+        // After every operation the contract must remain fully funded: its token
+        // balance must cover the total outstanding refund liability.
+        assert_refunds_fully_funded(&client, &token_client, &users);
     }
 
     // Final invariant: balances are non-negative and token balance is consistent.
@@ -115,4 +119,30 @@ fuzz_target!(|data: &[u8]| {
         let tb = token_client.balance(&user);
         assert!(tb >= 0, "token balance must never be negative");
     }
+
+    // Final funding invariant check.
+    assert_refunds_fully_funded(&client, &token_client, &users);
 });
+
+/// Asserts that the contract's token balance is at least the sum of all
+/// outstanding refund balances, i.e. refunds remain fully funded.
+fn assert_refunds_fully_funded(
+    client: &PaymentRouterClient,
+    token_client: &TokenClient,
+    users: &Vec<Address>,
+) {
+    let mut total_liability: i128 = 0;
+    for user in users.iter() {
+        if let Ok(Ok(balance)) = client.try_get_refund_balance(&user) {
+            assert!(balance >= 0, "refund balance must never be negative");
+            total_liability = total_liability
+                .checked_add(balance)
+                .expect("total refund liability overflowed");
+        }
+    }
+    let contract_balance = token_client.balance(&client.address);
+    assert!(
+        contract_balance >= total_liability,
+        "contract token balance must cover total refund liability"
+    );
+}

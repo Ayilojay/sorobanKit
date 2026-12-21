@@ -3,7 +3,7 @@
   "info": {
     "title": "Stellar Tags API",
     "version": "1.0.0",
-    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.",
+    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Token interface and contract error semantics\n\n- **Supported token interface**: before a token is enabled for routing, the contract validates that it implements the expected SEP-41 token interface (the standard `transfer`, `transfer_from`, `approve`, `allowance`, `balance`, and `decimals` entry points with the expected signatures). Tokens that do not satisfy the interface are rejected with `UNSUPPORTED_TOKEN` and are never routed to.\n- **Fee-total accumulation**: fee totals are accumulated with checked arithmetic. An accumulation that would overflow the token's integer range fails atomically with `FEE_OVERFLOW`; no partial state is persisted and no funds move.\n- **Refund liability protection**: recovery/withdrawal operations may never move more than the outstanding refund liability. Attempts to recover tokens backing user refunds are rejected with `RECOVERY_EXCEEDS_REFUND_LIABILITY` and leave balances unchanged.\n- **Compatibility**: these are additive error codes. Existing error codes, fields, and status codes are unchanged; clients that do not recognize a code should fall back to their generic error handling and must not auto-retry non-retryable codes.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.",
     "license": {
       "name": "MIT"
     }
@@ -972,7 +972,7 @@
         "name": "token",
         "in": "path",
         "required": true,
-        "description": "Token identifier (asset code or contract address)",
+        "description": "Token identifier (asset code or contract address). The token must implement the supported SEP-41 token interface (`transfer`, `transfer_from`, `approve`, `allowance`, `balance`, `decimals`) before it can be enabled for routing; unsupported tokens are rejected with `UNSUPPORTED_TOKEN`.",
         "schema": { "type": "string" }
       },
       "IdempotencyKeyParam": {
@@ -1047,6 +1047,24 @@
       },
       "StepUpRequired": {
         "description": "A confirmed step-up challenge is required for this high-impact action",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "UnsupportedToken": {
+        "description": "The token does not implement the supported token interface and cannot be enabled for routing (`UNSUPPORTED_TOKEN`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "FeeOverflow": {
+        "description": "Fee-total accumulation would overflow the token's integer range; the operation failed atomically with no state change (`FEE_OVERFLOW`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "RecoveryExceedsRefundLiability": {
+        "description": "Recovery would move tokens backing user refunds; recovery may not exceed the outstanding refund liability (`RECOVERY_EXCEEDS_REFUND_LIABILITY`)",
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
         }
@@ -1254,7 +1272,10 @@
                   "STEP_UP_REQUIRED",
                   "STEP_UP_CHALLENGE_EXPIRED",
                   "STEP_UP_CHALLENGE_REUSED",
-                  "STEP_UP_CHALLENGE_MISMATCH"
+                  "STEP_UP_CHALLENGE_MISMATCH",
+                  "UNSUPPORTED_TOKEN",
+                  "FEE_OVERFLOW",
+                  "RECOVERY_EXCEEDS_REFUND_LIABILITY"
                 ]
               },
               "message": {
@@ -1562,6 +1583,20 @@
           "wasmHash": { "type": "string" },
           "status": { "type": "string", "enum": ["accepted", "in_progress", "succeeded", "failed"] },
           "auditId": { "type": "string", "description": "Audit record correlating actor, action, payload hash, and challenge id" }
+        }
+      },
+      "TokenInterfaceRequirement": {
+        "type": "object",
+        "description": "Interface a token must satisfy before it can be enabled for routing. Tokens failing validation are rejected with `UNSUPPORTED_TOKEN`.",
+        "required": ["standard", "entryPoints"],
+        "properties": {
+          "standard": { "type": "string", "enum": ["SEP-41"] },
+          "entryPoints": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Required token entry points with their expected signatures",
+            "example": ["transfer", "transfer_from", "approve", "allowance", "balance", "decimals"]
+          }
         }
       }
     }
