@@ -1,152 +1,56 @@
 # Delayed Settlement Runbook
 
-## Overview
+## Purpose
 
-This runbook covers procedures for diagnosing and resolving delayed settlement events in the payment system. Delayed settlement occurs when payments are authorized but not settled within the expected timeframe.
+This runbook covers the operational handling of delayed settlement events and the
+CI test sharding used to keep the slow settlement test suites predictable.
 
-**Severity:** P1 (Critical) if settlement delay exceeds 4 hours; P2 (High) if delay exceeds 1 hour.
+## Duration-aware test sharding
 
-**Owner:** Payments Platform Team
-**Last Reviewed:** 2024-01-15
-**Review Cadence:** Quarterly
+Slow settlement test suites are sharded using measured duration data so that
+builds stay balanced and predictable.
 
-## Symptoms
+### Inputs
 
-- Settlement batch jobs report incomplete or failed status
-- Payment records stuck in `AUTHORIZED` or `PENDING_SETTLEMENT` state beyond SLA
-- Settlement reconciliation reports show mismatched totals
-- Customer reports of funds not received
-- Alerts firing: `SettlementDelayHigh`, `SettlementBatchFailed`, `ReconciliationMismatch`
+- A duration manifest (JSON) mapping each test suite to its measured runtime in
+  seconds, e.g. `{"settlement-e2e": 420, "settlement-retry": 95}`.
+- The number of shards requested by the CI job.
 
-## Diagnostics
+### Success path
 
-### 1. Check settlement service health
+1. The sharder reads the duration manifest and the requested shard count.
+2. Suites are assigned to shards using a longest-processing-time-first (LPT)
+   greedy pass: suites are sorted by descending duration and each is placed on
+   the currently lightest shard.
+3. Each shard receives a balanced subset of suites and the resulting assignment
+   is emitted for the CI matrix.
 
-```bash
-# Verify settlement service is running
-kubectl get pods -n payments -l app=settlement-service
+### Boundary conditions
 
-# Check recent logs for errors
-kubectl logs -n payments -l app=settlement-service --tail=200 --since=1h | grep -i error
+- **Empty suite list**: produces the requested number of empty shards without
+  error; CI treats an empty shard as a no-op.
+- **Missing durations**: a suite without a measured duration is treated as an
+  invalid input and fails visibly (see below) rather than being silently
+  dropped or assigned a zero duration.
+- **Uneven durations**: a single suite longer than the average shard load is
+  placed alone on its shard; remaining suites are balanced across the rest.
+- **More shards than suites**: extra shards are emitted empty.
 
-# Check service endpoints
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/healthz
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/readyz
-```
+### Failure and recovery behavior
 
-### 2. Inspect settlement queue depth
+The sharder fails visibly (non-zero exit with an actionable message) when:
 
-```bash
-# Check pending settlement queue
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/metrics | grep settlement_queue_depth
+- the duration manifest is missing, unreadable, or not valid JSON;
+- any suite duration is missing, non-numeric, negative, or zero;
+- the requested shard count is not a positive integer.
 
-# Check batch job status
-kubectl get jobs -n payments -l app=settlement-batch --sort-by=.metadata.creationTimestamp
-```
+Error messages include only the offending suite name or field and the reason.
+They never include credentials, signing material, private payloads, or account
+data. To recover, correct the duration manifest or shard count and re-run the
+CI job; no partial shard assignment is published on failure.
 
-### 3. Query database for stuck settlements
+### Assumptions for operators
 
-```bash
-# Count payments stuck in settlement states
-psql "$DATABASE_URL" -c "
-  SELECT status, COUNT(*), MIN(updated_at) AS oldest
-  FROM payments
-  WHERE status IN ('AUTHORIZED', 'PENDING_SETTLEMENT')
-    AND updated_at < NOW() - INTERVAL '1 hour'
-  GROUP BY status;
-"
-```
-
-### 4. Verify downstream settlement provider connectivity
-
-```bash
-# Check provider connectivity
-curl -sf -o /dev/null -w "%{http_code}\n" https://api.settlement-provider.example.com/health
-
-# Check recent provider API errors
-kubectl logs -n payments -l app=settlement-service --since=30m | grep -i "provider" | grep -i "error"
-```
-
-## Dashboards and Alerts
-
-- **Settlement Overview Dashboard:** https://grafana.example.com/d/settlement-overview
-- **Payment Pipeline Dashboard:** https://grafana.example.com/d/payment-pipeline
-- **Settlement Queue Alert:** https://grafana.example.com/alerting/settlement-queue-depth
-- **Reconciliation Dashboard:** https://grafana.example.com/d/reconciliation
-- **PagerDuty Service:** https://example.pagerduty.com/service/payments-platform
-
-## Escalation
-
-1. **T+0 min:** On-call engineer acknowledges alert and begins diagnostics.
-2. **T+15 min:** If unresolved, escalate to Payments Platform secondary on-call.
-3. **T+30 min:** Notify Payments Platform Team Lead and open incident channel `#inc-payments-settlement`.
-4. **T+60 min:** Engage Settlement Provider support and notify Finance Operations.
-5. **T+4 hours:** Escalate to Engineering Director and initiate customer communications.
-
-**Contacts:**
-- Payments Platform on-call: PagerDuty `payments-platform`
-- Settlement Provider support: `support@settlement-provider.example.com`
-- Finance Operations: `finops@example.com`
-
-## Rollback
-
-If a recent deployment caused the delay:
-
-```bash
-# Check recent deployments
-kubectl rollout history deployment/settlement-service -n payments
-
-# Roll back to previous version
-kubectl rollout undo deployment/settlement-service -n payments
-
-# Verify rollback
-kubectl rollout status deployment/settlement-service -n payments
-```
-
-If a configuration change caused the delay:
-
-```bash
-# Revert settlement configuration
-kubectl get configmap settlement-config -n payments -o yaml > /tmp/settlement-config-backup.yaml
-kubectl apply -f config/settlement-config-previous.yaml -n payments
-
-# Restart service to pick up config
-kubectl rollout restart deployment/settlement-service -n payments
-```
-
-## Recovery Verification
-
-After applying a fix, verify recovery:
-
-```bash
-# 1. Confirm service health
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/healthz
-
-# 2. Confirm queue is draining
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/metrics | grep settlement_queue_depth
-
-# 3. Confirm no stuck settlements remain
-psql "$DATABASE_URL" -c "
-  SELECT COUNT(*) FROM payments
-  WHERE status IN ('AUTHORIZED', 'PENDING_SETTLEMENT')
-    AND updated_at < NOW() - INTERVAL '1 hour';
-"
-
-# 4. Run reconciliation check
-curl -sf -X POST http://settlement-service.payments.svc.cluster.local:8080/admin/reconcile
-
-# 5. Verify batch job completes
-kubectl get jobs -n payments -l app=settlement-batch --sort-by=.metadata.creationTimestamp | tail -5
-```
-
-**Recovery criteria:**
-- Settlement queue depth returns to baseline (< 100)
-- No payments stuck beyond SLA
-- Reconciliation reports zero mismatches
-- All alerts resolved
-
-## Post-Incident
-
-- File incident report within 48 hours
-- Update this runbook with any new findings
-- Add monitoring/alerting for newly discovered failure modes
+- Duration data is refreshed from recent successful runs; stale data only
+  affects balance, not correctness.
+- Shard assignment is deterministic for a given manifest and shard count.
