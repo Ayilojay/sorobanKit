@@ -145,6 +145,59 @@ kubectl get jobs -n payments -l app=settlement-batch --sort-by=.metadata.creatio
 - Reconciliation reports zero mismatches
 - All alerts resolved
 
+## Soft-Delete Retention and Restoration
+
+Payments and settlement records are soft-deleted rather than physically removed. A soft-deleted record is marked with a `deleted_at` timestamp and is excluded from normal settlement, reconciliation, and reporting queries. This section documents the retention window, restoration path, and purge behavior so operators and integrators can reason about delayed-settlement incidents that involve deleted records.
+
+### Retention window
+
+- Soft-deleted records are retained for a configurable retention window before they become eligible for purge. The window is controlled by the `SOFT_DELETE_RETENTION_DAYS` setting on the settlement service (default: **30 days**).
+- The retention window is measured from `deleted_at`. A record is eligible for purge once `NOW() - deleted_at >= retention window`.
+- **Environment-specific behavior:** the retention window may differ between environments. Staging and development environments typically use a shorter window (e.g. 7 days) to keep test data small, while production uses the full default. Always confirm the effective value before relying on a cutoff:
+
+```bash
+kubectl get configmap settlement-config -n payments -o jsonpath='{.data.SOFT_DELETE_RETENTION_DAYS}'
+```
+
+- Purge is performed by a scheduled job (`settlement-purge`) that runs periodically. Purge timing is therefore approximate: a record past the retention cutoff is not guaranteed to be removed immediately, only on the next purge run. Check the purge job schedule and last run before assuming a record is gone:
+
+```bash
+kubectl get cronjobs -n payments -l app=settlement-purge
+kubectl get jobs -n payments -l app=settlement-purge --sort-by=.metadata.creationTimestamp | tail -5
+```
+
+### Restoration path
+
+Soft-deleted records within the retention window can be restored through the settlement service admin endpoint:
+
+```bash
+curl -sf -X POST \
+  http://settlement-service.payments.svc.cluster.local:8080/admin/payments/<payment_id>/restore
+```
+
+- **Success path:** restoration clears `deleted_at` and returns the record to its prior status. The record becomes visible to settlement and reconciliation queries again. Restoration is idempotent: restoring an already-active record is a no-op and returns success.
+- **Boundary condition (at or past the retention cutoff):** if `NOW() - deleted_at >= retention window`, the record is no longer eligible for restoration. The endpoint returns `409 Conflict` with a message indicating the record is past the retention window. If the purge job has already removed the record, the endpoint returns `404 Not Found`.
+- **Failure and recovery:** if restoration fails due to a transient error (e.g. database unavailable), the record remains soft-deleted and the operation can be retried safely. Restoration does not re-trigger settlement automatically; after restoring a record involved in a delayed-settlement incident, re-run reconciliation (see Recovery Verification) to confirm totals.
+
+### Operator assumptions and caveats
+
+- Soft-deleted records are invisible to standard settlement and reconciliation queries. When investigating a delayed settlement, check for soft-deleted records explicitly before concluding a payment is missing:
+
+```bash
+psql "$DATABASE_URL" -c "
+  SELECT id, status, deleted_at
+  FROM payments
+  WHERE deleted_at IS NOT NULL
+    AND deleted_at > NOW() - INTERVAL '30 days'
+  ORDER BY deleted_at DESC
+  LIMIT 50;
+"
+```
+
+- Do not rely on a fixed retention duration across environments; read the effective `SOFT_DELETE_RETENTION_DAYS` value as shown above.
+- Purge is irreversible. Once a record is purged it cannot be restored through the API; recovery would require a database backup restore, which is outside the scope of this runbook.
+- Restoration endpoints are admin-only and require the same access controls as other `/admin` endpoints; do not expose them to external clients.
+
 ## Post-Incident
 
 - File incident report within 48 hours
