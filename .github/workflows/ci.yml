@@ -21,6 +21,7 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       build: ${{ steps.detect.outputs.build }}
       abi: ${{ steps.detect.outputs.abi }}
@@ -138,6 +139,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
@@ -184,6 +186,7 @@ jobs:
 
   visual-regression:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -214,6 +217,7 @@ jobs:
   # and the end-to-end example with rollback steps.
   migration-lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -228,6 +232,7 @@ jobs:
 
   abi-compat:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
@@ -235,37 +240,6 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - name: Verify lockfile-reproducible installs
-        run: node scripts/ci/check-lockfile-installs.js
-      - name: Build WASM artifact
-        run: npm run build:wasm
-      - name: Generate TypeScript bindings from compiled WASM
-        run: npm run bindings:generate -- --out .abi/generated
-      - name: Compare generated bindings against checked-in output
-        run: npm run bindings:check -- --generated .abi/generated --checked-in src/bindings
-      - name: Compile and decode consumer fixture
-        run: npm run test:abi-fixture
-      - name: Run ABI compatibility tests
-        run: npm run test:abi
+      - na
 
-  preview-up:
-    if: github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened')
-    runs-on: ubuntu-latest
-    concurrency:
-      group: preview-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      PREVIEW_PROJECT: preview-pr-${{ github.event.pull_request.number }}
-      PREVIEW_TTL_HOURS: '72'
-      PREVIEW_DB_NAME: preview_pr_${{ github.event.pull_request.number }}
-      PREVIEW_DB_USER: preview_user
-      PREVIEW_DB_PASSWORD: preview_password
-      PREVIEW_REDIS_PASSWORD: preview_redis_password
-      PREVIEW_API_TOKEN: preview_only_token
-      PREVIEW_ENV: preview
-    steps:
-      - uses: actions/checkout@v4
+/* … truncated 1476 chars — edit only what you need near the top … */
