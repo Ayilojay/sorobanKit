@@ -67,6 +67,41 @@ curl -sf -o /dev/null -w "%{http_code}\n" https://api.settlement-provider.exampl
 kubectl logs -n payments -l app=settlement-service --since=30m | grep -i "provider" | grep -i "error"
 ```
 
+### 5. Validate settlement configuration
+
+Configuration validation runs at service startup and on every config reload. A failed validation prevents the service from accepting new settlement work, so a misconfigured `settlement-config` ConfigMap is a common cause of delayed settlement.
+
+**Success path:** the service logs `settlement config validated` and `/readyz` returns `200`. Validation checks required keys, value ranges, and provider connectivity settings before the service reports ready.
+
+**Boundary conditions:**
+- Queue depth thresholds and batch sizes must be positive integers within the documented range; values at the boundary are accepted, values outside are rejected.
+- Timeout and retry settings must be non-negative; `0` disables retries and is valid.
+- Provider endpoint URLs must use `https://`; plain `http://` is rejected outside local development.
+
+**Invalid-input failures:** validation errors are returned as structured messages naming the offending key and the expected constraint (for example `settlement.batchSize: must be between 1 and 1000`). Error messages never include secret values, signing material, or full provider credentials — only the key name and constraint. If a required secret is missing, the error reports the key name, not its value.
+
+**Recovery:** fix the offending key in the ConfigMap, then restart the service to re-run validation:
+
+```bash
+# Inspect the current configuration (redact secrets before sharing)
+kubectl get configmap settlement-config -n payments -o yaml
+
+# Check validation errors from the last startup
+kubectl logs -n payments -l app=settlement-service --since=10m | grep -i "config"
+
+# Apply the corrected configuration and restart
+kubectl apply -f config/settlement-config.yaml -n payments
+kubectl rollout restart deployment/settlement-service -n payments
+kubectl rollout status deployment/settlement-service -n payments
+```
+
+**Environment-specific behavior:**
+- **Local development:** `http://` provider endpoints and relaxed timeout bounds are permitted; validation warnings are logged but do not block startup.
+- **Staging and production:** validation is strict and blocks readiness on any error. Secrets are sourced from the cluster secret store, not the ConfigMap; a missing secret fails validation with the key name only.
+- **API integrators:** configuration changes that alter validation rules are backward compatible within a major version; new required keys are introduced with defaults so existing configurations continue to validate.
+
+> **Security note:** never paste raw ConfigMap output or environment variables containing credentials, signing keys, or provider tokens into incident channels or tickets. Redact secret values before sharing diagnostics.
+
 ## Dashboards and Alerts
 
 - **Settlement Overview Dashboard:** https://grafana.example.com/d/settlement-overview

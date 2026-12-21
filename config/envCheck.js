@@ -5,6 +5,33 @@
  *
  * Fails fast on missing required configuration and warns about optional
  * configuration that enables Redis-backed features.
+ *
+ * Troubleshooting guide (see also docs/configuration-validation.md):
+ *
+ * 1. Required variables
+ *    - DATABASE_URL, JWT_SECRET, STELLAR_NETWORK must be non-empty.
+ *    - Failure: checkEnv() reports "Missing required environment variable: <NAME>"
+ *      and validateEnv() throws before the process starts.
+ *    - Recovery: set the variable in your .env / deployment config and restart.
+ *
+ * 2. Tool versions (options.checkTools)
+ *    - Node.js >= 18, PostgreSQL >= 14, Redis >= 6, Docker >= 20.
+ *    - Failure: actionable upgrade instructions are returned per tool.
+ *    - Environment note: Node version is read from process.versions.node when
+ *      tools.node is not supplied; other tools are only checked when provided.
+ *
+ * 3. Production guard (options.checkProduction)
+ *    - NODE_ENV=production and production-looking DATABASE_URL hosts are rejected
+ *      for the local bootstrap. Error messages intentionally include the matched
+ *      DATABASE_URL so operators can identify the target; never log JWT_SECRET
+ *      or other credentials.
+ *
+ * 4. Redis-dependent features
+ *    - ENABLE_IDEMPOTENCY, ENABLE_RATE_LIMITER, ENABLE_FEDERATION_CACHE and
+ *      ENABLE_WEBHOOK_WORKER warn when REDIS_URL is unset. This is a warning,
+ *      not a startup failure; set REDIS_URL or start Redis via Docker Compose.
+ *
+ * Diagnostics never include secret values (e.g. JWT_SECRET) or private payloads.
  */
 
 const REQUIRED_VARS = [
