@@ -61,3 +61,51 @@ export interface RecoveryChoice {
   /** Explanation of what selecting this choice does. */
   description: string;
 }
+
+/**
+ * Payment summary visibility in long mobile forms (issue #558):
+ *
+ * Long payment forms on mobile can scroll the destination context out of
+ * view, leaving users without a reminder of the financial state, recipient
+ * identity, or recovery choices while they complete the form. Clients should
+ * keep a compact payment summary visible (e.g. a sticky summary region) for
+ * the duration of the form on mobile, while preserving the existing desktop
+ * layout.
+ *
+ * The summary is a presentation of `DestinationContext` and must not become a
+ * second source of truth: it renders the same `recipient`, `amount`, `asset`,
+ * and `recovery` values that are used for signing. When the context is
+ * incomplete or invalid, the summary must surface the same validation state
+ * and must not allow signing.
+ *
+ * - `sticky` indicates whether the summary should remain pinned while the
+ *   form scrolls (true on mobile, false on desktop by default).
+ * - `collapsed` indicates whether the summary is rendered in its compact
+ *   form; expanding it reveals the full destination context.
+ * - `validation` carries the current validation state so the summary can
+ *   surface invalid input and recovery guidance without duplicating rules.
+ */
+export interface PaymentSummary {
+  /** Destination context rendered by the summary; single source of truth. */
+  context: DestinationContext;
+  /** Whether the summary stays pinned while the form scrolls. */
+  sticky: boolean;
+  /** Whether the summary is shown in its compact form. */
+  collapsed: boolean;
+  /** Current validation state of the payment form. */
+  validation: PaymentSummaryValidation;
+}
+
+/**
+ * Validation state surfaced by the payment summary. `status` distinguishes a
+ * valid form from one with invalid input or a recoverable failure so the
+ * summary can present actionable guidance without exposing sensitive data.
+ */
+export interface PaymentSummaryValidation {
+  /** Overall validation status of the payment form. */
+  status: 'valid' | 'invalid' | 'error';
+  /** Actionable, user-safe message describing the current state. */
+  message?: string;
+  /** Recovery choices relevant to the current validation state. */
+  recovery: RecoveryChoice[];
+}

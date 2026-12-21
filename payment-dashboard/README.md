@@ -5,7 +5,7 @@ This template provides a minimal setup to get React working in Vite with HMR and
 Currently, two official plugins are available:
 
 - [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs)
 
 ## React Compiler
 
@@ -89,16 +89,27 @@ npm run lint
 npm run build
 ```
 
-## Theming (light / dark)
+## Sticky payment summary on long mobile forms
 
-The dashboard ships accessible design tokens for both a light and a dark theme and follows the operating system preference by default, with an explicit user override that is persisted.
+Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
 
-- **Tokens**: colors, surfaces, and contrast-sensitive values are defined as CSS custom properties under `src/styles/tokens.css` (or the equivalent token module). Each token has a light and dark value. Components must consume tokens rather than hard-coded colors so both themes stay accessible.
-- **Adding a token**: define the token in the light theme block, add its dark counterpart in the dark theme block, and verify contrast (WCAG AA) in both themes. Reference the token from components via `var(--token-name)`; do not add raw color literals.
-- **Pre-paint bootstrap**: a small inline script in `index.html` resolves the effective theme (stored choice, otherwise `prefers-color-scheme`) and sets the theme attribute on the root element before first paint, avoiding a flash of the wrong theme.
-- **Persistence and system changes**: the user's explicit choice is stored in `localStorage` and wins over the system preference. When the user has not chosen explicitly, the dashboard tracks `prefers-color-scheme` changes live and updates the theme without a reload.
+- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
+- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
+- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
+- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
+- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
+- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
 
 Validation:
 
 ```bash
-npm run test -- --run 
+npm run test -- --run src/payment
+npm run lint
+npm run build
+```
+
+## Theming (light / dark)
+
+The dashboard ships accessible design tokens for both a light and a dark theme and 
+
+/* … truncated 1214 chars — edit only what you need near the top … */
