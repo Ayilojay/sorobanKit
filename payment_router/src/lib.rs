@@ -283,6 +283,10 @@ pub enum DataKey {
     Blacklist(Address),
     /// Whether a given token contract is blocked from routing.
     TokenBlocked(Address),
+    /// Maximum number of refund entries processed per `claim_all_refunds` call.
+    ClaimAllBound,
+    /// Last applied contract WASM hash (for `policy_changed` old-value reporting).
+    WasmHash,
     /// Internal refund balance for a (user, token) pair, credited when a
     /// direct transfer to the recipient fails.
     RefundBalance(Address, Address),
@@ -921,6 +925,8 @@ impl PaymentRouter {
         }
         admin.require_auth();
 
+        Self::validate_routing_limits(0, max_amount)?;
+
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage()
             .instance()
@@ -967,6 +973,20 @@ impl PaymentRouter {
         let authority = Self::action_authority(&env, &action)?;
         authority.require_auth();
         Self::validate_action(&action)?;
+
+        // Validate routing-limit actions against the currently stored state
+        // before any state mutation, so an invalid pair is rejected atomically.
+        match &action {
+            ActionType::SetMinLimit(min_limit) => {
+                let max = Self::get_max_amount(env.clone());
+                Self::validate_routing_limits(*min_limit, max)?;
+            }
+            ActionType::SetMaxAmount(max_amount) => {
+                let min = Self::get_min_limit(env.clone());
+                Self::validate_routing_limits(min, *max_amount)?;
+            }
+            _ => {}
+        }
 
         if let ActionType::TransferAdmin(ref new_admin) = action {
             if new_admin == &authority {
@@ -1034,6 +1054,10 @@ impl PaymentRouter {
     /// - At least 24 hours (`SECONDS_IN_24H`) must have passed since queuing.
     ///
     /// On success the entry is removed and the underlying setter is invoked.
+    ///
+    /// For every policy change the previously stored value is read before the
+    /// write and a `policy_changed` event carrying `(old, new)` is emitted.
+    /// When no prior value was stored the old value is reported as `None`.
     pub fn execute_action(env: Env, nonce: u64) -> Result<(), Error> {
         let key = DataKey::TimelockEntry(nonce);
         let entry: TimelockEntry = env
@@ -1052,6 +1076,21 @@ impl PaymentRouter {
             return Err(Error::TimelockNotReady);
         }
 
+        // Validate routing-limit actions against the *currently stored* state
+        // before removing the entry or mutating anything, so an invalid pair
+        // leaves storage untouched.
+        match &entry.action {
+            ActionType::SetMinLimit(min_limit) => {
+                let max = Self::get_max_amount(env.clone());
+                Self::validate_routing_limits(*min_limit, max)?;
+            }
+            ActionType::SetMaxAmount(max_amount) => {
+                let min = Self::get_min_limit(env.clone());
+                Self::validate_routing_limits(min, *max_amount)?;
+            }
+            _ => {}
+        }
+
         // Remove the entry before applying the action (checks-effects-interactions).
         env.storage().persistent().remove(&key);
         env.storage()
@@ -1061,35 +1100,84 @@ impl PaymentRouter {
         // Apply the action.
         match entry.action {
             ActionType::SetPlatformTreasury(new_treasury) => {
+                let old: Option<Address> = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::PlatformTreasury);
                 env.storage()
                     .instance()
                     .set(&DataKey::PlatformTreasury, &new_treasury);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "platform_treasury"),
+                    old,
+                    new_treasury,
+                );
             }
             ActionType::SetFeeConfig(fee_bps, fee_cap) => {
+                let old_bps: Option<i128> = env.storage().instance().get(&DataKey::FeeBps);
+                let old_cap: Option<i128> = env.storage().instance().get(&DataKey::FeeCap);
                 env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
                 env.storage().instance().set(&DataKey::FeeCap, &fee_cap);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "fee_config"),
+                    (old_bps, old_cap),
+                    (fee_bps, fee_cap),
+                );
             }
             ActionType::SetFeeBps(new_fee_bps) => {
+                let old: Option<i128> = env.storage().instance().get(&DataKey::FeeBps);
                 env.storage().instance().set(&DataKey::FeeBps, &new_fee_bps);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "fee_bps"),
+                    old,
+                    new_fee_bps,
+                );
             }
             ActionType::SetGovernance(gov) => {
+                let old: Option<Address> = env.storage().instance().get(&DataKey::Governance);
                 env.storage().instance().set(&DataKey::Governance, &gov);
+                Self::emit_policy_changed(&env, Symbol::new(&env, "governance"), old, gov);
             }
             ActionType::SetMinLimit(min_limit) => {
+                let old: Option<i128> = env.storage().instance().get(&DataKey::MinLimit);
                 env.storage().instance().set(&DataKey::MinLimit, &min_limit);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "min_limit"),
+                    old,
+                    min_limit,
+                );
             }
             ActionType::SetMinAmount(min_amount) => {
+                let old: Option<i128> = env.storage().instance().get(&DataKey::MinAmount);
                 env.storage()
                     .instance()
                     .set(&DataKey::MinAmount, &min_amount);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "min_amount"),
+                    old,
+                    min_amount,
+                );
             }
             ActionType::SetMaxAmount(max_amount) => {
+                let old: Option<i128> = env.storage().instance().get(&DataKey::MaxAmount);
                 env.storage()
                     .instance()
                     .set(&DataKey::MaxAmount, &max_amount);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "max_amount"),
+                    old,
+                    max_amount,
+                );
             }
             ActionType::SetBlacklist(address, blacklisted) => {
                 let blacklist_key = DataKey::Blacklist(address.clone());
+                let old = env.storage().persistent().get::<DataKey, bool>(&blacklist_key);
                 if blacklisted {
                     env.storage().persistent().set(&blacklist_key, &true);
                     env.storage().persistent().extend_ttl(
@@ -1100,9 +1188,16 @@ impl PaymentRouter {
                 } else {
                     env.storage().persistent().remove(&blacklist_key);
                 }
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "blacklist"),
+                    old,
+                    blacklisted,
+                );
             }
             ActionType::SetTokenBlocked(token, blocked) => {
                 let token_key = DataKey::TokenBlocked(token.clone());
+                let old = env.storage().persistent().get::<DataKey, bool>(&token_key);
                 if blocked {
                     env.storage().persistent().set(&token_key, &true);
                     env.storage().persistent().extend_ttl(
@@ -1113,17 +1208,27 @@ impl PaymentRouter {
                 } else {
                     env.storage().persistent().remove(&token_key);
                 }
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "token_blocked"),
+                    old,
+                    blocked,
+                );
             }
             ActionType::SetPaused(paused) => {
+                let old: Option<bool> = env.storage().instance().get(&DataKey::Paused);
                 env.storage().instance().set(&DataKey::Paused, &paused);
                 env.events().publish((symbol_short!("pause"),), (paused,));
+                Self::emit_policy_changed(&env, Symbol::new(&env, "paused"), old, paused);
             }
             ActionType::Unfreeze => {
+                let old: Option<bool> = env.storage().instance().get(&DataKey::Frozen);
                 env.storage().instance().set(&DataKey::Frozen, &false);
                 env.events().publish(
                     (Symbol::new(&env, "unfreeze"), authority.clone()),
                     env.ledger().timestamp(),
                 );
+                Self::emit_policy_changed(&env, Symbol::new(&env, "frozen"), old, false);
             }
             ActionType::TransferAdmin(new_admin) => {
                 let pending_key = DataKey::PendingAdminTransfer;
@@ -1166,7 +1271,15 @@ impl PaymentRouter {
                 );
             }
             ActionType::Upgrade(new_wasm_hash) => {
-                env.deployer().update_current_contract_wasm(new_wasm_hash);
+                let old: Option<BytesN<32>> = env.storage().instance().get(&DataKey::WasmHash);
+                env.deployer().update_current_contract_wasm(new_wasm_hash.clone());
+                env.storage().instance().set(&DataKey::WasmHash, &new_wasm_hash);
+                Self::emit_policy_changed(
+                    &env,
+                    Symbol::new(&env, "wasm_hash"),
+                    old,
+                    new_wasm_hash,
+                );
             }
         }
 
@@ -1180,6 +1293,28 @@ impl PaymentRouter {
 
         log!(&env, "Timelock action executed for nonce {}", nonce);
         Ok(())
+    }
+
+    /// Emits a versioned `policy_changed` event carrying the old and new
+    /// values of a timelocked policy change.
+    ///
+    /// Topic layout: `(policy_changed, policy_name, version)` where
+    /// `version` is `1`.  The payload is `(old, new)`; `old` is `None` when
+    /// the policy had no prior stored value.
+    fn emit_policy_changed<T: soroban_sdk::IntoVal<Env, soroban_sdk::Val> + Clone>(
+        env: &Env,
+        policy: Symbol,
+        old: Option<T>,
+        new: T,
+    ) {
+        env.events().publish(
+            (
+                Symbol::new(env, "policy_changed"),
+                policy,
+                Self::POLICY_EVENT_VERSION,
+            ),
+            (old, new),
+        );
     }
 
     /// Cancels a pending timelock entry before it can be executed.
@@ -1217,6 +1352,24 @@ impl PaymentRouter {
         env.storage()
             .persistent()
             .get(&DataKey::PendingAdminTransfer)
+    }
+
+    /// Sets the maximum number of refund entries processed by a single
+    /// `claim_all_refunds` invocation. Admin-only, timelocked via
+    /// `ActionType::SetClaimAllBound` is not required for this operational
+    /// bound; the value is clamped to `1..=MAX_CLAIM_ALL_BOUND`.
+    pub fn set_claim_all_bound(env: Env, bound: u32) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        admin.require_auth();
+        if bound == 0 || bound > Self::MAX_CLAIM_ALL_BOUND {
+            return Err(Error::InvalidAmount);
+        }
+        env.storage().instance().set(&DataKey::ClaimAllBound, &bound);
+        env.storage().instance().extend_ttl(
+            Self::INSTANCE_LIFETIME_THRESHOLD,
+            Self::INSTANCE_BUMP_AMOUNT,
+        );
+        Ok(())
     }
 
     /// Accepts an unexpired admin nomination. The current admin remains active
@@ -1451,6 +1604,45 @@ impl PaymentRouter {
         Err(Error::TimelockRequired)
     }
 
+    // ── Active routing-limit getters (read-only) ─────────────────────────────
+    //
+    // Issue #607: expose the active routing limits from the single storage
+    // source of truth.  These entry points require no authorization and never
+    // mutate state.
+
+    /// Returns the active minimum routing limit, or `0` when unset.
+    pub fn get_min_limit(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinLimit)
+            .unwrap_or(0)
+    }
+
+    /// Returns the active minimum individual payment amount, or `0` when unset.
+    pub fn get_min_amount(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinAmount)
+            .unwrap_or(0)
+    }
+
+    /// Returns the active maximum individual payment amount, or `0` when unset.
+    pub fn get_max_amount(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MaxAmount)
+            .unwrap_or(0)
+    }
+
+    /// Returns the active routing limits as a single `(min_limit, max_amount)`
+    /// pair read from the same storage snapshot.
+    pub fn get_routing_limits(env: Env) -> (i128, i128) {
+        (
+            Self::get_min_limit(env.clone()),
+            Self::get_max_amount(env),
+        )
+    }
+
     /// Deprecated direct minimum transfer update. Queue `SetMinAmount` instead.
     ///
     /// # Parameters
@@ -1478,6 +1670,26 @@ impl PaymentRouter {
         Err(Error::TimelockRequired)
     }
 
+    /// Validates the routing-limit pair as a single invariant.
+    ///
+    /// Rules:
+    /// - both bounds must be non-negative;
+    /// - `min <= max` (an inverted pair is rejected);
+    /// - when `max == 0` the pair is treated as "unset" and `min` must also be
+    ///   `0` (coupling: a zero maximum cannot coexist with a positive minimum).
+    fn validate_routing_limits(min: i128, max: i128) -> Result<(), Error> {
+        if min < 0 || max < 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if min > max {
+            return Err(Error::InvalidAmount);
+        }
+        if max == 0 && min != 0 {
+            return Err(Error::InvalidAmount);
+        }
+        Ok(())
+    }
+
     /// Returns the current protocol fee percentage in basis points.
     ///
     /// # Returns
@@ -1489,6 +1701,9 @@ impl PaymentRouter {
     pub fn get_fee(env: Env) -> i128 {
         env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0)
     }
+
+    /// Version tag carried in `policy_changed` event topics.
+    const POLICY_EVENT_VERSION: u32 = 1;
 
     /// Deprecated direct pause update. Queue `SetPaused` instead.
     ///
@@ -1538,6 +1753,21 @@ impl PaymentRouter {
             .unwrap_or(false)
     }
 
+    /// Returns the maximum number of refund entries processed by a single
+    /// `claim_all_refunds` invocation.
+    ///
+    /// # Returns
+    /// The configured bound, or `Self::DEFAULT_CLAIM_ALL_BOUND` when unset.
+    ///
+    /// # Panics
+    /// Does not panic.
+    pub fn get_claim_all_bound(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ClaimAllBound)
+            .unwrap_or(Self::DEFAULT_CLAIM_ALL_BOUND)
+    }
+
     /// Returns the cumulative amount a given sender has routed through the contract.
     ///
     /// # Parameters
@@ -1554,6 +1784,19 @@ impl PaymentRouter {
             .persistent()
             .get(&DataKey::UserVolume(user))
             .unwrap_or(0)
+    }
+
+    /// Returns the active routing limits together with the claim-all bound.
+    ///
+    /// This is a read-only convenience view over the single storage source of
+    /// truth; it requires no authorization and never mutates state.
+    pub fn get_active_limits(env: Env) -> (i128, i128, i128, u32) {
+        (
+            Self::get_min_limit(env.clone()),
+            Self::get_min_amount(env.clone()),
+            Self::get_max_amount(env.clone()),
+            Self::get_claim_all_bound(env),
+        )
     }
 
     /// Deprecated direct blacklist mutation. Queue `SetBlacklist` instead.
