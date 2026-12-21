@@ -119,6 +119,34 @@ npm run test:visual
 npm run test:visual -- --update   # regenerate baselines after an approved change
 ```
 
+## Atomic releases and versioned manifest
+
+Dashboard builds are published as immutable, versioned directories and activated by atomically swapping a single manifest pointer, so a deploy never serves a half-written bundle.
+
+- **Release layout**: each build is uploaded to its own versioned directory (e.g. `/releases/<version>/`) and is never modified after upload. The previous release directory is retained so a rollback is always possible.
+- **Versioned manifest**: the active release is described by a versioned manifest (schema version plus the release identifier and asset base path). The manifest is written to a temporary path and renamed into place so readers see either the old manifest or the new one, never a partial file.
+- **Asset base path**: the manifest's asset base path must match the `VITE_BASE_PATH` the bundle was built with (see "Deployment path configuration"). A mismatch is rejected before activation rather than published.
+- **Compatibility**: readers must tolerate an unknown manifest schema version by refusing to activate it and reporting an actionable error; they must not guess at the layout. Older manifests remain readable until the rollout completes.
+- **Rollout**: publish the new release directory first, then swap the manifest. Clients pick up the new release on their next load; in-flight sessions continue to use the release they loaded.
+
+## Smoke checks and automatic rollback
+
+After a release is activated, the deploy runs smoke checks against the live dashboard before the deployment is considered successful.
+
+- **Checks**: the smoke checks verify the dashboard entry point loads, the manifest resolves to the expected release, and the versioned assets referenced by the manifest are reachable. They must not require credentials or touch production data.
+- **On failure**: if any smoke check fails, the deployment automatically restores the previous manifest pointer (the last known-good release) and reports which check failed. The failed release directory is left in place for diagnosis but is no longer active.
+- **No previous release**: if there is no known-good release to roll back to, the deploy fails visibly and leaves the manifest unchanged rather than activating an unverified release.
+- **Diagnostics**: failure output names the failing check and the release identifier only. It never prints tokens, signing material, or response bodies that could contain private data.
+- **Manual recovery**: operators can re-activate a known-good release by pointing the manifest at its versioned directory; the same smoke checks apply.
+
+Validation:
+
+```bash
+npm run test -- --run scripts/release
+npm run lint
+npm run build
+```
+
 ## Expanding the ESLint configuration
 
 If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.

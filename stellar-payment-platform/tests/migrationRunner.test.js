@@ -14,6 +14,8 @@ const assert = require('assert');
 const {
   runMigrations,
   MigrationLockTimeoutError,
+  runPreflight,
+  MigrationPreflightError,
 } = require('../src/db/migrationRunner');
 
 /**
@@ -279,5 +281,261 @@ describe('migrationRunner (issue #388)', () => {
       '001_init',
       '002_add_column',
     ]);
+  });
+});
+
+/**
+ * Build a fake production-like schema snapshot provider.
+ *
+ * The provider is called once per preflight attempt. It returns a snapshot
+ * object describing the schema the migrations will be applied against.
+ */
+function makeFakeSnapshotProvider(opts = {}) {
+  const failOnAttempts = opts.failOnAttempts ?? [];
+  const snapshot = opts.snapshot ?? {
+    tables: {
+      t: { columns: { id: { type: 'int' } } },
+    },
+  };
+  const calls = { getSnapshot: 0 };
+
+  return {
+    calls,
+    async getSnapshot() {
+      calls.getSnapshot += 1;
+      if (failOnAttempts.includes(calls.getSnapshot)) {
+        throw new Error('snapshot unavailable');
+      }
+      return snapshot;
+    },
+  };
+}
+
+/**
+ * Build a fake preflight checker that records each check it performs.
+ */
+function makeFakeChecker(opts = {}) {
+  const failOn = opts.failOn ?? null;
+  const calls = { check: 0 };
+  const checked = [];
+
+  return {
+    calls,
+    checked,
+    async check(migration, snapshot) {
+      calls.check += 1;
+      checked.push({ id: migration.id, hasSnapshot: Boolean(snapshot) });
+      if (failOn && migration.id === failOn) {
+        return {
+          ok: false,
+          migrationId: migration.id,
+          reason: 'column already exists in target schema',
+        };
+      }
+      return { ok: true, migrationId: migration.id };
+    },
+  };
+}
+
+describe('migrationRunner preflight (issue #600)', () => {
+  it('runs preflight against the snapshot and applies migrations when safe', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+    const executor = makeFakeExecutor();
+    const snapshotProvider = makeFakeSnapshotProvider();
+    const checker = makeFakeChecker();
+
+    const result = await runPreflight({
+      migrations: MIGRATIONS,
+      lockClient: lock,
+      snapshotProvider,
+      checker,
+      lockTimeoutMs: 1000,
+      retryIntervalMs: 10,
+    });
+
+    assert.strictEqual(snapshotProvider.calls.getSnapshot, 1);
+    assert.strictEqual(checker.calls.check, MIGRATIONS.length);
+    assert.deepStrictEqual(
+      checker.checked.map((c) => c.id),
+      ['001_init', '002_add_column']
+    );
+    assert.ok(
+      checker.checked.every((c) => c.hasSnapshot),
+      'every check received the snapshot'
+    );
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.lockAcquired, true);
+    assert.strictEqual(lock.calls.release, 1, 'lock released after preflight');
+    assert.strictEqual(executor.calls.run, 0, 'preflight does not apply migrations');
+  });
+
+  it('fails visibly when a check reports an unsafe condition', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+    const snapshotProvider = makeFakeSnapshotProvider();
+    const checker = makeFakeChecker({ failOn: '002_add_column' });
+
+    await assert.rejects(
+      () =>
+        runPreflight({
+          migrations: MIGRATIONS,
+          lockClient: lock,
+          snapshotProvider,
+          checker,
+          lockTimeoutMs: 1000,
+          retryIntervalMs: 10,
+        }),
+      (err) => {
+        assert.ok(
+          err instanceof MigrationPreflightError,
+          'rejects with MigrationPreflightError'
+        );
+        assert.strictEqual(err.code, 'MIGRATION_PREFLIGHT_FAILED');
+        assert.strictEqual(err.migrationId, '002_add_column');
+        assert.match(err.message, /column already exists/);
+        return true;
+      }
+    );
+
+    assert.strictEqual(lock.calls.release, 1, 'lock released after preflight failure');
+    assert.strictEqual(lock.isHeld(), false, 'lock not held after failure');
+  });
+
+  it('retries snapshot acquisition and succeeds once the snapshot is available', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+    const snapshotProvider = makeFakeSnapshotProvider({ failOnAttempts: [1, 2] });
+    const checker = makeFakeChecker();
+
+    const result = await runPreflight({
+      migrations: MIGRATIONS,
+      lockClient: lock,
+      snapshotProvider,
+      checker,
+      lockTimeoutMs: 1000,
+      retryIntervalMs: 10,
+      snapshotRetries: 3,
+    });
+
+    assert.strictEqual(snapshotProvider.calls.getSnapshot, 3, 'retried snapshot fetch');
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(lock.calls.release, 1);
+  });
+
+  it('fails with an actionable error when the snapshot cannot be obtained', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+    const snapshotProvider = makeFakeSnapshotProvider({
+      failOnAttempts: [1, 2, 3, 4],
+    });
+    const checker = makeFakeChecker();
+
+    await assert.rejects(
+      () =>
+        runPreflight({
+          migrations: MIGRATIONS,
+          lockClient: lock,
+          snapshotProvider,
+          checker,
+          lockTimeoutMs: 1000,
+          retryIntervalMs: 10,
+          snapshotRetries: 3,
+        }),
+      (err) => {
+        assert.ok(err instanceof MigrationPreflightError);
+        assert.strictEqual(err.code, 'MIGRATION_PREFLIGHT_SNAPSHOT_UNAVAILABLE');
+        assert.match(err.message, /snapshot/i);
+        return true;
+      }
+    );
+
+    assert.strictEqual(checker.calls.check, 0, 'no checks run without a snapshot');
+    assert.strictEqual(lock.calls.release, 1, 'lock released after snapshot failure');
+  });
+
+  it('does not leak snapshot contents or credentials in error messages', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+    const secretValue = ['sk', 'live', 'x'.repeat(24)].join('_');
+    const snapshotProvider = makeFakeSnapshotProvider({
+      snapshot: {
+        tables: { t: { columns: { id: { type: 'int' } } } },
+        connectionString: `postgres://user:${secretValue}@db.internal/app`,
+      },
+    });
+    const checker = {
+      async check(migration) {
+        return {
+          ok: false,
+          migrationId: migration.id,
+          reason: 'unsafe change detected',
+        };
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        runPreflight({
+          migrations: MIGRATIONS,
+          lockClient: lock,
+          snapshotProvider,
+          checker,
+          lockTimeoutMs: 1000,
+          retryIntervalMs: 10,
+        }),
+      (err) => {
+        assert.ok(err instanceof MigrationPreflightError);
+        assert.ok(
+          !err.message.includes(secretValue),
+          'error message must not include credentials'
+        );
+        assert.ok(
+          !JSON.stringify(err).includes(secretValue),
+          'serialized error must not include credentials'
+        );
+        return true;
+      }
+    );
+  });
+
+  it('releases the lock when the preflight check itself throws', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+    const snapshotProvider = makeFakeSnapshotProvider();
+    const checker = {
+      async check() {
+        throw new Error('checker crashed');
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        runPreflight({
+          migrations: MIGRATIONS,
+          lockClient: lock,
+          snapshotProvider,
+          checker,
+          lockTimeoutMs: 1000,
+          retryIntervalMs: 10,
+        }),
+      /checker crashed/
+    );
+
+    assert.strictEqual(lock.calls.release, 1, 'lock released after checker crash');
+    assert.strictEqual(lock.isHeld(), false);
+  });
+
+  it('rejects invalid input before acquiring the lock', async () => {
+    const lock = makeFakeLockClient({ acquireAfterAttempts: 1 });
+
+    await assert.rejects(
+      () =>
+        runPreflight({
+          migrations: MIGRATIONS,
+          lockClient: lock,
+          snapshotProvider: null,
+          checker: makeFakeChecker(),
+          lockTimeoutMs: 1000,
+          retryIntervalMs: 10,
+        }),
+      /snapshotProvider/
+    );
+
+    assert.strictEqual(lock.calls.tryAcquire, 0, 'lock not acquired for invalid input');
   });
 });
