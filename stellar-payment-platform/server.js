@@ -83,6 +83,11 @@ const {
 } = require("./src/utils");
 const { getCachedApprovedOrigins } = require("./src/originCache");
 const { setShuttingDown } = require("./src/shutdownState");
+const {
+  parseTrustedProxies,
+  configureTrustProxy,
+  getClientIp,
+} = require("./src/utils/trustedProxy");
 
 dotenv.config();
 
@@ -118,6 +123,12 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 app.use(correlationId);
 app.use(pinoHttp({ logger, autoLogging: false })); // Use autoLogging: false if you want custom logs, or true if you want everything. PR says "Logs incoming HTTP requests", so let's enable it (default is true).
 app.disable("x-powered-by");
+// #642 — Validate TRUSTED_PROXIES before any client-IP-dependent middleware
+// (rate limiting, audit logging) runs. Default is to trust nothing, so
+// X-Forwarded-For / Forwarded headers are ignored unless the immediate socket
+// peer matches a configured proxy address or CIDR range.
+const trustedProxyConfig = parseTrustedProxies(process.env.TRUSTED_PROXIES);
+configureTrustProxy(app, trustedProxyConfig);
 app.use(securityMiddleware);
 
 app.use(timeout("10s"));
@@ -253,16 +264,17 @@ const limiter = rateLimit({
   skip: (req) => req.path === "/metrics",
   // Key by tier + identifier so the authenticated and anonymous pools are
   // isolated from one another. Authenticated requests are keyed by API key;
-  // anonymous requests fall back to the client IP.
+  // anonymous requests fall back to the client IP, which is only derived from
+  // forwarding headers when the socket peer is a validated trusted proxy.
   keyGenerator: (req /*, res */) => {
     try {
       if (req.apiKeyRecord) {
         return `auth:${req.apiKeyRecord.id || getRequestApiKey(req)}`;
       }
-      return `anon:${req.ip || (req.connection && req.connection.remoteAddress) || ""}`;
+      return `anon:${getClientIp(req, trustedProxyConfig)}`;
     } catch (err) {
-      // On error, fall back to IP so rate limiting still works
-      return `anon:${req.ip || ""}`;
+      // On error, fall back to the socket peer so rate limiting still works
+      return `anon:${getClientIp(req, trustedProxyConfig)}`;
     }
   },
   // #177 — Include Retry-After on 429 responses so clients know when to retry.
@@ -293,8 +305,7 @@ const ipLimiter = rateLimit({
     "RATE_LIMITED",
     "Too many requests, please try again later.",
   ),
-  keyGenerator: (req) =>
-    req.ip || (req.connection && req.connection.remoteAddress) || "",
+  keyGenerator: (req) => getClientIp(req, trustedProxyConfig),
 });
 
 app.use(cors(corsOptions));
@@ -1293,8 +1304,7 @@ const authLimiter = rateLimit({
     "RATE_LIMITED",
     "Too many requests, please try again later.",
   ),
-  keyGenerator: (req) =>
-    req.ip || (req.connection && req.connection.remoteAddress) || "",
+  keyGenerator: (req) => getClientIp(req, trustedProxyConfig),
 });
 
 app.use("/api", v1Router);
@@ -1551,4 +1561,6 @@ module.exports = {
   rejectNestedObjects,
   validateMemo,
   isShuttingDown: () => shutdownPromise !== null,
+  trustedProxyConfig,
+  getClientIp: (req) => getClientIp(req, trustedProxyConfig),
 };

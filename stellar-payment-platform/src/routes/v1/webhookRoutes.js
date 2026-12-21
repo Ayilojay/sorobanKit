@@ -10,6 +10,8 @@ const { idempotencyMiddleware } = require('../../../middleware/idempotency');
 const { authenticateUsernameOwner } = require('../../services/ownershipService');
 const { ACTIVITY_ACTIONS, recordActivity } = require('../../services/activityService');
 const { ApiError, errorBody } = require('../../errors');
+const { validateWebhookDestination } = require('../../services/webhookDestinationGuard');
+=======
 
 module.exports = (redisClient) => {
   const router = express.Router();
@@ -173,6 +175,24 @@ router.post('/webhooks', asyncHandler(async (req, res, next) => {
 
     if (!isValidWebhookUrl(rawUrl)) {
       return next(new ApiError('INVALID_INPUT', 'Invalid webhook URL. Must be http or https.'));
+    }
+
+    // #645: resolve the destination host on every registration so blocked
+    // (private/loopback/link-local/metadata) targets are rejected up front.
+    // Delivery-time validation still runs on every attempt.
+    let destinationCheck;
+    try {
+      destinationCheck = await validateWebhookDestination(rawUrl);
+    } catch (err) {
+      logger.warn('[webhooks] destination validation error:', err?.code || err?.message);
+      return next(new ApiError('INVALID_INPUT', 'Webhook URL could not be validated. Please check the hostname and try again.'));
+    }
+
+    if (!destinationCheck || destinationCheck.allowed !== true) {
+      return next(new ApiError(
+        'INVALID_INPUT',
+        destinationCheck?.reason || 'Webhook URL resolves to a disallowed destination.',
+      ));
     }
 
     const secret = crypto.randomBytes(32).toString('hex');

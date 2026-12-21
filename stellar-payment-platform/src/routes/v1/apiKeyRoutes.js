@@ -3,7 +3,12 @@ const crypto = require('crypto');
 const { validateSchema } = require('../../middleware/validateSchema');
 const { ApiError } = require('../../errors');
 const { requireJson } = require('../../middleware/requireJson');
-const { createApiKeyBodySchema, revokeApiKeyBodySchema, rotateApiKeyBodySchema } = require('../../schemas');
+const {
+  createApiKeyBodySchema,
+  revokeApiKeyBodySchema,
+  rotateApiKeyBodySchema,
+  updateApiKeyRateLimitBodySchema,
+} = require('../../schemas');
 const { asyncHandler } = require('../../middleware/asyncHandler');
 const { requireAuth } = require('../../utils/jwt');
 const {
@@ -12,6 +17,9 @@ const {
   rotateApiKey,
   revokeApiKey,
   recordApiKeyAuditEvent,
+  DEFAULT_RATE_LIMIT_POLICY,
+  resolveRateLimitPolicy,
+  normalizeRateLimitPolicy,
 } = require('../../services/apiKeyService');
 
 module.exports = (redisClient) => {
@@ -215,6 +223,116 @@ router.post('/:id/revoke', requireAuth, requireJson, validateSchema({ body: revo
           name: updated.name,
           revoked_at: updated.revokedAt,
           revoked_by: updated.revokedBy,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }));
+
+  // GET /auth/api-keys/:id/rate-limit
+  // Read the effective rate-limit policy for an API key (falls back to safe defaults).
+  
+/**
+ * @openapi
+ * /:id/rate-limit:
+ *   get:
+ *     tags:
+ *       - v1
+ *     description: GET /:id/rate-limit
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+router.get('/:id/rate-limit', requireAuth, asyncHandler(async (req, res, next) => {
+    try {
+      const { id } = req.params;
+
+      const record = await prisma.apiKey.findUnique({ where: { id } });
+
+      if (!record) {
+        return next(new ApiError('NOT_FOUND', 'API key not found'));
+      }
+
+      const isAdmin = Boolean(req.auth && Array.isArray(req.auth.scopes) && req.auth.scopes.includes('admin'));
+      if (!isAdmin && record.ownerId !== req.auth.sub) {
+        return next(new ApiError('FORBIDDEN', 'Not authorized to view this API key'));
+      }
+
+      const policy = resolveRateLimitPolicy(record);
+
+      return res.json({
+        success: true,
+        data: {
+          api_key_id: record.id,
+          policy,
+          defaults: DEFAULT_RATE_LIMIT_POLICY,
+          is_default: !record.rateLimitPolicy,
+        },
+      });
+    } catch (err) {
+      return next(err);
+    }
+  }));
+
+  // PATCH /auth/api-keys/:id/rate-limit
+  // Update the per-key rate-limit policy. Idempotent: re-applying the same policy is a no-op.
+  
+/**
+ * @openapi
+ * /:id/rate-limit:
+ *   patch:
+ *     tags:
+ *       - v1
+ *     description: PATCH /:id/rate-limit
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+router.patch('/:id/rate-limit', requireAuth, requireJson, validateSchema({ body: updateApiKeyRateLimitBodySchema }), asyncHandler(async (req, res, next) => {
+    try {
+      const { id } = req.params;
+
+      const record = await prisma.apiKey.findUnique({ where: { id } });
+
+      if (!record) {
+        return next(new ApiError('NOT_FOUND', 'API key not found'));
+      }
+
+      const isAdmin = Boolean(req.auth && Array.isArray(req.auth.scopes) && req.auth.scopes.includes('admin'));
+      if (!isAdmin && record.ownerId !== req.auth.sub) {
+        return next(new ApiError('FORBIDDEN', 'Not authorized to update this API key'));
+      }
+
+      if (record.revokedAt) {
+        return next(new ApiError('CONFLICT', 'API key is revoked'));
+      }
+
+      const normalized = normalizeRateLimitPolicy(req.body, resolveRateLimitPolicy(record));
+
+      const updated = await prisma.apiKey.update({
+        where: { id },
+        data: { rateLimitPolicy: normalized },
+      });
+
+      await recordApiKeyAuditEvent({
+        apiKeyId: id,
+        ownerId: updated.ownerId,
+        action: 'rate_limit_update',
+        actor: req.auth && req.auth.sub ? req.auth.sub : 'system',
+        correlationId: req.correlationId,
+        metadata: { policy: normalized },
+      });
+
+      logger.info(`[Correlation ID: ${req.correlationId}] API key rate-limit policy updated: ${id}`);
+
+      return res.json({
+        success: true,
+        data: {
+          api_key_id: updated.id,
+          policy: normalized,
+          defaults: DEFAULT_RATE_LIMIT_POLICY,
+          is_default: false,
         },
       });
     } catch (err) {

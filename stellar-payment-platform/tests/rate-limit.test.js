@@ -405,4 +405,223 @@ describe('Rate Limiting — express-rate-limit', () => {
       });
     });
   });
+
+  // ── Trusted proxy client IP resolution (#642) ────────────────────────────
+
+  describe('trusted proxy configuration', () => {
+    const ORIGINAL_TRUST_PROXY = process.env.TRUST_PROXY;
+
+    afterEach(() => {
+      if (ORIGINAL_TRUST_PROXY === undefined) {
+        delete process.env.TRUST_PROXY;
+      } else {
+        process.env.TRUST_PROXY = ORIGINAL_TRUST_PROXY;
+      }
+    });
+
+    it('ignores X-Forwarded-For when no trusted proxy is configured', async () => {
+      delete process.env.TRUST_PROXY;
+      jest.resetModules();
+      ({ app } = require('../server'));
+
+      // Drain the budget for the real socket address.
+      for (let i = 0; i < 100; i++) {
+        await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' })
+          .set('X-Forwarded-For', `10.0.0.${i % 250}`);
+      }
+
+      // A spoofed X-Forwarded-For must not grant a fresh bucket.
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Forwarded-For', '203.0.113.99');
+
+      expect(res.status).toBe(429);
+      expect(res.headers).toHaveProperty('retry-after');
+    });
+
+    it('resolves the client IP from X-Forwarded-For when the proxy is trusted', async () => {
+      process.env.TRUST_PROXY = 'loopback';
+      jest.resetModules();
+      ({ app } = require('../server'));
+
+      // Drain the budget for one forwarded client.
+      for (let i = 0; i < 100; i++) {
+        await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' })
+          .set('X-Forwarded-For', '198.51.100.10');
+      }
+
+      const limited = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Forwarded-For', '198.51.100.10');
+
+      expect(limited.status).toBe(429);
+
+      // A different client behind the same trusted proxy keeps its own budget.
+      const other = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Forwarded-For', '198.51.100.11');
+
+      expect(other.status).toBe(200);
+      expect(other.headers['ratelimit-limit']).toBe('100');
+    });
+
+    it('rejects an invalid TRUST_PROXY value instead of trusting all proxies', async () => {
+      process.env.TRUST_PROXY = 'not-a-valid-proxy-config';
+      jest.resetModules();
+
+      expect(() => require('../server')).toThrow(/TRUST_PROXY/i);
+    });
+  });
+
+  // ── Per-API-key rate-limit policies (#643) ───────────────────────────────
+
+  describe('per-API-key rate-limit policies', () => {
+    const VALID_API_KEY = 'policy-api-key';
+    const CUSTOM_LIMIT = 5;
+    const DEFAULT_AUTHENTICATED_LIMIT = 1000;
+
+    const mockApiKey = (overrides = {}) => {
+      const { prisma } = require('../prismaClient');
+      const keyHash = crypto.createHash('sha256').update(VALID_API_KEY).digest('hex');
+      prisma.apiKey = {
+        findUnique: jest.fn(({ where }) =>
+          Promise.resolve(
+            where && where.keyHash === keyHash
+              ? {
+                  id: 'key-policy',
+                  keyHash,
+                  scopes: ['read'],
+                  revokedAt: null,
+                  expiresAt: null,
+                  rateLimitPerMinute: null,
+                  ...overrides,
+                }
+              : null,
+          ),
+        ),
+        findFirst: jest.fn(({ where }) =>
+          Promise.resolve(
+            where && where.key === VALID_API_KEY
+              ? { id: 'key-policy', key: VALID_API_KEY, revoked: false }
+              : null,
+          ),
+        ),
+      };
+    };
+
+    it('falls back to the default authenticated limit when no policy is set', async () => {
+      mockApiKey({ rateLimitPerMinute: null });
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', VALID_API_KEY);
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-limit']).toBe(String(DEFAULT_AUTHENTICATED_LIMIT));
+    });
+
+    it('applies a custom per-key limit', async () => {
+      mockApiKey({ rateLimitPerMinute: CUSTOM_LIMIT });
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', VALID_API_KEY);
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-limit']).toBe(String(CUSTOM_LIMIT));
+    });
+
+    it('allows exactly the configured number of requests then returns 429', async () => {
+      mockApiKey({ rateLimitPerMinute: CUSTOM_LIMIT });
+
+      for (let i = 0; i < CUSTOM_LIMIT; i++) {
+        const res = await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' })
+          .set('X-Api-Key', VALID_API_KEY);
+
+        expect(res.status).toBe(200);
+      }
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', VALID_API_KEY);
+
+      expect(res.status).toBe(429);
+      expect(res.headers).toHaveProperty('retry-after');
+      expect(res.body).toEqual({
+        success: false,
+        error: {
+          code: 'RATE_LIMITED',
+          message: 'Too many requests, please try again later.',
+          retryable: true,
+        },
+      });
+    });
+
+    it('falls back to the default limit for invalid stored policy values', async () => {
+      for (const invalid of [0, -1, 'abc', Number.NaN, Number.POSITIVE_INFINITY]) {
+        jest.resetModules();
+        ({ app } = require('../server'));
+        mockApiKey({ rateLimitPerMinute: invalid });
+
+        const res = await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' })
+          .set('X-Api-Key', VALID_API_KEY);
+
+        expect(res.status).toBe(200);
+        expect(res.headers['ratelimit-limit']).toBe(
+          String(DEFAULT_AUTHENTICATED_LIMIT),
+        );
+      }
+    });
+
+    it('caps an excessively large policy at the configured maximum', async () => {
+      mockApiKey({ rateLimitPerMinute: 10_000_000 });
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', VALID_API_KEY);
+
+      expect(res.status).toBe(200);
+      const limit = Number(res.headers['ratelimit-limit']);
+      expect(Number.isFinite(limit)).toBe(true);
+      expect(limit).toBeLessThan(10_000_000);
+    });
+
+    it('keeps per-key buckets isolated from the anonymous pool', async () => {
+      mockApiKey({ rateLimitPerMinute: CUSTOM_LIMIT });
+
+      for (let i = 0; i < CUSTOM_LIMIT; i++) {
+        await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' })
+          .set('X-Api-Key', VALID_API_KEY);
+      }
+
+      const keyRes = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', VALID_API_KEY);
+      expect(keyRes.status).toBe(429);
+
+      const anonRes = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+      expect(anonRes.status).toBe(200);
+      expect(anonRes.headers['ratelimit-limit']).toBe('100');
+    });
+  });
 });

@@ -1,4 +1,6 @@
 const crypto = require('crypto');
+const dns = require('dns');
+const net = require('net');
 const { Queue, Worker } = require('bullmq');
 const { createRedisConnection } = require('./config/redis');
 const { logger } = require('./logger');
@@ -12,6 +14,15 @@ const {
   observeWebhookDeliveryLatency,
   refreshWebhookQueueHealth,
 } = require('./services/webhookQueueHealth');
+const {
+  enqueueOutboxEvent,
+  markOutboxProcessed,
+  markOutboxFailed,
+  dispatchOutboxBatch,
+  findStuckOutboxEvents,
+  OUTBOX_STATUS,
+  MAX_OUTBOX_ATTEMPTS,
+} = require('./services/webhookOutbox');
 
 const WEBHOOK_TIMEOUT_MS = 10_000;
 const WEBHOOK_QUEUE_NAME = 'webhook-deliveries';
@@ -24,12 +35,40 @@ const MAX_RETRY_BACKLOG_DAYS = 3;
 const WEBHOOK_RETRY_BASE_MS = Number(process.env.WEBHOOK_RETRY_BASE_MS) || 30_000;
 const WEBHOOK_RETRY_MAX_MS = Number(process.env.WEBHOOK_RETRY_MAX_MS) || 3_600_000;
 const WEBHOOK_RETRY_FACTOR = Number(process.env.WEBHOOK_RETRY_FACTOR) || 2;
-const WEBHOOK_RETRY_JITTER = 0.1;
+// Retry delays are persisted in the database and must be deterministic so that
+// any worker instance computes the same schedule for a given attempt.
+const WEBHOOK_RETRY_JITTER = 0;
+// Lease duration for a claimed delivery. A crashed worker's claim expires and
+// the delivery becomes claimable again without any in-memory timer.
+const WEBHOOK_DELIVERY_LEASE_MS = Number(process.env.WEBHOOK_DELIVERY_LEASE_MS) || 60_000;
+const WEBHOOK_SCHEDULER_POLL_MS = Number(process.env.WEBHOOK_SCHEDULER_POLL_MS) || 5_000;
+const WEBHOOK_SCHEDULER_BATCH_SIZE = Number(process.env.WEBHOOK_SCHEDULER_BATCH_SIZE) || 50;
+// Only these ports are allowed for webhook destinations.
+const ALLOWED_WEBHOOK_PORTS = new Set([443]);
+// Stable, non-sensitive error codes surfaced to operators and stored on
+// delivery records. Never include resolved IPs or hostnames in these codes.
+const WEBHOOK_ERROR_CODES = Object.freeze({
+  SSRF_BLOCKED: 'SSRF_BLOCKED',
+  DNS_RESOLUTION_FAILED: 'DNS_RESOLUTION_FAILED',
+  DELIVERY_FAILED: 'DELIVERY_FAILED',
+  TIMEOUT: 'TIMEOUT',
+});
+const MAX_REDIRECTS = 3;
+=======
 
 // Deprecated alias header; scheduled for removal.
 const WEBHOOK_SIGNATURE_ALIAS_HEADER = 'X-Stellar-Tags-Signature';
 const WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION = 'v2.0.0';
 const WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE = '2025-12-31';
+
+const exponentialDelay = (attempt, baseMs, maxMs, jitter, factor) => {
+  const safeAttempt = Math.max(1, Number(attempt) || 1);
+  const raw = baseMs * Math.pow(factor, safeAttempt - 1);
+  const capped = Math.min(maxMs, raw);
+  if (!jitter) return Math.round(capped);
+  const spread = capped * jitter;
+  return Math.round(capped - spread + Math.random() * spread * 2);
+};
 
 const computeRetryDelay = (attempt) => exponentialDelay(
   attempt,
@@ -217,16 +256,113 @@ const detectSsrfTarget = (rawUrl) => {
     return `Webhook URL targets a link-local address (SSRF blocked): ${rawUrl}`;
   }
 
+  // Ports: only the default HTTPS port is permitted.
+  if (parsed.port && !ALLOWED_WEBHOOK_PORTS.has(Number(parsed.port))) {
+    return `Webhook URL uses a disallowed port (SSRF blocked): ${rawUrl}`;
+  }
+
   return null;
 };
 
-const sendWebhook = async (url, payload, secret) => {
-  // ── SSRF guard ─────────────────────────────────────────────────────────────
-  // Reject non-HTTPS schemes and private/loopback IP targets before opening
-  // any connection, so the worker cannot be used as an SSRF proxy.
+/**
+ * Returns true when `ip` is a private, loopback, link-local, unspecified,
+ * multicast, or cloud-metadata address that must never be contacted.
+ */
+const isBlockedIp = (ip) => {
+  if (!ip) return true;
+  const normalized = String(ip).trim().toLowerCase();
+  const family = net.isIP(normalized);
+  if (family === 4) {
+    const parts = normalized.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8 unspecified
+    if (a === 10) return true; // RFC 1918
+    if (a === 127) return true; // loopback
+    if (a === 169 && b === 254) return true; // link-local + metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+    if (a === 192 && b === 168) return true; // RFC 1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+    if (a >= 224) return true; // multicast + reserved
+    return false;
+  }
+  if (family === 6) {
+    if (normalized === '::' || normalized === '::1') return true;
+    if (normalized === '0:0:0:0:0:0:0:0' || normalized === '0:0:0:0:0:0:0:1') return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(normalized)) return true; // link-local
+    if (/^f[cd][0-9a-f]{2}:/i.test(normalized)) return true; // unique local
+    if (/^ff[0-9a-f]{2}:/i.test(normalized)) return true; // multicast
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    const mapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isBlockedIp(mapped[1]);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Resolve `hostname` and reject the destination if any resolved address is
+ * blocked. Returns the list of resolved addresses on success.
+ */
+const resolveAndValidateHost = async (hostname, { lookup = dns.lookup } = {}) => {
+  const bare = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!bare) {
+    throw Object.assign(new Error('Webhook destination host is empty'), {
+      code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED,
+    });
+  }
+  if (net.isIP(bare)) {
+    if (isBlockedIp(bare)) {
+      throw Object.assign(new Error('Webhook destination resolves to a blocked address'), {
+        code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED,
+      });
+    }
+    return [bare];
+  }
+
+  let records;
+  try {
+    records = await lookup(bare, { all: true, verbatim: true });
+  } catch {
+    throw Object.assign(new Error('Webhook destination DNS resolution failed'), {
+      code: WEBHOOK_ERROR_CODES.DNS_RESOLUTION_FAILED,
+    });
+  }
+  const addresses = (records || []).map((r) => (typeof r === 'string' ? r : r?.address)).filter(Boolean);
+  if (addresses.length === 0) {
+    throw Object.assign(new Error('Webhook destination DNS resolution returned no addresses'), {
+      code: WEBHOOK_ERROR_CODES.DNS_RESOLUTION_FAILED,
+    });
+  }
+  // Reject mixed answers: if any resolved address is blocked, refuse delivery.
+  if (addresses.some((address) => isBlockedIp(address))) {
+    throw Object.assign(new Error('Webhook destination resolves to a blocked address'), {
+      code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED,
+    });
+  }
+  return addresses;
+};
+
+const validateDestination = async (url, { lookup } = {}) => {
   const ssrfError = detectSsrfTarget(url);
   if (ssrfError) {
-    throw Object.assign(new Error(ssrfError), { code: 'SSRF_BLOCKED' });
+    throw Object.assign(new Error(ssrfError), { code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED });
+  }
+  const parsed = new URL(url);
+  await resolveAndValidateHost(parsed.hostname, { lookup });
+  return parsed;
+};
+
+const sendWebhook = async (url, payload, secret, { lookup, fetchImpl = fetch } = {}) => {
+  // ── SSRF guard ─────────────────────────────────────────────────────────────
+  // Reject non-HTTPS schemes, disallowed ports and private/loopback IP targets
+  // before opening any connection, so the worker cannot be used as an SSRF
+  // proxy. DNS is re-resolved on every delivery attempt.
+  let currentUrl = url;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    await validateDestination(currentUrl, { lookup });
   }
   // ── end SSRF guard ─────────────────────────────────────────────────────────
 
@@ -237,27 +373,59 @@ const sendWebhook = async (url, payload, secret) => {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        // Canonical signature header — always sent.
-        'X-Webhook-Signature': signature,
-        // Deprecated alias kept for backward compatibility.
-        // Scheduled for removal in ${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}
-        // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/webhook-signature-verification.md.
-        [WEBHOOK_SIGNATURE_ALIAS_HEADER]: signature,
-        'X-Webhook-Timestamp': timestamp,
-        // Deprecation notice surfaced to the receiving server.
-        Deprecation: `X-Stellar-Tags-Signature; removal-version=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}; removal-date=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}`,
-      },
-      body: rawBody,
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      throw new Error(`Webhook responded with HTTP ${response.status}`);
+    let response;
+    let target = url;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      response = await fetchImpl(target, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/json',
+          // Canonical signature header — always sent.
+          'X-Webhook-Signature': signature,
+          // Deprecated alias kept for backward compatibility.
+          // Scheduled for removal in ${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}
+          // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/webhook-signature-verification.md.
+          [WEBHOOK_SIGNATURE_ALIAS_HEADER]: signature,
+          'X-Webhook-Timestamp': timestamp,
+          // Deprecation notice surfaced to the receiving server.
+          Deprecation: `X-Stellar-Tags-Signature; removal-version=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}; removal-date=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}`,
+        },
+        body: rawBody,
+        signal: controller.signal,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers?.get?.('location');
+        if (!location) break;
+        if (hop === MAX_REDIRECTS) {
+          throw Object.assign(new Error('Webhook destination exceeded redirect limit'), {
+            code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED,
+          });
+        }
+        const nextUrl = new URL(location, target).toString();
+        // Re-validate every redirect target before following it.
+        await validateDestination(nextUrl, { lookup });
+        target = nextUrl;
+        continue;
+      }
+      break;
+    }
+
+    if (!response || !response.ok) {
+      throw Object.assign(
+        new Error(`Webhook responded with HTTP ${response ? response.status : 'unknown'}`),
+        { code: WEBHOOK_ERROR_CODES.DELIVERY_FAILED },
+      );
     }
     return { ok: true };
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw Object.assign(new Error('Webhook delivery timed out'), {
+        code: WEBHOOK_ERROR_CODES.TIMEOUT,
+      });
+    }
+    throw error;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -332,7 +500,7 @@ const applyWebhookPaymentIntentStatus = async ({
   return updatePaymentIntentStatus(prisma, paymentIntentId, nextStatus, data);
 };
 
-const processWebhookJob = async (job, { prisma, poolRunFn }) => {
+const processWebhookJob = async (job, { prisma, poolRunFn, lookup, fetchImpl }) => {
   const { webhook, payload } = job.data;
   const now = new Date();
   const attemptNumber = (job.attemptsMade || 0) + 1;
@@ -348,7 +516,7 @@ const processWebhookJob = async (job, { prisma, poolRunFn }) => {
   };
 
   try {
-    await sendWebhook(webhook.url, payload, webhook.secret);
+    await sendWebhook(webhook.url, payload, webhook.secret, { lookup, fetchImpl });
   } catch (error) {
     try {
       await markWebhookFailure(prisma, poolRunFn, webhook.id, now);
@@ -455,6 +623,202 @@ const awaitInFlightJobs = (timeoutMs) => {
       if (typeof timer.unref === 'function') timer.unref();
     }
   });
+};
+
+// ── Database-backed retry schedule ────────────────────────────────────────
+// The retry schedule lives in the `webhook_deliveries` table so it survives
+// worker restarts and is shared across worker instances. No in-memory timers
+// are used to schedule retries.
+
+const DELIVERY_STATUS = Object.freeze({
+  PENDING: 'PENDING',
+  PROCESSING: 'PROCESSING',
+  DELIVERED: 'DELIVERED',
+  DLQ: 'DLQ',
+});
+
+const computeNextAttemptAt = (attemptNumber, now = new Date()) => {
+  const delayMs = computeRetryDelay(attemptNumber);
+  return new Date(now.getTime() + delayMs);
+};
+
+/**
+ * Atomically claim a batch of due deliveries. Each row is claimed with a
+ * conditional UPDATE so two workers can never process the same attempt.
+ * Rows whose lease expired (crashed worker) are reclaimable.
+ */
+const claimDueDeliveries = async (prisma, poolAllFn, { limit = WEBHOOK_SCHEDULER_BATCH_SIZE, now = new Date() } = {}) => {
+  const leaseUntil = new Date(now.getTime() + WEBHOOK_DELIVERY_LEASE_MS);
+  const claimed = [];
+
+  for (let i = 0; i < limit; i += 1) {
+    let row = null;
+    try {
+      row = await prisma.$transaction(async (tx) => {
+        const candidate = await tx.webhookDelivery.findFirst({
+          where: {
+            status: { in: [DELIVERY_STATUS.PENDING, DELIVERY_STATUS.PROCESSING] },
+            nextAttemptAt: { lte: now },
+            OR: [
+              { status: DELIVERY_STATUS.PENDING },
+              { leaseExpiresAt: { lt: now } },
+            ],
+          },
+          orderBy: { nextAttemptAt: 'asc' },
+        });
+        if (!candidate) return null;
+        const updated = await tx.webhookDelivery.updateMany({
+          where: {
+            id: candidate.id,
+            status: candidate.status,
+            attempts: candidate.attempts,
+          },
+          data: {
+            status: DELIVERY_STATUS.PROCESSING,
+            leaseExpiresAt: leaseUntil,
+          },
+        });
+        return updated.count === 1 ? candidate : null;
+      });
+    } catch (error) {
+      if (!shouldFallbackToLocalRegistry(error) || typeof poolAllFn !== 'function') throw error;
+      const rows = await poolAllFn(
+        `UPDATE webhook_deliveries
+         SET status = 'PROCESSING', lease_expires_at = $1
+         WHERE id = (
+           SELECT id FROM webhook_deliveries
+           WHERE status IN ('PENDING', 'PROCESSING')
+             AND next_attempt_at <= $2
+             AND (status = 'PENDING' OR lease_expires_at < $2)
+           ORDER BY next_attempt_at ASC
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED
+         )
+         RETURNING *`,
+        [leaseUntil.toISOString(), now.toISOString()],
+      );
+      row = rows?.[0] || null;
+    }
+    if (!row) break;
+    claimed.push(row);
+  }
+
+  return claimed;
+};
+
+/**
+ * Persist the outcome of a delivery attempt. On failure the next attempt is
+ * scheduled deterministically; once attempts are exhausted the delivery is
+ * moved to the DLQ.
+ */
+const recordDeliveryOutcome = async (prisma, poolRunFn, delivery, { ok, errorCode, now = new Date() }) => {
+  const attempts = (delivery.attempts || 0) + 1;
+  const exhausted = !ok && attempts >= MAX_WEBHOOK_ATTEMPTS;
+  const nextStatus = ok
+    ? DELIVERY_STATUS.DELIVERED
+    : (exhausted ? DELIVERY_STATUS.DLQ : DELIVERY_STATUS.PENDING);
+  const nextAttemptAt = ok || exhausted ? now : computeNextAttemptAt(attempts, now);
+
+  const data = {
+    status: nextStatus,
+    attempts,
+    lastAttemptAt: now,
+    lastErrorCode: ok ? null : (errorCode || WEBHOOK_ERROR_CODES.DELIVERY_FAILED),
+    nextAttemptAt,
+    leaseExpiresAt: null,
+  };
+
+  try {
+    await prisma.webhookDelivery.update({ where: { id: delivery.id }, data });
+  } catch (error) {
+    if (!shouldFallbackToLocalRegistry(error)) throw error;
+    await poolRunFn(
+      `UPDATE webhook_deliveries
+       SET status = $1, attempts = $2, last_attempt_at = $3, last_error_code = $4,
+           next_attempt_at = $5, lease_expires_at = NULL
+       WHERE id = $6`,
+      [
+        nextStatus,
+        attempts,
+        now.toISOString(),
+        data.lastErrorCode,
+        nextAttemptAt.toISOString(),
+        delivery.id,
+      ],
+    );
+  }
+
+  return { attempts, exhausted, status: nextStatus, nextAttemptAt };
+};
+
+/**
+ * Process a single claimed delivery row: perform the HTTP delivery, persist
+ * the outcome, and move exhausted deliveries to the DLQ. Idempotent across
+ * restarts because the row's status/attempts guard the claim.
+ */
+const processScheduledDelivery = async (prisma, poolRunFn, delivery, { lookup, fetchImpl } = {}) => {
+  const webhook = {
+    id: delivery.webhookId,
+    url: delivery.webhookUrl,
+    secret: delivery.webhookSecret,
+    username: delivery.username,
+  };
+  const payload = typeof delivery.eventPayload === 'string'
+    ? JSON.parse(delivery.eventPayload)
+    : delivery.eventPayload;
+  const now = new Date();
+
+  let ok = false;
+  let errorCode = null;
+  try {
+    await sendWebhook(webhook.url, payload, webhook.secret, { lookup, fetchImpl });
+    ok = true;
+  } catch (error) {
+    errorCode = error?.code && Object.values(WEBHOOK_ERROR_CODES).includes(error.code)
+      ? error.code
+      : WEBHOOK_ERROR_CODES.DELIVERY_FAILED;
+    logger.error(
+      `[webhook-scheduler] Delivery failed delivery=${delivery.id} webhook=${webhook.id} code=${errorCode}`,
+    );
+  }
+
+  const outcome = await recordDeliveryOutcome(prisma, poolRunFn, delivery, { ok, errorCode, now });
+
+  if (ok) {
+    try {
+      await markWebhookSuccess(prisma, poolRunFn, webhook.id, now);
+    } catch (dbError) {
+      logger.error(`[webhook-scheduler] Failed to mark success for webhook ${webhook.id}: ${dbError.message}`);
+    }
+  } else {
+    try {
+      await markWebhookFailure(prisma, poolRunFn, webhook.id, now);
+    } catch (dbError) {
+      logger.error(`[webhook-scheduler] Failed to mark failure for webhook ${webhook.id}: ${dbError.message}`);
+    }
+    if (outcome.exhausted) {
+      try {
+        await moveToDLQ(prisma, poolRunFn, webhook);
+      } catch (dlqErr) {
+        logger.error(`[webhook-scheduler] Failed to move webhook ${webhook.id} to DLQ: ${dlqErr.message}`);
+      }
+    }
+  }
+
+  return { ok, errorCode, ...outcome };
+};
+
+/**
+ * Run one scheduler tick: claim due deliveries and process them. Safe to call
+ * from multiple workers concurrently.
+ */
+const runWebhookSchedulerTick = async (prisma, poolRunFn, { limit = WEBHOOK_SCHEDULER_BATCH_SIZE, lookup, fetchImpl } = {}) => {
+  const claimed = await claimDueDeliveries(prisma, poolRunFn, { limit });
+  const results = [];
+  for (const delivery of claimed) {
+    results.push(await processScheduledDelivery(prisma, poolRunFn, delivery, { lookup, fetchImpl }));
+  }
+  return results;
 };
 
 const startWebhookWorker = ({ prisma, poolRunFn }) => {
@@ -984,7 +1348,21 @@ module.exports = {
   sendWebhook,
   computeSignature,
   detectSsrfTarget,
+  isBlockedIp,
+  resolveAndValidateHost,
+  validateDestination,
   computeRetryDelay,
+  computeNextAttemptAt,
+  claimDueDeliveries,
+  recordDeliveryOutcome,
+  processScheduledDelivery,
+  runWebhookSchedulerTick,
+  DELIVERY_STATUS,
+  WEBHOOK_ERROR_CODES,
+  WEBHOOK_DELIVERY_LEASE_MS,
+  WEBHOOK_SCHEDULER_POLL_MS,
+  WEBHOOK_SCHEDULER_BATCH_SIZE,
+  ALLOWED_WEBHOOK_PORTS,
   WEBHOOK_TIMEOUT_MS,
   WEBHOOK_QUEUE_NAME,
   MAX_WEBHOOK_ATTEMPTS,

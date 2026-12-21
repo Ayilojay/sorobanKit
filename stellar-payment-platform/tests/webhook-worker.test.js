@@ -565,3 +565,302 @@ describe('SSRF protection – detectSsrfTarget', () => {
     expect(global.fetch).toHaveBeenCalledWith('https://merchant.example.com/hook', expect.anything());
   });
 });
+
+describe('persisted webhook retry schedule (issue #644)', () => {
+  const {
+    scheduleWebhookRetry,
+    claimDueWebhookRetries,
+    completeWebhookRetry,
+    failWebhookRetry,
+    WEBHOOK_RETRY_SCHEDULE_TABLE,
+  } = require('../src/webhookWorker');
+
+  const makePrisma = (overrides = {}) => ({
+    webhookRetry: {
+      create: jest.fn().mockResolvedValue({ id: 'retry-1' }),
+      findMany: jest.fn().mockResolvedValue([]),
+      update: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      ...overrides,
+    },
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    global.fetch = jest.fn();
+  });
+
+  afterEach(() => {
+    delete global.fetch;
+  });
+
+  test('persists the retry schedule in the database instead of worker memory', async () => {
+    const prisma = makePrisma();
+    const now = new Date('2026-08-25T12:00:00.000Z');
+
+    await scheduleWebhookRetry(
+      { webhookId: webhook.id, payload, attempt: 1 },
+      { prisma, now },
+    );
+
+    expect(WEBHOOK_RETRY_SCHEDULE_TABLE).toBe('webhookRetry');
+    expect(prisma.webhookRetry.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        webhookId: webhook.id,
+        attempt: 1,
+        nextAttemptAt: expect.any(Date),
+        status: 'pending',
+      }),
+    }));
+    const { nextAttemptAt } = prisma.webhookRetry.create.mock.calls[0][0].data;
+    expect(nextAttemptAt.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  test('retry schedule survives a worker restart (new worker instance reads persisted rows)', async () => {
+    const dueAt = new Date(Date.now() - 1000);
+    const persistedRow = {
+      id: 'retry-1',
+      webhookId: webhook.id,
+      payload,
+      attempt: 1,
+      nextAttemptAt: dueAt,
+      status: 'pending',
+      lockedAt: null,
+    };
+    const prisma = makePrisma({
+      findMany: jest.fn().mockResolvedValue([persistedRow]),
+    });
+
+    // Simulate a fresh worker process: module state is reset, only the DB row remains.
+    jest.resetModules();
+    const fresh = require('../src/webhookWorker');
+    const claimed = await fresh.claimDueWebhookRetries({ prisma, now: new Date() });
+
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0].webhookId).toBe(webhook.id);
+    expect(prisma.webhookRetry.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ status: 'pending' }),
+    }));
+  });
+
+  test('claiming a due retry is atomic so two workers cannot deliver the same retry', async () => {
+    const prisma = makePrisma({
+      findMany: jest.fn().mockResolvedValue([
+        { id: 'retry-1', webhookId: webhook.id, payload, attempt: 1, status: 'pending' },
+      ]),
+      // First worker wins the conditional update, second sees count 0.
+      updateMany: jest.fn()
+        .mockResolvedValueOnce({ count: 1 })
+        .mockResolvedValueOnce({ count: 0 }),
+    });
+
+    const first = await claimDueWebhookRetries({ prisma, now: new Date() });
+    const second = await claimDueWebhookRetries({ prisma, now: new Date() });
+
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(0);
+    expect(prisma.webhookRetry.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'retry-1', status: 'pending' }),
+      data: expect.objectContaining({ status: 'in_progress' }),
+    }));
+  });
+
+  test('completing a retry marks the persisted row as delivered', async () => {
+    const prisma = makePrisma();
+
+    await completeWebhookRetry('retry-1', { prisma });
+
+    expect(prisma.webhookRetry.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'retry-1' },
+      data: expect.objectContaining({ status: 'delivered' }),
+    }));
+  });
+
+  test('exhausting max attempts moves the retry to the dead-letter queue', async () => {
+    const prisma = makePrisma();
+
+    await failWebhookRetry(
+      { id: 'retry-1', webhookId: webhook.id, attempt: MAX_WEBHOOK_ATTEMPTS, payload },
+      { prisma, error: new Error('HTTP 503') },
+    );
+
+    expect(prisma.webhookRetry.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'retry-1' },
+      data: expect.objectContaining({ status: 'dead_letter' }),
+    }));
+  });
+
+  test('a failed retry below max attempts is rescheduled with a later nextAttemptAt', async () => {
+    const prisma = makePrisma();
+    const now = new Date('2026-08-25T12:00:00.000Z');
+
+    await failWebhookRetry(
+      { id: 'retry-1', webhookId: webhook.id, attempt: 1, payload },
+      { prisma, error: new Error('HTTP 503'), now },
+    );
+
+    const data = prisma.webhookRetry.update.mock.calls[0][0].data;
+    expect(data.status).toBe('pending');
+    expect(data.attempt).toBe(2);
+    expect(data.nextAttemptAt.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  test('retry scheduling is idempotent for the same webhook, payload and attempt', async () => {
+    const prisma = makePrisma();
+    const now = new Date('2026-08-25T12:00:00.000Z');
+
+    await scheduleWebhookRetry({ webhookId: webhook.id, payload, attempt: 1 }, { prisma, now });
+    await scheduleWebhookRetry({ webhookId: webhook.id, payload, attempt: 1 }, { prisma, now });
+
+    const firstKey = prisma.webhookRetry.create.mock.calls[0][0].data.idempotencyKey;
+    const secondKey = prisma.webhookRetry.create.mock.calls[1][0].data.idempotencyKey;
+    expect(firstKey).toBe(secondKey);
+  });
+
+  test('persisted retry diagnostics do not include the webhook signing secret', async () => {
+    const prisma = makePrisma();
+
+    await scheduleWebhookRetry(
+      { webhookId: webhook.id, payload, attempt: 1, secret: webhook.secret },
+      { prisma, now: new Date() },
+    );
+
+    const serialized = JSON.stringify(prisma.webhookRetry.create.mock.calls[0][0].data);
+    expect(serialized).not.toContain(webhook.secret);
+  });
+});
+
+describe('DNS resolution validation on every delivery (issue #645)', () => {
+  const { validateWebhookDestination } = require('../src/webhookWorker');
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    global.fetch = jest.fn();
+  });
+
+  afterEach(() => {
+    delete global.fetch;
+  });
+
+  const resolverReturning = (addresses) => jest.fn().mockResolvedValue(addresses);
+
+  test('allows a hostname that resolves only to public addresses', async () => {
+    const resolve = resolverReturning([{ address: '93.184.216.34', family: 4 }]);
+
+    await expect(validateWebhookDestination('https://merchant.example.com/hook', { resolve }))
+      .resolves.toBeNull();
+    expect(resolve).toHaveBeenCalledWith('merchant.example.com');
+  });
+
+  test('blocks a hostname that resolves to a private RFC 1918 address', async () => {
+    const resolve = resolverReturning([{ address: '10.1.2.3', family: 4 }]);
+
+    await expect(validateWebhookDestination('https://internal.example.com/hook', { resolve }))
+      .rejects.toThrow(/private/i);
+  });
+
+  test('blocks a hostname that resolves to a loopback address', async () => {
+    const resolve = resolverReturning([{ address: '127.0.0.1', family: 4 }]);
+
+    await expect(validateWebhookDestination('https://loopback.example.com/hook', { resolve }))
+      .rejects.toThrow(/loopback/i);
+  });
+
+  test('blocks a hostname that resolves to a link-local address', async () => {
+    const resolve = resolverReturning([{ address: '169.254.169.254', family: 4 }]);
+
+    await expect(validateWebhookDestination('https://metadata.example.com/hook', { resolve }))
+      .rejects.toThrow(/link-local/i);
+  });
+
+  test('blocks a hostname that resolves to the cloud metadata endpoint', async () => {
+    const resolve = resolverReturning([{ address: '169.254.169.254', family: 4 }]);
+
+    await expect(validateWebhookDestination('https://169.254.169.254/latest/meta-data/', { resolve }))
+      .rejects.toThrow(/link-local|metadata/i);
+  });
+
+  test('blocks a hostname with mixed public and private records', async () => {
+    const resolve = resolverReturning([
+      { address: '93.184.216.34', family: 4 },
+      { address: '192.168.0.10', family: 4 },
+    ]);
+
+    await expect(validateWebhookDestination('https://mixed.example.com/hook', { resolve }))
+      .rejects.toThrow(/private/i);
+  });
+
+  test('blocks an IPv6 loopback resolution', async () => {
+    const resolve = resolverReturning([{ address: '::1', family: 6 }]);
+
+    await expect(validateWebhookDestination('https://v6loop.example.com/hook', { resolve }))
+      .rejects.toThrow(/loopback/i);
+  });
+
+  test('fails closed when DNS resolution fails', async () => {
+    const resolve = jest.fn().mockRejectedValue(new Error('ENOTFOUND'));
+
+    await expect(validateWebhookDestination('https://missing.example.com/hook', { resolve }))
+      .rejects.toThrow(/ENOTFOUND|resolve/i);
+  });
+
+  test('fails closed when DNS resolution returns no records', async () => {
+    const resolve = resolverReturning([]);
+
+    await expect(validateWebhookDestination('https://empty.example.com/hook', { resolve }))
+      .rejects.toThrow(/resolve/i);
+  });
+
+  test('re-validates DNS on every delivery attempt, not just at registration', async () => {
+    const resolve = jest.fn()
+      .mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }])
+      .mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }]);
+
+    await expect(validateWebhookDestination('https://rebind.example.com/hook', { resolve }))
+      .resolves.toBeNull();
+    await expect(validateWebhookDestination('https://rebind.example.com/hook', { resolve }))
+      .rejects.toThrow(/private/i);
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  test('blocks a redirect that points at a private address', async () => {
+    global.fetch.mockResolvedValue({
+      ok: false,
+      status: 302,
+      headers: { get: (name) => (name.toLowerCase() === 'location' ? 'https://10.0.0.1/internal' : null) },
+    });
+    const resolve = jest.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+    const prisma = {
+      webhook: {
+        findUnique: jest.fn().mockResolvedValue({ failingSince: null }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+
+    await expect(processWebhookJob(
+      { data: { webhook, payload }, attemptsMade: 0 },
+      { prisma, poolRunFn: jest.fn(), resolve },
+    )).rejects.toThrow(/private|redirect/i);
+  });
+
+  test('successful delivery to a public destination is unchanged', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const resolve = jest.fn().mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+    const prisma = {
+      webhook: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+
+    await expect(processWebhookJob(
+      { data: { webhook, payload }, attemptsMade: 0 },
+      { prisma, poolRunFn: jest.fn(), resolve },
+    )).resolves.toBeUndefined();
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(prisma.webhook.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: webhook.id },
+      data: expect.objectContaining({ failingSince: null }),
+    }));
+  });
+});

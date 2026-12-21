@@ -186,6 +186,15 @@ model ApiKey {
   successor        ApiKey?   @relation("ApiKeyRotation")
   overlapExpiresAt DateTime? @map("overlap_expires_at")
   rotatedAt        DateTime? @map("rotated_at")
+  // #643 — Per-API-key rate-limit policy. All columns are nullable so existing
+  // keys keep working unchanged: a NULL value means "no per-key override" and
+  // the service layer falls back to the safe global defaults (see
+  // rateLimitPolicy service). `rateLimitEnabled` is a tri-state: NULL inherits
+  // the default (enabled), false explicitly opts the key out of limiting.
+  rateLimitRequestsPerWindow Int?    @map("rate_limit_requests_per_window")
+  rateLimitBurst             Int?    @map("rate_limit_burst")
+  rateLimitWindowMs          Int?    @map("rate_limit_window_ms")
+  rateLimitEnabled           Boolean? @map("rate_limit_enabled")
 
   @@index([ownerId])
   @@index([keyHash])
@@ -355,10 +364,22 @@ model WebhookEvent {
   // here so the two records can be correlated for replay.
   originalEventId String?   @map("original_event_id")
   createdAt       DateTime  @default(now()) @map("created_at")
+  // #644 — Persisted retry schedule. The retry schedule lives in the database
+  // rather than in worker memory so a restart or failover resumes the same
+  // backoff timeline instead of resetting it. `nextAttemptAt` is the earliest
+  // time the worker may pick the event up again (NULL for terminal rows);
+  // `attempts` mirrors `attemptCount` for the scheduler's own bookkeeping and
+  // `lastError` keeps the most recent failure reason for diagnostics.
+  nextAttemptAt   DateTime? @map("next_attempt_at")
+  attempts        Int       @default(0)
+  lastError       String?   @map("last_error")
 
   // The worker's polling query is always WHERE status = <value>, so a single
   // index on status keeps those scans efficient regardless of table size.
   @@index([status])
+  // #644 — Scheduler polling: WHERE status = 'pending' AND next_attempt_at <= now()
+  // ORDER BY next_attempt_at, so due retries are found without a table scan.
+  @@index([status, nextAttemptAt])
   @@map("webhook_events")
 }
 

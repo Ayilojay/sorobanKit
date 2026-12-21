@@ -718,6 +718,83 @@
         }
       }
     },
+    "/api/admin/api-keys/{id}/rate-limit-policy": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ApiKeyIdParam" }
+      ],
+      "get": {
+        "tags": ["Admin"],
+        "summary": "Get the rate-limit policy for an API key",
+        "description": "Returns the effective rate-limit policy for the API key. When no explicit policy has been configured the key inherits the server default policy (`RATE_LIMIT_DEFAULT_REQUESTS_PER_WINDOW` requests per `RATE_LIMIT_DEFAULT_WINDOW_SECONDS`), and `source` is `default`. Requires the `admin:read` permission.",
+        "operationId": "getApiKeyRateLimitPolicy",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:read",
+        "responses": {
+          "200": {
+            "description": "Effective rate-limit policy for the key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicy" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "tags": ["Admin"],
+        "summary": "Set the rate-limit policy for an API key",
+        "description": "Replaces the explicit rate-limit policy for the API key. Values are validated against server-side bounds: `requestsPerWindow` must be between 1 and `RATE_LIMIT_MAX_REQUESTS_PER_WINDOW` (default 10000), and `windowSeconds` must be between 1 and `RATE_LIMIT_MAX_WINDOW_SECONDS` (default 3600). Out-of-range values are rejected with `400 INVALID_INPUT` and the policy is left unchanged. The write is idempotent: repeating the same policy returns `200` with the stored policy. Requires the `admin:configure` permission. Changes take effect for subsequent requests; in-flight requests are not retroactively rejected.",
+        "operationId": "putApiKeyRateLimitPolicy",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicyInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored rate-limit policy for the key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicy" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["Admin"],
+        "summary": "Reset an API key to the default rate-limit policy",
+        "description": "Removes any explicit policy so the key inherits the server default policy again. Idempotent: resetting a key that already uses the default policy returns `200` with `source` set to `default`. Requires the `admin:configure` permission.",
+        "operationId": "deleteApiKeyRateLimitPolicy",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "responses": {
+          "200": {
+            "description": "Effective policy after reset (the server default)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicy" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/admin/api-keys/{id}/rotate": {
       "parameters": [
         { "$ref": "#/components/parameters/ApiKeyIdParam" }
@@ -1059,7 +1136,13 @@
         }
       },
       "TooManyRequests": {
-        "description": "Connection limit exceeded for this client",
+        "description": "Rate limit exceeded for the calling API key (or the per-client connection limit was exceeded). The response carries `Retry-After` (seconds until the current window resets) and `X-RateLimit-*` headers describing the effective policy. Clients should wait at least `Retry-After` seconds before retrying; the error code is `RATE_LIMITED` with `retryable: true`.",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/RetryAfterHeader" },
+          "X-RateLimit-Limit": { "$ref": "#/components/headers/RateLimitLimitHeader" },
+          "X-RateLimit-Remaining": { "$ref": "#/components/headers/RateLimitRemainingHeader" },
+          "X-RateLimit-Reset": { "$ref": "#/components/headers/RateLimitResetHeader" }
+        },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
         }
@@ -1077,6 +1160,22 @@
       "Sunset": {
         "description": "Present when the endpoint or a field in the response is deprecated. Value is the RFC 8594 sunset timestamp after which removal may occur (at least API_DEPRECATION_WINDOW_DAYS after Deprecation).",
         "schema": { "type": "string" }
+      },
+      "RetryAfterHeader": {
+        "description": "Seconds the client should wait before retrying. Present on `429` responses.",
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "RateLimitLimitHeader": {
+        "description": "Effective request limit for the calling API key within its rate-limit window.",
+        "schema": { "type": "integer", "minimum": 1 }
+      },
+      "RateLimitRemainingHeader": {
+        "description": "Requests remaining in the current rate-limit window for the calling API key.",
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "RateLimitResetHeader": {
+        "description": "Unix timestamp (seconds) at which the current rate-limit window resets.",
+        "schema": { "type": "integer", "minimum": 0 }
       }
     },
     "schemas": {
@@ -1494,6 +1593,40 @@
             "description": "Raw key material. Returned exactly once at rotation time and never again; later reads are redacted."
           },
           "overlapEndsAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ApiKeyRateLimitPolicyInput": {
+        "type": "object",
+        "required": ["requestsPerWindow", "windowSeconds"],
+        "properties": {
+          "requestsPerWindow": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "Maximum number of requests allowed per window. Upper bound is capped by the server-side `RATE_LIMIT_MAX_REQUESTS_PER_WINDOW` setting."
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600,
+            "description": "Length of the fixed rate-limit window in seconds. Upper bound is capped by the server-side `RATE_LIMIT_MAX_WINDOW_SECONDS` setting."
+          }
+        }
+      },
+      "ApiKeyRateLimitPolicy": {
+        "type": "object",
+        "required": ["apiKeyId", "requestsPerWindow", "windowSeconds", "source"],
+        "properties": {
+          "apiKeyId": { "type": "string" },
+          "requestsPerWindow": { "type": "integer", "minimum": 1 },
+          "windowSeconds": { "type": "integer", "minimum": 1 },
+          "source": {
+            "type": "string",
+            "enum": ["explicit", "default"],
+            "description": "`explicit` when a policy is stored for this key; `default` when the key inherits the server default policy."
+          },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "updatedBy": { "type": "string", "description": "Actor that last changed the policy" }
         }
       },
       "RevokeApiKeyInput": {
