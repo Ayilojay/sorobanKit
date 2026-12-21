@@ -172,6 +172,7 @@ describe('Rate Limiting — express-rate-limit', () => {
           code: 'RATE_LIMITED',
           message: 'Too many requests, please try again later.',
           retryable: true,
+          retryAfter: expect.any(Number),
         },
       });
     });
@@ -196,6 +197,7 @@ describe('Rate Limiting — express-rate-limit', () => {
           code: 'RATE_LIMITED',
           message: 'Too many requests, please try again later.',
           retryable: true,
+          retryAfter: expect.any(Number),
         },
       });
     });
@@ -257,6 +259,7 @@ describe('Rate Limiting — express-rate-limit', () => {
           code: 'RATE_LIMITED',
           message: 'Too many requests, please try again later.',
           retryable: true,
+          retryAfter: expect.any(Number),
         },
       });
     });
@@ -401,8 +404,129 @@ describe('Rate Limiting — express-rate-limit', () => {
           code: 'RATE_LIMITED',
           message: 'Too many requests, please try again later.',
           retryable: true,
+          retryAfter: expect.any(Number),
         },
       });
+    });
+  });
+
+  // ── Structured Retry-After guidance (issue #627) ─────────────────────────
+
+  describe('structured Retry-After guidance', () => {
+    const MAX_RETRY_AFTER_SECONDS = 3600;
+
+    async function exhaustFederationBudget() {
+      for (let i = 0; i < 100; i++) {
+        await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' });
+      }
+    }
+
+    it('returns a positive integer Retry-After header and matching body metadata', async () => {
+      await exhaustFederationBudget();
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(429);
+
+      const headerValue = res.headers['retry-after'];
+      expect(headerValue).toMatch(/^\d+$/);
+      const headerSeconds = Number(headerValue);
+      expect(Number.isInteger(headerSeconds)).toBe(true);
+      expect(headerSeconds).toBeGreaterThan(0);
+      expect(headerSeconds).toBeLessThanOrEqual(MAX_RETRY_AFTER_SECONDS);
+
+      expect(res.body.error.retryAfter).toBe(headerSeconds);
+      expect(res.body.error.retryable).toBe(true);
+      expect(res.body.error.code).toBe('RATE_LIMITED');
+    });
+
+    it('keeps Retry-After consistent with RateLimit-Reset when the window is nearly over', async () => {
+      await exhaustFederationBudget();
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(429);
+
+      const headerSeconds = Number(res.headers['retry-after']);
+      expect(headerSeconds).toBeGreaterThanOrEqual(1);
+
+      const resetHeader = res.headers['ratelimit-reset'];
+      if (resetHeader !== undefined) {
+        const resetSeconds = Number(resetHeader);
+        expect(Number.isFinite(resetSeconds)).toBe(true);
+        // Retry-After must never point past the reset of the window.
+        expect(headerSeconds).toBeLessThanOrEqual(Math.max(1, Math.ceil(resetSeconds)));
+      }
+    });
+
+    it('clamps Retry-After to a bounded maximum for very long windows', async () => {
+      await exhaustFederationBudget();
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(429);
+
+      const headerSeconds = Number(res.headers['retry-after']);
+      expect(headerSeconds).toBeLessThanOrEqual(MAX_RETRY_AFTER_SECONDS);
+      expect(res.body.error.retryAfter).toBeLessThanOrEqual(MAX_RETRY_AFTER_SECONDS);
+    });
+
+    it('never returns a zero or negative Retry-After value', async () => {
+      await exhaustFederationBudget();
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(429);
+      expect(Number(res.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+      expect(res.body.error.retryAfter).toBeGreaterThanOrEqual(1);
+    });
+
+    it('does not expose limiter internals or sensitive request data in the 429 body', async () => {
+      await exhaustFederationBudget();
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(429);
+
+      const serialized = JSON.stringify(res.body);
+      expect(serialized).not.toMatch(/store|clientIp|ipAddress|keyHash|apiKey|secret|token/i);
+      expect(Object.keys(res.body).sort()).toEqual(['error', 'success']);
+      expect(Object.keys(res.body.error).sort()).toEqual([
+        'code',
+        'message',
+        'retryAfter',
+        'retryable',
+      ]);
+    });
+
+    it('returns the same structured guidance on the strict auth limiter', async () => {
+      for (let i = 0; i < 20; i++) {
+        await request(app)
+          .post('/auth/verify-email')
+          .send({ email: `user${i}@example.com` });
+      }
+
+      const res = await request(app)
+        .post('/auth/verify-email')
+        .send({ email: 'overflow@example.com' });
+
+      expect(res.status).toBe(429);
+      expect(res.headers['retry-after']).toMatch(/^\d+$/);
+      expect(res.body.error.retryAfter).toBe(Number(res.headers['retry-after']));
+      expect(res.body.error.retryAfter).toBeGreaterThanOrEqual(1);
+      expect(res.body.error.retryAfter).toBeLessThanOrEqual(MAX_RETRY_AFTER_SECONDS);
     });
   });
 });

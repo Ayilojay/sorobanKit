@@ -10,6 +10,82 @@ const {
   DEFAULT_MESSAGES,
 } = require('../errors');
 
+// Bounds for the Retry-After guidance we emit on rate-limit rejections. The
+// minimum avoids telling clients to retry "in 0 seconds" (which invites a hot
+// loop); the maximum caps how far out we will ever ask a client to wait.
+const MIN_RETRY_AFTER_SECONDS = 1;
+const MAX_RETRY_AFTER_SECONDS = 3600;
+
+/**
+ * Normalises a raw retry hint (seconds, milliseconds, or a Date/epoch reset
+ * timestamp) into a whole number of seconds clamped to sane bounds.
+ * Returns null when no usable hint is available.
+ */
+const normaliseRetryAfterSeconds = (raw, now = Date.now()) => {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+
+  let seconds;
+  if (raw instanceof Date) {
+    seconds = Math.ceil((raw.getTime() - now) / 1000);
+  } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+    // A value this large is an epoch timestamp rather than a duration.
+    seconds = raw > 1e12 ? Math.ceil((raw - now) / 1000) : Math.ceil(raw);
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      return null;
+    }
+    seconds = parsed > 1e12 ? Math.ceil((parsed - now) / 1000) : Math.ceil(parsed);
+  } else {
+    return null;
+  }
+
+  if (!Number.isFinite(seconds)) {
+    return null;
+  }
+
+  return Math.min(
+    MAX_RETRY_AFTER_SECONDS,
+    Math.max(MIN_RETRY_AFTER_SECONDS, seconds),
+  );
+};
+
+/**
+ * Extracts a retry hint from an error or its details without exposing any
+ * internal limiter state. Accepts `retryAfter`, `retryAfterSeconds`,
+ * `retryAfterMs`, or `resetAt`/`reset` timestamps.
+ */
+const extractRetryHint = (err, details) => {
+  const sources = [err, details].filter(
+    (s) => s && typeof s === 'object',
+  );
+  for (const source of sources) {
+    if (source.retryAfter !== undefined && source.retryAfter !== null) {
+      return source.retryAfter;
+    }
+    if (
+      source.retryAfterSeconds !== undefined &&
+      source.retryAfterSeconds !== null
+    ) {
+      return source.retryAfterSeconds;
+    }
+    if (source.retryAfterMs !== undefined && source.retryAfterMs !== null) {
+      const ms = Number(source.retryAfterMs);
+      return Number.isFinite(ms) ? ms / 1000 : null;
+    }
+    if (source.resetAt !== undefined && source.resetAt !== null) {
+      return source.resetAt;
+    }
+    if (source.reset !== undefined && source.reset !== null) {
+      return source.reset;
+    }
+  }
+  return null;
+};
+=======
+
 /**
  * Maps errors thrown by libraries, which carry their own conventions rather
  * than a code, onto the platform's codes.
@@ -23,6 +99,7 @@ const classify = (err, req, isPrismaConnectionError) => {
       details: err.details,
       retryable: err.retryable,
       expected: true,
+      retryHint: extractRetryHint(err, err.details),
     };
   }
 
@@ -63,6 +140,7 @@ const classify = (err, req, isPrismaConnectionError) => {
     message: err.message || DEFAULT_MESSAGES.INTERNAL_ERROR,
     details: err.details,
     retryable: err.retryable,
+    retryHint: extractRetryHint(err, err.details),
   };
 };
 
@@ -81,10 +159,27 @@ const classify = (err, req, isPrismaConnectionError) => {
 const buildErrorHandler = (isPrismaConnectionError) =>
   // eslint-disable-next-line no-unused-vars
   (err, req, res, _next) => {
-    const { code, statusCode, message, details, retryable, expected } =
+    const { code, statusCode, message, details, retryable, expected, retryHint } =
       classify(err, req, isPrismaConnectionError);
     if (res.headersSent) {
       return;
+    }
+
+    // Rate-limit rejections carry structured Retry-After guidance so clients
+    // can back off deterministically. The status code and RATE_LIMITED code
+    // stay stable; only the retry metadata is added.
+    let rateLimitDetails = details;
+    if (statusCode === 429 || code === 'RATE_LIMITED') {
+      const now = Date.now();
+      const retryAfterSeconds =
+        normaliseRetryAfterSeconds(retryHint, now) ?? MIN_RETRY_AFTER_SECONDS;
+      const resetAt = new Date(now + retryAfterSeconds * 1000).toISOString();
+      res.set('Retry-After', String(retryAfterSeconds));
+      rateLimitDetails = {
+        ...(details && typeof details === 'object' ? details : {}),
+        retryAfter: retryAfterSeconds,
+        resetAt,
+      };
     }
 
     if (statusCode >= 500) {
@@ -108,7 +203,7 @@ const buildErrorHandler = (isPrismaConnectionError) =>
 
     return res.status(statusCode).json(
       errorBody(code, message, {
-        details,
+        details: rateLimitDetails,
         correlationId: req.correlationId,
         retryable: Boolean(retryable),
       }),
@@ -124,4 +219,11 @@ const notFoundHandler = (req, res) =>
     }),
   );
 
-module.exports = { buildErrorHandler, notFoundHandler, classify };
+module.exports = {
+  buildErrorHandler,
+  notFoundHandler,
+  classify,
+  normaliseRetryAfterSeconds,
+  MIN_RETRY_AFTER_SECONDS,
+  MAX_RETRY_AFTER_SECONDS,
+};

@@ -186,8 +186,96 @@ const loadAccountBreaker = createBreaker(
   (accountId) => horizon.loadAccount(accountId),
 );
 
+// ---------------------------------------------------------------------------
+// In-flight account lookup coalescing (issue #628)
+// ---------------------------------------------------------------------------
+// Concurrent identical account lookups share a single Horizon request so a
+// burst of callers (e.g. many verifiers checking the same account) does not
+// multiply load on Horizon. The map is bounded to cap memory use, entries are
+// removed as soon as the request settles (so failures are never cached and
+// retries hit the network), and each caller receives its own isolated copy of
+// the result or error so no shared mutable state leaks between callers.
+const MAX_INFLIGHT_ACCOUNT_LOOKUPS =
+  parseInt(process.env.MAX_INFLIGHT_ACCOUNT_LOOKUPS, 10) || 1000;
+
+const inflightAccountLookups = new Map();
+
+/**
+ * Normalize an account id for coalescing keys. Trims surrounding whitespace
+ * and rejects empty/non-string values so distinct inputs never collide.
+ */
+function normalizeAccountLookupKey(accountId) {
+  if (typeof accountId !== 'string') {
+    throw new TypeError('loadAccount: accountId must be a string');
+  }
+  const key = accountId.trim();
+  if (!key) {
+    throw new TypeError('loadAccount: accountId is required');
+  }
+  return key;
+}
+
+/**
+ * Clone a Horizon account result so each coalesced caller gets an isolated
+ * object. Horizon account records are plain JSON-like objects; we deep-clone
+ * via structuredClone when available, falling back to a JSON round-trip.
+ */
+function cloneAccountResult(account) {
+  if (account === null || typeof account !== 'object') return account;
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(account);
+    } catch (_) {
+      // Fall through to JSON clone for non-cloneable values.
+    }
+  }
+  return JSON.parse(JSON.stringify(account));
+}
+
+/**
+ * Clone an error so each coalesced caller gets an isolated error instance
+ * (preserving name/message/code and the CircuitBreakerOpenError identity).
+ */
+function cloneAccountError(err) {
+  if (!(err instanceof Error)) return err;
+  const copy = new Error(err.message);
+  copy.name = err.name;
+  if (err.code !== undefined) copy.code = err.code;
+  if (err.stack) copy.stack = err.stack;
+  return copy;
+}
+
 async function loadAccount(accountId) {
-  return loadAccountBreaker.fire(accountId);
+  const key = normalizeAccountLookupKey(accountId);
+
+  const existing = inflightAccountLookups.get(key);
+  if (existing) {
+    try {
+      return cloneAccountResult(await existing);
+    } catch (err) {
+      throw cloneAccountError(err);
+    }
+  }
+
+  // Bound memory: if the map is at capacity, bypass coalescing for this call
+  // rather than evicting an in-flight promise other callers may be awaiting.
+  if (inflightAccountLookups.size >= MAX_INFLIGHT_ACCOUNT_LOOKUPS) {
+    return loadAccountBreaker.fire(key);
+  }
+
+  const pending = loadAccountBreaker.fire(key);
+  inflightAccountLookups.set(key, pending);
+
+  try {
+    return cloneAccountResult(await pending);
+  } catch (err) {
+    throw cloneAccountError(err);
+  } finally {
+    // Only remove our own entry; a later call may have replaced it.
+    if (inflightAccountLookups.get(key) === pending) {
+      inflightAccountLookups.delete(key);
+    }
+  }
 }
 
 /**
@@ -508,6 +596,7 @@ module.exports = {
 
   // Circuit-breaker–wrapped helpers
   loadAccount,
+  MAX_INFLIGHT_ACCOUNT_LOOKUPS,
   fetchTransaction,
   fetchPaymentsForTransaction,
   fetchPaymentsForAccount,

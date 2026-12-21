@@ -565,3 +565,153 @@ describe('SSRF protection – detectSsrfTarget', () => {
     expect(global.fetch).toHaveBeenCalledWith('https://merchant.example.com/hook', expect.anything());
   });
 });
+
+describe('Horizon event deduplication (issue #626)', () => {
+  const horizonEvent = {
+    id: '0000000123-0000000001',
+    paging_token: '0000000123-0000000001',
+    type: 'payment',
+    transaction_hash: 'transaction-1',
+    to: 'GDESTINATION',
+    from: 'GSOURCE',
+    amount: '10.00',
+    asset_type: 'native',
+  };
+
+  const createDedupStore = () => {
+    const seen = new Map();
+    return {
+      seen,
+      claim: jest.fn(async (eventId) => {
+        if (seen.has(eventId)) return false;
+        seen.set(eventId, true);
+        return true;
+      }),
+      release: jest.fn(async (eventId) => {
+        seen.delete(eventId);
+      }),
+    };
+  };
+
+  const createDependencies = (overrides = {}) => {
+    const queue = { add: jest.fn().mockResolvedValue({ id: 'job-1' }) };
+    const prisma = {
+      webhook: {
+        findMany: jest.fn().mockResolvedValue([webhook]),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      payment: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      activityLog: {
+        create: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const dedupStore = createDedupStore();
+    return {
+      queue,
+      prisma,
+      dedupStore,
+      dependencies: {
+        prisma,
+        poolGetFn: jest.fn(),
+        queue,
+        dedupStore,
+        ...overrides,
+      },
+    };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+  });
+
+  afterEach(() => {
+    delete global.fetch;
+  });
+
+  test('first delivery of a Horizon event triggers downstream side effects exactly once', async () => {
+    const { dependencies, queue, prisma, dedupStore } = createDependencies();
+
+    await processHorizonEvent(horizonEvent, dependencies);
+
+    expect(dedupStore.claim).toHaveBeenCalledTimes(1);
+    expect(dedupStore.claim).toHaveBeenCalledWith(horizonEvent.id);
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
+  });
+
+  test('duplicate delivery of the same Horizon event is suppressed', async () => {
+    const { dependencies, queue, prisma, dedupStore } = createDependencies();
+
+    await processHorizonEvent(horizonEvent, dependencies);
+    await processHorizonEvent({ ...horizonEvent }, dependencies);
+
+    expect(dedupStore.claim).toHaveBeenCalledTimes(2);
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
+  });
+
+  test('replay after reconnect does not repeat side effects for an already processed event', async () => {
+    const { dependencies, queue, prisma, dedupStore } = createDependencies();
+
+    await processHorizonEvent(horizonEvent, dependencies);
+
+    // Simulate a listener reconnect that replays the same paging token.
+    const replayed = { ...horizonEvent, paging_token: horizonEvent.paging_token };
+    await processHorizonEvent(replayed, dependencies);
+
+    expect(dedupStore.seen.has(horizonEvent.id)).toBe(true);
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
+  });
+
+  test('concurrent duplicate deliveries only apply side effects once', async () => {
+    const { dependencies, queue, prisma } = createDependencies();
+
+    await Promise.all([
+      processHorizonEvent({ ...horizonEvent }, dependencies),
+      processHorizonEvent({ ...horizonEvent }, dependencies),
+      processHorizonEvent({ ...horizonEvent }, dependencies),
+    ]);
+
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed processing attempt is retried rather than suppressed', async () => {
+    const { dependencies, queue, prisma, dedupStore } = createDependencies();
+    queue.add
+      .mockRejectedValueOnce(new Error('Redis connection lost'))
+      .mockResolvedValueOnce({ id: 'job-2' });
+
+    await expect(processHorizonEvent(horizonEvent, dependencies)).rejects.toThrow('Redis connection lost');
+
+    // The dedup claim must be released so the retry is not treated as a duplicate.
+    expect(dedupStore.release).toHaveBeenCalledWith(horizonEvent.id);
+    expect(dedupStore.seen.has(horizonEvent.id)).toBe(false);
+
+    await processHorizonEvent(horizonEvent, dependencies);
+
+    expect(queue.add).toHaveBeenCalledTimes(2);
+    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
+    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
+  });
+
+  test('distinct Horizon events are each processed once', async () => {
+    const { dependencies, queue, prisma } = createDependencies();
+    const secondEvent = { ...horizonEvent, id: '0000000123-0000000002', paging_token: '0000000123-0000000002' };
+
+    await processHorizonEvent(horizonEvent, dependencies);
+    await processHorizonEvent(secondEvent, dependencies);
+
+    expect(queue.add).toHaveBeenCalledTimes(2);
+    expect(prisma.activityLog.create).toHaveBeenCalledTimes(2);
+    expect(prisma.payment.update).toHaveBeenCalledTimes(2);
+  });
+});
