@@ -159,4 +159,62 @@ export const paymentListResponseSchema = z.object({
   cursor: z.string().optional(),
 });
 
+/**
+ * Payment data model diagram (derived from the schemas above so this stays a
+ * single source of truth).
+ *
+ *   Payment (paymentSchema / paymentResponseSchema)
+ *   ├─ id                 string            (response only, server-assigned)
+ *   ├─ status             PaymentStatus     (pending|submitted|confirmed|failed)
+ *   ├─ destinationAddress StellarAddress    (valid Ed25519 public key)
+ *   ├─ amount             string            (positive decimal, string-encoded)
+ *   ├─ asset              string            (asset code, e.g. XLM / USDC)
+ *   ├─ memo?              string            (<= 28 chars)
+ *   ├─ transactionHash?   string            (response only, set once submitted)
+ *   ├─ createdAt          ISO-8601 datetime (response only)
+ *   └─ updatedAt?         ISO-8601 datetime (response only)
+ *
+ *   PaymentList (paymentListResponseSchema)
+ *   ├─ items              Payment[]
+ *   └─ cursor?            string            (opaque pagination cursor)
+ *
+ *   PaymentStatus lifecycle (PAYMENT_STATUS_TRANSITIONS):
+ *   pending -> submitted -> confirmed
+ *   pending -> failed
+ *   submitted -> failed
+ *   confirmed, failed are terminal.
+ *
+ *   WebhookStatus lifecycle (WEBHOOK_STATUS_TRANSITIONS):
+ *   received -> processing -> delivered
+ *   received -> failed
+ *   processing -> failed
+ *   delivered, failed are terminal.
+ */
+
+/**
+ * Glossary of payment-domain terms used by contributors, operators, and API
+ * integrators. Kept next to the schemas so terminology tracks the model.
+ */
+export const PAYMENT_GLOSSARY = Object.freeze({
+  Payment: 'A single transfer request from a source to a Stellar destination address.',
+  PaymentStatus:
+    'Canonical lifecycle state of a payment: pending, submitted, confirmed, or failed. Legacy values are normalized on read/write.',
+  PaymentTransition:
+    'An allowed move between PaymentStatus values; disallowed moves are rejected by assertPaymentTransition.',
+  DestinationAddress:
+    'The recipient Stellar account, validated as an Ed25519 public key via StrKey.',
+  Amount:
+    'Positive decimal value encoded as a string to avoid floating-point precision loss.',
+  Asset: 'The asset code being transferred (e.g. XLM, USDC).',
+  Memo: 'Optional free-text note attached to a payment, limited to 28 characters.',
+  TransactionHash:
+    'Stellar transaction hash recorded once a payment is submitted on-chain; absent until then.',
+  Cursor:
+    'Opaque token returned by the list endpoint to fetch the next page of payments.',
+  WebhookStatus:
+    'Canonical delivery state of a webhook notification: received, processing, delivered, or failed.',
+  WebhookTransition:
+    'An allowed move between WebhookStatus values; disallowed moves are rejected by assertWebhookTransition.',
+});
+
 export default paymentSchema;
