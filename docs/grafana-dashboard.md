@@ -88,12 +88,53 @@ series stays predictable regardless of traffic volume.
 | Delivery Latency (p95 / p99) | `stellar_tags_webhook_delivery_latency_seconds` | Histogram of end-to-end delivery latency per event type. Yellow at 5s, red at 30s. |
 | DLQ Age | `stellar_tags_webhook_dlq_oldest_age_seconds` | Age of the oldest event in the dead-letter queue. Yellow at 1h, red at 24h. |
 | DLQ Depth | `stellar_tags_webhook_dlq_depth` | Number of events in the dead-letter queue, grouped by bounded `reason` label. |
+| Destination Concurrency | `stellar_tags_webhook_destination_inflight` | In-flight deliveries per destination, grouped by bounded `destination` label. Yellow at 80% of the configured limit, red at the limit. |
+| Concurrency Deferrals | `stellar_tags_webhook_delivery_deferred_total` | Deliveries deferred because the destination's concurrency limit was reached, grouped by bounded `reason` label (`concurrency_limit`). |
+| Retry-After Delays | `stellar_tags_webhook_retry_after_seconds` | Histogram of receiver-supplied `Retry-After` delays honored before the next attempt, bucketed (1s, 5s, 30s, 60s, 300s, 900s, 3600s+). |
+| Retry-After Clamped | `stellar_tags_webhook_retry_after_clamped_total` | Count of `Retry-After` values that were clamped to the configured minimum/maximum bounds, grouped by bounded `bound` label (`min`, `max`). |
+| Retry-After Ignored | `stellar_tags_webhook_retry_after_ignored_total` | Count of responses whose `Retry-After` header was absent, malformed, or unsupported (for example, an HTTP-date in the past), grouped by bounded `reason` label (`missing`, `malformed`, `unsupported`). |
 
 The same values are exposed for ad-hoc inspection through the admin endpoint
 `GET /admin/webhooks/queue-health` (requires an admin token). It returns the
 oldest pending event age, pending count, attempt distribution, delivery latency
 quantiles, and DLQ age/depth as JSON, so operators can confirm what the
 dashboard shows without opening Grafana.
+
+### Interpreting concurrency deferrals and Retry-After delays
+
+- **Deferred deliveries are not failures.** When a destination's in-flight
+  deliveries reach its configured concurrency limit, additional events for that
+  destination are deferred (not dropped and not counted as failed attempts).
+  A rising `stellar_tags_webhook_delivery_deferred_total` alongside a flat
+  `stellar_tags_webhook_destination_inflight` at the limit means the destination
+  is saturated: either the receiver is slow or the limit is too low for the
+  traffic. Deferrals do not consume retry attempts and do not affect the DLQ.
+- **Retry-After delays extend the retry schedule.** When a receiver responds
+  with a retryable status (for example `429` or `503`) and a valid `Retry-After`
+  header, the next attempt is scheduled no earlier than the receiver-requested
+  delay, overriding the default exponential backoff for that attempt. The
+  `stellar_tags_webhook_retry_after_seconds` histogram shows the distribution of
+  honored delays; a long tail explains a temporarily elevated
+  `stellar_tags_webhook_queue_oldest_pending_age_seconds` even when the receiver
+  is healthy.
+- **Clamped values** (`stellar_tags_webhook_retry_after_clamped_total`) mean the
+  receiver asked for a delay outside the configured bounds; the delay was
+  clamped to the minimum or maximum so a single receiver cannot stall delivery
+  indefinitely or force a tight retry loop.
+- **Ignored values** (`stellar_tags_webhook_retry_after_ignored_total`) mean the
+  header was absent, malformed, or unsupported; the default backoff schedule was
+  used instead. A sustained `malformed` count usually indicates a misbehaving
+  receiver and is worth reporting to the destination owner.
+- **Bounded labels.** All webhook concurrency and Retry-After metrics use only
+  bounded label values (`destination`, `reason`, `bound`). Destination labels
+  are normalized identifiers, never URLs, secrets, or payload data; never add
+  per-event or per-account identifiers as labels.
+- **Tuning.** Per-destination concurrency limits and the Retry-After minimum and
+  maximum bounds are operator configuration. Raise a destination's limit only
+  after confirming the receiver can handle the additional concurrent requests;
+  widening the Retry-After maximum lets receivers ask for longer pauses, at the
+  cost of higher pending-event age.
+=======
 
 ## Importing the Webhook Queue-Health Dashboard
 

@@ -565,3 +565,282 @@ describe('SSRF protection – detectSsrfTarget', () => {
     expect(global.fetch).toHaveBeenCalledWith('https://merchant.example.com/hook', expect.anything());
   });
 });
+
+describe('Retry-After handling (issue #633)', () => {
+  const {
+    parseRetryAfterMs,
+    RETRY_AFTER_MAX_MS,
+  } = require('../src/webhookWorker');
+
+  test('parses delta-seconds into milliseconds', () => {
+    expect(parseRetryAfterMs('120')).toBe(120 * 1000);
+    expect(parseRetryAfterMs('0')).toBe(0);
+    expect(parseRetryAfterMs(' 30 ')).toBe(30 * 1000);
+  });
+
+  test('parses an HTTP-date into a delay relative to now', () => {
+    const now = Date.parse('2026-08-25T12:00:00.000Z');
+    const header = 'Tue, 25 Aug 2026 12:00:45 GMT';
+    expect(parseRetryAfterMs(header, now)).toBe(45 * 1000);
+  });
+
+  test('returns null for missing, invalid, negative or past values', () => {
+    const now = Date.parse('2026-08-25T12:00:00.000Z');
+    expect(parseRetryAfterMs(undefined, now)).toBeNull();
+    expect(parseRetryAfterMs('', now)).toBeNull();
+    expect(parseRetryAfterMs('soon', now)).toBeNull();
+    expect(parseRetryAfterMs('-5', now)).toBeNull();
+    expect(parseRetryAfterMs('Tue, 25 Aug 2026 11:59:00 GMT', now)).toBeNull();
+  });
+
+  test('clamps excessively large Retry-After values', () => {
+    expect(parseRetryAfterMs('999999999')).toBe(RETRY_AFTER_MAX_MS);
+    const now = Date.parse('2026-08-25T12:00:00.000Z');
+    const farFuture = new Date(now + RETRY_AFTER_MAX_MS * 10).toUTCString();
+    expect(parseRetryAfterMs(farFuture, now)).toBe(RETRY_AFTER_MAX_MS);
+  });
+
+  test('honors Retry-After on retryable statuses and ignores it on non-retryable ones', async () => {
+    const { computeRetryDelayMs } = require('../src/webhookWorker');
+    const now = Date.parse('2026-08-25T12:00:00.000Z');
+
+    expect(computeRetryDelayMs({ status: 429, headers: { 'retry-after': '30' } }, 1, now))
+      .toBe(30 * 1000);
+    expect(computeRetryDelayMs({ status: 503, headers: { 'retry-after': '15' } }, 1, now))
+      .toBe(15 * 1000);
+    // 400 is not retryable, so Retry-After must not be honored.
+    expect(computeRetryDelayMs({ status: 400, headers: { 'retry-after': '30' } }, 1, now))
+      .toBeNull();
+    // No header falls back to the exponential backoff.
+    expect(computeRetryDelayMs({ status: 503, headers: {} }, 1, now))
+      .toBe(exponentialDelay(1, WEBHOOK_RETRY_BASE_MS, WEBHOOK_RETRY_MAX_MS, 0));
+  });
+
+  test('worker surfaces Retry-After delay on a 429 response', async () => {
+    global.fetch.mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '20' : null) },
+    });
+    const prisma = {
+      webhook: {
+        findUnique: jest.fn().mockResolvedValue({ failingSince: null }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+
+    let caught;
+    try {
+      await processWebhookJob(
+        { data: { webhook, payload }, attemptsMade: 0 },
+        { prisma, poolRunFn: jest.fn() },
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeDefined();
+    expect(caught.retryAfterMs).toBe(20 * 1000);
+  });
+});
+
+describe('per-destination concurrency limits (issue #635)', () => {
+  const {
+    acquireDestinationSlot,
+    releaseDestinationSlot,
+    resetDestinationSlots,
+    resolveDestinationConcurrency,
+    DEFAULT_DESTINATION_CONCURRENCY,
+  } = require('../src/webhookWorker');
+
+  beforeEach(() => {
+    resetDestinationSlots();
+  });
+
+  test('defaults to the configured per-destination concurrency', () => {
+    expect(resolveDestinationConcurrency(undefined)).toBe(DEFAULT_DESTINATION_CONCURRENCY);
+    expect(resolveDestinationConcurrency('4')).toBe(4);
+    expect(resolveDestinationConcurrency('0')).toBe(DEFAULT_DESTINATION_CONCURRENCY);
+    expect(resolveDestinationConcurrency('abc')).toBe(DEFAULT_DESTINATION_CONCURRENCY);
+    expect(resolveDestinationConcurrency('-2')).toBe(DEFAULT_DESTINATION_CONCURRENCY);
+  });
+
+  test('enforces the limit and releases slots on success, failure and timeout', async () => {
+    const limit = 2;
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    global.fetch = jest.fn(() => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise((resolve) => {
+        setImmediate(() => {
+          inFlight--;
+          resolve({ ok: true, status: 200 });
+        });
+      });
+    });
+
+    const prisma = { webhook: { update: jest.fn().mockResolvedValue({}) } };
+    const destination = 'https://merchant.example.com/hook';
+    const jobs = Array.from({ length: 6 }, (_, i) => ({
+      data: {
+        webhook: { id: `wh-${i}`, username: 'u', url: destination, secret: 's' },
+        payload: { event: 'payment.received', event_id: `eid-${i}`, timestamp: '2026-01-01T00:00:00Z', data: {} },
+      },
+      attemptsMade: 0,
+    }));
+
+    await Promise.all(jobs.map((job) => processWebhookJob(job, {
+      prisma,
+      poolRunFn: jest.fn(),
+      destinationConcurrency: limit,
+    })));
+
+    expect(maxInFlight).toBeLessThanOrEqual(limit);
+    expect(maxInFlight).toBeGreaterThan(0);
+
+    // All slots are released after completion.
+    for (let i = 0; i < limit; i++) {
+      expect(acquireDestinationSlot(destination, limit)).toBe(true);
+    }
+    expect(acquireDestinationSlot(destination, limit)).toBe(false);
+    for (let i = 0; i < limit; i++) {
+      releaseDestinationSlot(destination);
+    }
+  });
+
+  test('isolates concurrency limits between destinations', () => {
+    const limit = 1;
+    expect(acquireDestinationSlot('https://a.example/hook', limit)).toBe(true);
+    expect(acquireDestinationSlot('https://a.example/hook', limit)).toBe(false);
+    expect(acquireDestinationSlot('https://b.example/hook', limit)).toBe(true);
+    releaseDestinationSlot('https://a.example/hook');
+    releaseDestinationSlot('https://b.example/hook');
+  });
+
+  test('releases the slot when a delivery fails or times out', async () => {
+    const destination = 'https://merchant.example.com/hook';
+    global.fetch.mockRejectedValue(new Error('The operation was aborted'));
+    const prisma = {
+      webhook: {
+        findUnique: jest.fn().mockResolvedValue({ failingSince: null }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+
+    await expect(processWebhookJob(
+      {
+        data: { webhook: { ...webhook, url: destination }, payload },
+        attemptsMade: 0,
+      },
+      { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 },
+    )).rejects.toThrow();
+
+    expect(acquireDestinationSlot(destination, 1)).toBe(true);
+    releaseDestinationSlot(destination);
+  });
+});
+
+describe('idempotent ingestion by provider event ID (issue #634)', () => {
+  const { buildIdempotencyKey } = require('../src/webhookWorker');
+
+  test('derives a stable idempotency key from provider event ID', () => {
+    const keyA = buildIdempotencyKey({ provider: 'stripe', providerEventId: 'evt_123' });
+    const keyB = buildIdempotencyKey({ provider: 'stripe', providerEventId: 'evt_123' });
+    const keyC = buildIdempotencyKey({ provider: 'stripe', providerEventId: 'evt_456' });
+    expect(keyA).toBe(keyB);
+    expect(keyA).not.toBe(keyC);
+  });
+
+  test('duplicate provider event IDs are delivered only once', async () => {
+    const queue = { add: jest.fn().mockResolvedValue({ id: 'job-1' }) };
+    const prisma = {
+      webhook: {
+        findMany: jest.fn().mockResolvedValue([webhook]),
+      },
+    };
+
+    const event = {
+      provider: 'stripe',
+      providerEventId: 'evt_dup_1',
+      payment: {
+        id: 'payment-1',
+        type: 'payment',
+        transaction_hash: 'transaction-1',
+        to: 'GDESTINATION',
+        from: 'GSOURCE',
+        amount: '10.00',
+        asset_type: 'native',
+      },
+    };
+
+    await dispatchPaymentWebhooks({ prisma, poolGetFn: jest.fn(), queue, ...event });
+    await dispatchPaymentWebhooks({ prisma, poolGetFn: jest.fn(), queue, ...event });
+
+    expect(queue.add).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('W3C trace context propagation (issue #636)', () => {
+  const {
+    parseTraceparent,
+    formatTraceparent,
+    createTraceContext,
+  } = require('../src/webhookWorker');
+
+  test('parses and formats a valid traceparent header', () => {
+    const header = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    const parsed = parseTraceparent(header);
+    expect(parsed).toEqual({
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      parentId: '00f067aa0ba902b7',
+      flags: '01',
+    });
+    expect(formatTraceparent(parsed)).toBe(header);
+  });
+
+  test('rejects malformed traceparent headers', () => {
+    expect(parseTraceparent(undefined)).toBeNull();
+    expect(parseTraceparent('garbage')).toBeNull();
+    expect(parseTraceparent('00-00000000000000000000000000000000-00f067aa0ba902b7-01')).toBeNull();
+    expect(parseTraceparent('00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01')).toBeNull();
+  });
+
+  test('creates a trace context with a fresh span id', () => {
+    const ctx = createTraceContext('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');
+    expect(ctx.traceId).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+    expect(ctx.parentId).toMatch(/^[0-9a-f]{16}$/);
+    expect(ctx.parentId).not.toBe('00f067aa0ba902b7');
+  });
+
+  test('injects traceparent into outbound webhook headers', async () => {
+    const { sendWebhook } = require('../src/webhookWorker');
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+    await sendWebhook(
+      'https://merchant.example.com/hook',
+      { event: 'test' },
+      'secret',
+      { traceparent },
+    );
+
+    const [, options] = global.fetch.mock.calls[0];
+    expect(options.headers.traceparent).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
+  });
+
+  test('propagates trace context through worker delivery', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = { webhook: { update: jest.fn().mockResolvedValue({}) } };
+    const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+    await processWebhookJob(
+      { data: { webhook, payload, traceparent }, attemptsMade: 0 },
+      { prisma, poolRunFn: jest.fn() },
+    );
+
+    const [, options] = global.fetch.mock.calls[0];
+    expect(options.headers.traceparent).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
+  });
+});
