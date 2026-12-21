@@ -5,6 +5,10 @@ This document explains how to import and configure the Stellar Tags operational 
 - `StellarTagsDBPoolWaiting` — database connection pool saturation.
 - `StellarTagsLedgerConfirmationLag` — submission-to-finality latency above the documented objective.
 - `StellarTagsReconciliationBacklog` — oldest unreconciled intent age above the documented objective.
+- `StellarTagsStatsQueryDeadlineExceeded` — reporting/stats queries hitting their request deadline.
+- `StellarTagsWebhookDestinationThrottled` — webhook deliveries deferred because a destination hit its concurrency bound.
+- `StellarTagsRateLimitDenialSpike` — sustained spike in rate-limit denials.
+=======
 
 ## Label Hygiene (applies to every alert)
 
@@ -218,6 +222,125 @@ stellar_tags_canary_state >= 2
    - **Summary:** `Canary rollout halted or rolled back: user-visible indicators breached policy`
    - **Description:** `network={{ $labels.network }} canary state is {{ $values.A.Value }} (2=halted, 3=rolled back). Check stellar_tags_canary_rollback_total for the reason.`
 
+## Alert: `StellarTagsStatsQueryDeadlineExceeded`
+
+This alert fires when reporting/stats queries are cancelled because they exceeded their request deadline. Each reporting query runs under a bounded deadline; when the deadline is exceeded the query is cancelled and the API returns a stable timeout error rather than holding a connection indefinitely. The counter `stellar_tags_stats_query_deadline_exceeded_total` counts deadline exceedances, labelled by `network` and `query` (a fixed, bounded set of reporting query names such as `stats_summary`, `stats_timeseries`, `stats_breakdown` — never a user-supplied value).
+
+| Property | Value |
+| --- | --- |
+| Alert name | `StellarTagsStatsQueryDeadlineExceeded` |
+| Metric | `stellar_tags_stats_query_deadline_exceeded_total` (counter) |
+| Condition | more than `5` deadline exceedances per `5m` for `10m` |
+| Duration (`for`) | `10m` |
+| Severity | `warning` |
+| Summary | Reporting query deadline exceeded: stats queries are being cancelled before completion |
+
+### PromQL
+
+```promql
+# Warning: sustained deadline exceedances on reporting queries
+sum by (network, query) (increase(stellar_tags_stats_query_deadline_exceeded_total[5m])) > 5
+```
+
+### Grafana-managed rule
+
+1. **Rule name:** `StellarTagsStatsQueryDeadlineExceeded`
+2. **Folder:** `Stellar Tags`
+3. **Evaluation group:** `stellar-tags-stats`, evaluation interval `1m`.
+4. **Query:** the PromQL above.
+5. **Condition:** **Is above** `5`.
+6. **Pending period:** `10m`.
+7. **Labels:** `severity: warning`, `component: stats`. The `query` label is produced by the query and is bounded to the fixed set of reporting query names; do **not** add account IDs, request IDs, or filter values as labels.
+8. **Annotations:**
+   - **Summary:** `Reporting query deadline exceeded: stats queries are being cancelled before completion`
+   - **Description:** `network={{ $labels.network }} query={{ $labels.query }} exceeded its request deadline {{ $values.A.Value }} times in the last 5m.`
+
+### Interpreting stats deadline alerts
+
+- A single query name dominating the alert usually means the query needs an index or a narrower time range; the deadline itself is a safety bound and should not simply be raised.
+- Deadline exceedances are expected to be rare; a sustained rate indicates reporting load is outgrowing the current query plans. Check the API logs for the stable timeout error code returned to clients.
+
+## Alert: `StellarTagsWebhookDestinationThrottled`
+
+Webhook delivery workers bound concurrency **per destination**: at most a configured number of deliveries to the same destination run concurrently, and excess deliveries wait in the queue rather than being dispatched. The gauge `stellar_tags_webhook_destination_throttled` reports the number of destinations currently at their concurrency bound, and the counter `stellar_tags_webhook_destination_deferred_total` counts deliveries deferred because their destination was at the bound. Both are labelled by `network` only — destination URLs, destination IDs, and endpoint hosts are **never** labels.
+
+| Property | Value |
+| --- | --- |
+| Alert name | `StellarTagsWebhookDestinationThrottled` |
+| Metric | `stellar_tags_webhook_destination_throttled` (gauge) |
+| Condition | `> 0` destinations at their concurrency bound for `10m` |
+| Duration (`for`) | `10m` |
+| Severity | `warning` |
+| Summary | Webhook destination throttling: destinations are at their per-destination concurrency bound |
+
+### PromQL
+
+```promql
+# Warning: destinations pinned at their concurrency bound
+stellar_tags_webhook_destination_throttled > 0
+
+# Context: rate of deliveries deferred by the per-destination bound
+sum by (network) (rate(stellar_tags_webhook_destination_deferred_total[5m]))
+```
+
+### Grafana-managed rule
+
+1. **Rule name:** `StellarTagsWebhookDestinationThrottled`
+2. **Folder:** `Stellar Tags`
+3. **Evaluation group:** `stellar-tags-webhooks`, evaluation interval `1m`.
+4. **Query:** the gauge PromQL above.
+5. **Condition:** **Is above** `0`.
+6. **Pending period:** `10m`.
+7. **Labels:** `severity: warning`, `component: webhooks`. Do **not** add destination URLs, destination IDs, or account IDs as labels; the `network` label is the only per-series dimension.
+8. **Annotations:**
+   - **Summary:** `Webhook destination throttling: destinations are at their per-destination concurrency bound`
+   - **Description:** `network={{ $labels.network }} has {{ $values.A.Value }} destination(s) at their concurrency bound for more than 10m.`
+
+### Interpreting webhook throttling alerts
+
+- Throttling is a backpressure signal, not a failure: deferred deliveries remain queued and are retried in order. A brief spike is normal during a burst to one destination.
+- A sustained alert means one or more destinations are slow to respond. Check the destination's health out-of-band; the alert intentionally does not identify which destination is throttled to keep labels free of user data.
+- If throttling persists, the backlog drains once the slow destination recovers; deliveries are idempotent and are not duplicated by the deferral.
+
+## Alert: `StellarTagsRateLimitDenialSpike`
+
+Rate-limit decisions expose structured state (allowed/denied, limit, remaining, reset time) so that denials can be attributed to a specific policy. The counter `stellar_tags_rate_limit_denials_total` counts denied requests, labelled by `network` and `policy` (a fixed, bounded set of policy names such as `api_read`, `api_write`, `auth` — never a user, account, IP, or key identifier).
+
+| Property | Value |
+| --- | --- |
+| Alert name | `StellarTagsRateLimitDenialSpike` |
+| Metric | `stellar_tags_rate_limit_denials_total` (counter) |
+| Condition | more than `100` denials per `5m` for `10m` |
+| Duration (`for`) | `10m` |
+| Severity | `warning` |
+| Summary | Rate-limit denial spike: sustained denials on a rate-limit policy |
+
+### PromQL
+
+```promql
+# Warning: sustained denial spike per policy
+sum by (network, policy) (increase(stellar_tags_rate_limit_denials_total[5m])) > 100
+```
+
+### Grafana-managed rule
+
+1. **Rule name:** `StellarTagsRateLimitDenialSpike`
+2. **Folder:** `Stellar Tags`
+3. **Evaluation group:** `stellar-tags-ratelimit`, evaluation interval `1m`.
+4. **Query:** the PromQL above.
+5. **Condition:** **Is above** `100`.
+6. **Pending period:** `10m`.
+7. **Labels:** `severity: warning`, `component: rate_limit`. The `policy` label is produced by the query and is bounded to the fixed set of policy names; do **not** add account IDs, API key IDs, IP addresses, or request IDs as labels.
+8. **Annotations:**
+   - **Summary:** `Rate-limit denial spike: sustained denials on a rate-limit policy`
+   - **Description:** `network={{ $labels.network }} policy={{ $labels.policy }} denied {{ $values.A.Value }} requests in the last 5m.`
+
+### Interpreting rate-limit denial alerts
+
+- A spike on `api_write` or `auth` often indicates a misbehaving client or a credential-stuffing attempt; investigate through the API access logs, which are the only place client identifiers may appear.
+- Denials are returned with a stable `429` response and structured rate-limit state (`limit`, `remaining`, `reset`), so well-behaved clients back off automatically. A sustained spike means clients are not honouring the reset hint.
+- Do not add per-client labels to the alert to identify the offender; use the structured rate-limit state and access logs instead.
+
 ## Canary Rollout Policy
 
 The backend canary rollout is governed by a fixed policy. Promotion is **halted** and the canary is **automatically rolled back** whenever a user-visible indicator breaches a threshold during the evaluation window. The policy is:
@@ -269,6 +392,8 @@ You can validate the rule with a mock time series before relying on it in produc
 
 For the ledger and reconciliation alerts, emit synthetic observations into a test instance: record `stellar_tags_ledger_confirmation_seconds` observations above `30` (and `60`) and set `stellar_tags_reconciliation_oldest_unreconciled_seconds` above `300` (and `600`), then confirm each alert transitions to **Pending** and then **Firing** after its `10m` pending period. Verify the resulting alert labels contain only `severity`, `component` and `network` — never a user identifier.
 
+For the stats deadline, webhook throttling, and rate-limit denial alerts, emit synthetic counter/gauge values into a test instance (e.g. increment `stellar_tags_stats_query_deadline_exceeded_total` and `stellar_tags_rate_limit_denials_total` above their thresholds, and set `stellar_tags_webhook_destination_throttled` above `0`), then confirm each alert transitions to **Pending** and then **Firing** after its `10m` pending period. Verify the resulting alert labels contain only `severity`, `component`, `network`, and the bounded `query`/`policy` dimensions — never a user, account, destination, or request identifier.
+
 Alternatively, validate the Prometheus rule file with `promtool`:
 
 ```bash
@@ -277,6 +402,6 @@ promtool check rules docs/prometheus-alerts.yml
 
 ## Related Files
 
-- [`docs/prometheus-alerts.yml`](./prometheus-alerts.yml) — Prometheus alerting rule definitions, including the ledger confirmation lag, reconciliation backlog, and canary rollout alerts.
+- [`docs/prometheus-alerts.yml`](./prometheus-alerts.yml) — Prometheus alerting rule definitions, including the ledger confirmation lag, reconciliation backlog, canary rollout, stats deadline, webhook throttling, and rate-limit denial alerts.
 - [`docs/grafana-dashboard.json`](./grafana-dashboard.json) — Grafana dashboard, including the embedded alert panel for this metric.
 - [`README.md`](../README.md) — Monitoring section referencing the alert file.

@@ -469,6 +469,191 @@ describe('fault injection – Redis and Postgres outages (issue #477)', () => {
   });
 });
 
+describe('per-destination concurrency cap (issue #629)', () => {
+  const destinationA = {
+    id: 'wh-a',
+    username: 'merchant-a',
+    url: 'https://a.example.com/hook',
+    secret: 'secret-a',
+  };
+  const destinationB = {
+    id: 'wh-b',
+    username: 'merchant-b',
+    url: 'https://b.example.com/hook',
+    secret: 'secret-b',
+  };
+
+  const makeJob = (webhook, index = 0) => ({
+    data: {
+      webhook,
+      payload: {
+        event: 'payment.received',
+        event_id: `eid-${webhook.id}-${index}`,
+        timestamp: '2026-01-01T00:00:00Z',
+        data: {},
+      },
+    },
+    attemptsMade: 0,
+  });
+
+  const makePrisma = () => ({
+    webhook: {
+      findUnique: jest.fn().mockResolvedValue({ failingSince: null }),
+      update: jest.fn().mockResolvedValue({}),
+    },
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    global.fetch = jest.fn();
+  });
+
+  afterEach(async () => {
+    await closeWebhookQueue();
+    delete global.fetch;
+  });
+
+  test('delivers normally when the destination is under its concurrency cap', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = makePrisma();
+
+    await expect(processWebhookJob(makeJob(destinationA), {
+      prisma,
+      poolRunFn: jest.fn(),
+      destinationConcurrency: 2,
+    })).resolves.toBeUndefined();
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(prisma.webhook.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: destinationA.id },
+      data: expect.objectContaining({ failingSince: null }),
+    }));
+  });
+
+  test('defers (does not drop) a delivery when the destination cap is reached', async () => {
+    let releaseFirst;
+    const firstInFlight = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    global.fetch.mockImplementationOnce(() => firstInFlight.then(() => ({ ok: true, status: 200 })));
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    const first = processWebhookJob(makeJob(destinationA, 1), deps);
+    // Let the first job acquire the destination slot and start its fetch.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const second = processWebhookJob(makeJob(destinationA, 2), deps);
+
+    // The second job must not hit the network while the cap is saturated.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+
+    // Releasing the first job lets the deferred job proceed rather than being dropped.
+    releaseFirst();
+    await Promise.all([first, second]);
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('deferred deliveries still fail for retry with the original error', async () => {
+    let releaseFirst;
+    const firstInFlight = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    global.fetch
+      .mockImplementationOnce(() => firstInFlight.then(() => ({ ok: true, status: 200 })))
+      .mockResolvedValueOnce({ ok: false, status: 503 });
+
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    const first = processWebhookJob(makeJob(destinationA, 1), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const second = processWebhookJob(makeJob(destinationA, 2), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    releaseFirst();
+    await first;
+
+    // The deferred job runs and, on failure, rejects so BullMQ retries it.
+    await expect(second).rejects.toThrow('HTTP 503');
+    expect(prisma.webhook.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: destinationA.id },
+      data: expect.objectContaining({ failingSince: expect.any(Date) }),
+    }));
+  });
+
+  test('a saturated destination does not block deliveries to other destinations', async () => {
+    let releaseA;
+    const aInFlight = new Promise((resolve) => {
+      releaseA = resolve;
+    });
+
+    global.fetch.mockImplementation((url) => {
+      if (url === destinationA.url) {
+        return aInFlight.then(() => ({ ok: true, status: 200 }));
+      }
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    const jobA = processWebhookJob(makeJob(destinationA, 1), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Destination B is unaffected by A's saturated slot.
+    await expect(processWebhookJob(makeJob(destinationB, 1), deps)).resolves.toBeUndefined();
+    expect(global.fetch).toHaveBeenCalledWith(destinationB.url, expect.anything());
+
+    releaseA();
+    await jobA;
+  });
+
+  test('releases the destination slot after a successful delivery', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    await processWebhookJob(makeJob(destinationA, 1), deps);
+    await processWebhookJob(makeJob(destinationA, 2), deps);
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('releases the destination slot after a failed delivery', async () => {
+    global.fetch
+      .mockResolvedValueOnce({ ok: false, status: 500 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    await expect(processWebhookJob(makeJob(destinationA, 1), deps)).rejects.toThrow('HTTP 500');
+    await expect(processWebhookJob(makeJob(destinationA, 2), deps)).resolves.toBeUndefined();
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('releases the destination slot after a timeout', async () => {
+    global.fetch
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new Error('The operation was aborted')), 5);
+      }))
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    await expect(processWebhookJob(makeJob(destinationA, 1), deps)).rejects.toThrow();
+    await expect(processWebhookJob(makeJob(destinationA, 2), deps)).resolves.toBeUndefined();
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('SSRF protection – detectSsrfTarget', () => {
   test('allows a public HTTPS URL', () => {
     expect(detectSsrfTarget('https://merchant.example.com/hook')).toBeNull();

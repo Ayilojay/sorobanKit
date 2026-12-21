@@ -65,6 +65,14 @@ The dashboard uid is `stellar-tags-db-pool` and can be accessed directly at
 | --- | --- | --- |
 | Request Rate by Status | `stellar_tags_http_requests_total` | Requests per second grouped by `status_code`. Stacked bars: green (2xx), blue (3xx), yellow (4xx), red (5xx). |
 | Request Latency (p95 / p99) | `stellar_tags_http_request_duration_seconds` | Histogram quantiles per route. Yellow at 0.5s, red at 2s. |
+| Request Deadline Exceeded | `stellar_tags_http_request_deadline_exceeded_total` | Requests aborted because they exceeded their request deadline, grouped by bounded `route` label. |
+
+Reporting endpoints enforce a request deadline so slow queries cannot hold a
+connection indefinitely. When a deadline is exceeded the request is cancelled
+and returns a stable timeout error response; the counter above increments with
+the bounded `route` label. A sustained rise on a reporting route indicates the
+query is too slow for the deadline: investigate query plans and indexes before
+raising the deadline.
 
 ### System Resources
 
@@ -88,12 +96,25 @@ series stays predictable regardless of traffic volume.
 | Delivery Latency (p95 / p99) | `stellar_tags_webhook_delivery_latency_seconds` | Histogram of end-to-end delivery latency per event type. Yellow at 5s, red at 30s. |
 | DLQ Age | `stellar_tags_webhook_dlq_oldest_age_seconds` | Age of the oldest event in the dead-letter queue. Yellow at 1h, red at 24h. |
 | DLQ Depth | `stellar_tags_webhook_dlq_depth` | Number of events in the dead-letter queue, grouped by bounded `reason` label. |
+| Per-Destination Concurrency | `stellar_tags_webhook_destination_in_flight` | In-flight deliveries per destination, bounded by the configured per-destination concurrency limit. |
+| Destination Throttling | `stellar_tags_webhook_destination_throttled_total` | Count of deliveries deferred because the destination's concurrency limit was reached, grouped by bounded `reason` label. |
+| Destination Queue Wait | `stellar_tags_webhook_destination_wait_seconds` | Histogram of time an event waited for a per-destination concurrency slot. Yellow at 5s, red at 30s. |
+
+Per-destination concurrency is bounded by configuration; when a destination is
+saturated, additional events for that destination wait for a slot rather than
+being dropped, and other destinations continue to be delivered. A sustained
+rise in `stellar_tags_webhook_destination_throttled_total` alongside a growing
+destination queue wait indicates the per-destination limit is too low for the
+destination's throughput; raise the limit for that destination or reduce the
+delivery rate. Throttling is not an error and does not consume delivery
+attempts.
 
 The same values are exposed for ad-hoc inspection through the admin endpoint
 `GET /admin/webhooks/queue-health` (requires an admin token). It returns the
 oldest pending event age, pending count, attempt distribution, delivery latency
-quantiles, and DLQ age/depth as JSON, so operators can confirm what the
-dashboard shows without opening Grafana.
+quantiles, DLQ age/depth, and per-destination in-flight/throttled counts as
+JSON, so operators can confirm what the dashboard shows without opening
+Grafana.
 
 ## Importing the Webhook Queue-Health Dashboard
 
@@ -306,6 +327,24 @@ promotion. They are imported with the same dashboard JSON and the same
 | Rollback Events | `stellar_tags_canary_rollbacks_total` | Count of automated and manual rollbacks by `trigger` (`error_rate`, `latency`, `manual`). |
 | Manual Overrides | `stellar_tags_canary_overrides_total` | Count of audited manual promote/halt/rollback overrides by `action` and `actor`. |
 
+### Rate-Limit Decisions
+
+Rate-limit decisions are exposed as structured state so operators can see why a
+request was allowed or denied without reading logs.
+
+| Panel | Metric | Description |
+| --- | --- | --- |
+| Rate-Limit Decisions | `stellar_tags_rate_limit_decisions_total` | Count of rate-limit decisions by bounded `decision` (`allow`, `deny`) and `policy` label. |
+| Rate-Limit Denials | `stellar_tags_rate_limit_denied_total` | Count of denied requests by bounded `policy` and `route` label. |
+| Rate-Limit Remaining | `stellar_tags_rate_limit_remaining` | Remaining budget for the current window, by bounded `policy` label. |
+| Rate-Limit Reset | `stellar_tags_rate_limit_reset_seconds` | Seconds until the current window resets, by bounded `policy` label. |
+
+Labels are limited to the bounded `policy`, `decision`, and `route` dimensions;
+no account, public key, IP address, or other user identifier is ever used as a
+label. A spike in `stellar_tags_rate_limit_denied_total` for a single policy
+indicates either a client retry storm or a misconfigured limit; correlate with
+logs by trace id before changing the policy.
+
 ### Using the panels during a rollout
 
 1. **Before promotion**: confirm the canary is receiving the expected traffic
@@ -335,3 +374,18 @@ Create Grafana alerts on the following to catch pool exhaustion early:
   for 2 minutes.
 - **Redis Down**: Alert when `stellar_tags_redis_connections_active == 0` for
   1 minute.
+- **Webhook Destination Saturation**: Alert when
+  `stellar_tags_webhook_destination_in_flight` stays at the configured
+  per-destination limit for 10 minutes, or when
+  `rate(stellar_tags_webhook_destination_throttled_total[5m]) > 0` for 10
+  minutes. Ticket severity; raise the per-destination limit or reduce the
+  delivery rate.
+- **Reporting Deadline Exceeded**: Alert when
+  `rate(stellar_tags_http_request_deadline_exceeded_total[5m]) > 0` for 10
+  minutes on any reporting route. Ticket severity; investigate slow query plans
+  before raising the deadline.
+- **Rate-Limit Denial Spike**: Alert when
+  `sum by (policy) (rate(stellar_tags_rate_limit_denied_total[5m]))` exceeds
+  the policy's expected denial rate for 5 minutes. Ticket severity; confirm
+  whether the cause is a client retry storm or a misconfigured limit before
+  changing the policy.

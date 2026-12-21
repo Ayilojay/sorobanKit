@@ -255,6 +255,101 @@ const webhookDlqOldestAge = new client.Gauge({
   help: 'Age in seconds of the oldest webhook event in the dead-letter queue (0 when empty)',
 });
 
+// --- Rate-limit decision metrics -----------------------------------------
+// These expose structured state for rate-limit decisions so operators can see
+// how often requests are allowed vs. denied and why. Label values are strictly
+// bounded enums: the decision outcome, a coarse reason, the limit tier and the
+// route template. Raw keys, IP addresses, user identifiers and concrete path
+// parameters must never be used as label values.
+
+// Counter: rate-limit decisions by outcome, reason, tier and route template.
+const rateLimitDecisionsTotal = new client.Counter({
+  name: 'stellar_tags_rate_limit_decisions_total',
+  help: 'Rate-limit decisions by outcome (allowed/denied), reason, tier and route',
+  labelNames: ['decision', 'reason', 'tier', 'route'],
+});
+
+// Gauge: remaining request budget for the most recently evaluated bucket, by
+// tier and route template. Reported as 0 when exhausted.
+const rateLimitRemaining = new client.Gauge({
+  name: 'stellar_tags_rate_limit_remaining',
+  help: 'Remaining request budget for the most recently evaluated rate-limit bucket',
+  labelNames: ['tier', 'route'],
+});
+
+const RATE_LIMIT_DECISIONS = Object.freeze({
+  allowed: 'allowed',
+  denied: 'denied',
+});
+
+// Coarse, bounded reasons for a decision. Anything unrecognised collapses to
+// 'other' so a caller cannot inject arbitrary label values.
+const RATE_LIMIT_REASONS = Object.freeze({
+  within_limit: 'within_limit',
+  limit_exceeded: 'limit_exceeded',
+  burst_exceeded: 'burst_exceeded',
+  store_unavailable: 'store_unavailable',
+  other: 'other',
+});
+
+// Coarse limit tiers. Unknown tiers collapse to 'default'.
+const RATE_LIMIT_TIERS = Object.freeze({
+  anonymous: 'anonymous',
+  authenticated: 'authenticated',
+  partner: 'partner',
+  internal: 'internal',
+  default: 'default',
+});
+
+function normalizeRateLimitLabel(value, allowed, fallback) {
+  if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(allowed, value)) {
+    return value;
+  }
+  return fallback;
+}
+
+/**
+ * Records one rate-limit decision.
+ * @param {object} params
+ * @param {string} params.decision - allowed | denied
+ * @param {string} [params.reason] - bounded reason enum
+ * @param {string} [params.tier] - bounded limit tier enum
+ * @param {string} [params.route] - route template (never a concrete path)
+ * @param {number} [params.remaining] - remaining budget after the decision
+ */
+function recordRateLimitDecision({ decision, reason, tier, route, remaining } = {}) {
+  const decisionLabel = normalizeRateLimitLabel(
+    decision,
+    RATE_LIMIT_DECISIONS,
+    RATE_LIMIT_DECISIONS.denied,
+  );
+  const reasonLabel = normalizeRateLimitLabel(
+    reason,
+    RATE_LIMIT_REASONS,
+    RATE_LIMIT_REASONS.other,
+  );
+  const tierLabel = normalizeRateLimitLabel(
+    tier,
+    RATE_LIMIT_TIERS,
+    RATE_LIMIT_TIERS.default,
+  );
+  const routeLabel = typeof route === 'string' && route.length > 0 ? route : 'unknown';
+
+  rateLimitDecisionsTotal.inc({
+    decision: decisionLabel,
+    reason: reasonLabel,
+    tier: tierLabel,
+    route: routeLabel,
+  });
+
+  if (typeof remaining === 'number' && Number.isFinite(remaining)) {
+    rateLimitRemaining.set(
+      { tier: tierLabel, route: routeLabel },
+      Math.max(remaining, 0),
+    );
+  }
+}
+
 // --- Canary rollout metrics ----------------------------------------------
 // These back the automated canary promotion/rollback gate. Every series is
 // labelled by the release version (a bounded, operator-supplied identifier
@@ -478,6 +573,13 @@ module.exports = {
   sliLatencySeconds,
   ledgerFinalitySeconds,
   oldestUnreconciledIntentAgeSeconds,
+  // Rate-limit decision metrics
+  RATE_LIMIT_DECISIONS,
+  RATE_LIMIT_REASONS,
+  RATE_LIMIT_TIERS,
+  rateLimitDecisionsTotal,
+  rateLimitRemaining,
+  recordRateLimitDecision,
   // Canary rollout metrics
   CANARY_GATE_STATES,
   canaryRequestsTotal,

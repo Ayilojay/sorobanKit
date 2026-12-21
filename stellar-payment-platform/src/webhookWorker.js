@@ -17,6 +17,15 @@ const WEBHOOK_TIMEOUT_MS = 10_000;
 const WEBHOOK_QUEUE_NAME = 'webhook-deliveries';
 const MAX_WEBHOOK_ATTEMPTS = 5;
 const WEBHOOK_WORKER_CONCURRENCY = Number(process.env.WEBHOOK_CONCURRENCY) || 10;
+// Upper bound on simultaneous in-flight deliveries to a single destination
+// (normalized webhook URL). Excess deliveries are deferred back to the queue
+// with a delay instead of being dropped, preserving retry/backoff semantics.
+const WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION =
+  Number(process.env.WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION) || 2;
+// Delay applied when a delivery is deferred because its destination is at the
+// per-destination concurrency cap.
+const WEBHOOK_DESTINATION_DEFER_MS =
+  Number(process.env.WEBHOOK_DESTINATION_DEFER_MS) || 1_000;
 const MAX_RETRY_BACKLOG_DAYS = 3;
 
 // Exponential backoff configuration for failed webhook deliveries.
@@ -59,6 +68,43 @@ let draining = false;
 let shutdownPromise = null;
 const inFlightJobs = new Set();
 let inFlightDrainResolvers = [];
+
+// Per-destination in-flight delivery counters. Keyed by normalized destination
+// (webhook URL) so a single slow or failing endpoint cannot monopolize the
+// worker's global concurrency.
+const inFlightByDestination = new Map();
+
+const normalizeDestination = (webhook) => {
+  const raw = typeof webhook === 'string' ? webhook : webhook?.url;
+  if (typeof raw !== 'string' || raw.trim() === '') return 'unknown';
+  try {
+    const parsed = new URL(raw.trim());
+    // Normalize scheme/host casing and drop default ports; keep the path so
+    // distinct endpoints on the same host are bounded independently.
+    const port = parsed.port ? `:${parsed.port}` : '';
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}${parsed.pathname}`;
+  } catch {
+    return raw.trim();
+  }
+};
+
+const getDestinationInFlight = (destination) => inFlightByDestination.get(destination) || 0;
+
+const isDestinationAtCapacity = (destination) =>
+  getDestinationInFlight(destination) >= WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION;
+
+const acquireDestinationSlot = (destination) => {
+  inFlightByDestination.set(destination, getDestinationInFlight(destination) + 1);
+};
+
+const releaseDestinationSlot = (destination) => {
+  const current = getDestinationInFlight(destination);
+  if (current <= 1) {
+    inFlightByDestination.delete(destination);
+  } else {
+    inFlightByDestination.set(destination, current - 1);
+  }
+};
 
 const computeSignature = (secret, timestamp, rawBody) => {
   return crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
@@ -463,12 +509,34 @@ const startWebhookWorker = ({ prisma, poolRunFn }) => {
   workerConnection = createRedisConnection();
   webhookWorker = new Worker(
     WEBHOOK_QUEUE_NAME,
-    (job) => {
+    async (job) => {
       // Refuse to start new work once draining has begun.
       if (draining) {
         throw new Error('Webhook worker is shutting down; job not processed');
       }
-      return trackInFlightJob(processWebhookJob(job, { prisma, poolRunFn }));
+
+      const destination = normalizeDestination(job?.data?.webhook);
+
+      // Per-destination concurrency cap: if this destination already has the
+      // maximum number of in-flight deliveries, defer the job back to the
+      // queue with a short delay instead of dropping it. Deferring does not
+      // consume an attempt, so retry/backoff and idempotency semantics are
+      // preserved.
+      if (isDestinationAtCapacity(destination)) {
+        logger.info(
+          `[webhook-worker] Throttling delivery job=${job?.id || 'unknown'} destination=${destination} ` +
+          `inFlight=${getDestinationInFlight(destination)} cap=${WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION}`,
+        );
+        await job.moveToDelayed(Date.now() + WEBHOOK_DESTINATION_DEFER_MS, job.token);
+        return { deferred: true, destination };
+      }
+
+      acquireDestinationSlot(destination);
+      try {
+        return await trackInFlightJob(processWebhookJob(job, { prisma, poolRunFn }));
+      } finally {
+        releaseDestinationSlot(destination);
+      }
     },
     {
       connection: workerConnection,
@@ -772,6 +840,7 @@ const resetWebhookWorkerState = () => {
   shutdownPromise = null;
   inFlightJobs.clear();
   inFlightDrainResolvers = [];
+  inFlightByDestination.clear();
 };
 
 // ── Dead Letter Queue (DLQ) ──────────────────────────────────────────────
@@ -988,6 +1057,9 @@ module.exports = {
   WEBHOOK_TIMEOUT_MS,
   WEBHOOK_QUEUE_NAME,
   MAX_WEBHOOK_ATTEMPTS,
+  WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION,
+  WEBHOOK_DESTINATION_DEFER_MS,
+  normalizeDestination,
   WEBHOOK_RETRY_BASE_MS,
   WEBHOOK_RETRY_MAX_MS,
   WEBHOOK_RETRY_FACTOR,
