@@ -38,6 +38,90 @@ function buildChallengeMessage({ account, challengeId, nonce, expiresAt }) {
   ].join('\n');
 }
 
+/**
+ * Federation interoperability test scenarios
+ *
+ * This route is the source of truth for the federation lookup and ownership
+ * challenge contract. The scenarios below describe the observable behavior
+ * that clients, operators, and integrators can rely on. They are written to
+ * be exercised against a running instance (or an in-process test harness that
+ * mounts this router) and should be updated whenever the contract changes.
+ *
+ * Environment-specific behavior
+ * -----------------------------
+ * - `getFederationRecord` is the only data source. Its backing store (database,
+ *   cache, or stub) determines whether a lookup succeeds; tests should seed or
+ *   stub it rather than depending on production data.
+ * - Issued challenges live in an in-memory `Map` scoped to the process. They are
+ *   not shared across instances and are lost on restart. Multi-instance or
+ *   horizontally scaled deployments must route `/challenge` and
+ *   `/challenge/verify` to the same process (sticky sessions) or accept that a
+ *   challenge issued by one instance may be reported as `challenge_not_found`
+ *   by another.
+ * - Challenge TTL is fixed at 5 minutes (`CHALLENGE_TTL_MS`). Tests that need to
+ *   exercise expiry should either wait out the TTL or inject a clock; do not
+ *   shorten the production constant.
+ * - Cache headers differ per outcome and are part of the contract: successful
+ *   lookups are cacheable (`public, max-age=300, stale-while-revalidate=60`),
+ *   while not-found and all challenge responses are `no-store`.
+ * - Error responses never include signing material, private payloads, or
+ *   account secrets; they only echo the caller-supplied identifiers needed to
+ *   act on the error.
+ *
+ * Scenario 1: Successful federation lookup
+ *   GET /?username=<known>
+ *   - 200 with the JSON federation record.
+ *   - `Cache-Control: public, max-age=300, stale-while-revalidate=60`.
+ *   - `ETag` set to a quoted SHA-256 of the serialized body.
+ *   - Repeating the request with `If-None-Match: <etag>` returns 304 with an
+ *     empty body and the same cache headers.
+ *
+ * Scenario 2: Lookup boundary and invalid input
+ *   - Missing `username` -> 400 `{ error: 'username query parameter is required' }`
+ *     with `Cache-Control: no-store`.
+ *   - Unknown `username` -> 404 `{ error: 'Federation record not found' }`
+ *     with `Cache-Control: no-store`.
+ *   - A stale `If-None-Match` value that does not match the current ETag is
+ *     ignored and the full 200 body is returned.
+ *
+ * Scenario 3: Challenge issuance
+ *   POST /challenge { username, account }
+ *   - 201 with `{ challengeId, account, message, expiresAt, expiresInSeconds }`.
+ *   - `message` is a newline-delimited block containing the account, challenge
+ *     id, nonce, and ISO expiry; clients sign this exact string.
+ *   - `Cache-Control: no-store`.
+ *   - Missing `username` or `account` -> 400.
+ *   - Unknown `username` -> 404.
+ *   - Expired challenges are pruned opportunistically on each issuance.
+ *
+ * Scenario 4: Challenge verification success path
+ *   POST /challenge/verify { challengeId, account, signature }
+ *   - 200 `{ verified: true, username, account, challengeId }`.
+ *   - The challenge is single-use: it is consumed on the first verification
+ *     attempt regardless of outcome, so a replay returns 404
+ *     `{ code: 'challenge_not_found' }`.
+ *
+ * Scenario 5: Verification failure and recovery
+ *   - Missing `challengeId`, `account`, or `signature` -> 400.
+ *   - Unknown or already-consumed `challengeId` -> 404
+ *     `{ code: 'challenge_not_found' }`.
+ *   - Expired challenge -> 410 `{ code: 'challenge_expired' }`; the entry is
+ *     deleted and the client must request a new challenge.
+ *   - `account` does not match the account the challenge was issued for ->
+ *     409 `{ code: 'account_mismatch' }`; the challenge is still consumed.
+ *   - Recovery: after any failure the client re-issues via POST /challenge and
+ *     retries verification with the new `challengeId`. There is no automatic
+ *     retry server-side; retries are the caller's responsibility and must use
+ *     a fresh challenge.
+ *
+ * Scenario 6: Retry and idempotency expectations
+ *   - Lookups are safe to retry; identical requests yield identical ETags.
+ *   - Challenge issuance is not idempotent: each call mints a new challenge id
+ *     and nonce. Clients should not cache or reuse challenge responses.
+ *   - Verification is not idempotent: a successful or failed attempt consumes
+ *     the challenge, so retrying the same `challengeId` yields 404.
+ */
+
 router.get('/', async (req, res, next) => {
   try {
     const { username } = req.query;
