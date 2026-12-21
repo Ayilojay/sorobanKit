@@ -74,6 +74,14 @@ Separates off-chain operators from on-chain contract governance (ownership, role
 - **Assumptions:** governance authority is held by a controlled, auditable set of signers; changes are reviewed before execution.
 - **Risks:** unauthorized upgrades, role misuse, loss of governance control, compromised governance signer.
 
+### 7. Artifact Provenance Boundary
+
+Separates build/release artifacts (container images, release bundles, published packages) from the environments that consume them.
+
+- **Crossing:** artifact digests, provenance attestations, signatures, and the release metadata that binds them to a source revision.
+- **Assumptions:** artifacts are untrusted until their digest and provenance attestation are verified against the expected source revision and build identity. Verification relies on the existing release pipeline and signing material; this document does not introduce a new verification mechanism.
+- **Risks:** artifact substitution or tampering, provenance forgery, replay of an attestation from a different build, and drift between the deployed digest and the attested digest.
+
 ## Attacker Capabilities
 
 We assume attackers may have some or all of the following capabilities. Controls are designed to remain effective against realistic combinations.
@@ -84,6 +92,7 @@ We assume attackers may have some or all of the following capabilities. Controls
 - **Malicious or compromised external sender:** controls a webhook source or RPC provider and returns crafted data.
 - **Insider with limited access:** has partial access to operational tooling or configuration.
 - **On-chain adversary:** can attempt to interact with contracts within the permissions granted to them.
+- **Supply-chain adversary:** can attempt to substitute or tamper with a build/release artifact, or present a forged or replayed provenance attestation.
 
 We do **not** assume attackers can break standard cryptographic primitives, nor that they have unrestricted physical or root access to production infrastructure.
 
@@ -113,6 +122,11 @@ The following controls map to the trust boundaries above. Each control is an exi
 
 - **Contract governance** authority is held by a controlled set of signers with review before execution. Role grants and upgrades are auditable on-chain and cross-checked against off-chain records. Governance changes follow a documented review process.
 
+### Artifact Provenance
+
+- Release artifacts are verified before deployment by checking the artifact digest and its provenance attestation against the expected source revision and build identity produced by the existing release pipeline. Verification is performed before the artifact is promoted or run, and a mismatch is treated as a hard failure rather than a warning.
+- Verification diagnostics report the expected and observed digest/revision without exposing signing material, credentials, or private payloads.
+
 ### Cross-Cutting
 
 - **Audit logs** provide a tamper-evident record across admin actions, signing events, and governance changes, supporting detection and post-incident review.
@@ -128,17 +142,12 @@ The following controls map to the trust boundaries above. Each control is an exi
 | Persistence boundary | Data Platform Team |
 | RPC boundary | Blockchain Infrastructure Team |
 | Contract governance boundary | Smart Contract Team |
+| Artifact provenance boundary | Platform Security Team |
 | Audit logging | Platform Security Team |
 | This threat model document | Security Team |
 
 Owners are responsible for reviewing this document when their boundary changes and for ensuring the listed mitigations remain in place.
 
-## Review and Maintenance
+## Review
 
-This threat model is reviewed at least annually and whenever a trust boundary, asset, or mitigation changes. Proposed changes to any boundary should reference this document in review. Gaps identified during review are tracked as follow-up work with an assigned owner.
-
-## Related Documentation
-
-- [Security overview](./README.md)
-- [Contributing guide](../../CONTRIBUTING.md)
-- [API documentation](../api/README.md)
+/* … truncated 433 chars — edit only what you need near the top … */
