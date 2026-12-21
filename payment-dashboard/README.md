@@ -54,6 +54,15 @@ Before any signature is requested, the dashboard runs a transaction simulation a
 - **Actionable failures**: when the simulation fails, the panel surfaces the failure reason and any actionable details so the user can correct the transaction before signing.
 - **Stale-result protection**: simulation results are bound to the specific transaction (via a fingerprint of the transaction parameters/hash). If the transaction changes after a simulation, the previous result is invalidated and cannot be used to authorize the new transaction — a fresh simulation is required.
 
+## Full destination context before signature
+
+Before a signature is requested, the review surface shows the complete destination context so the user can confirm where funds are going.
+
+- **What is shown**: the resolved recipient identity (primary username, with the alias used for lookup when applicable), the destination account/address, the network, and the amount and asset being sent. The same context is presented on mobile and desktop.
+- **Single source of truth**: the destination context is derived from the same resolved payment draft used for simulation and signing — the dashboard does not maintain a second mapping or re-resolve the recipient for display.
+- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, signing is blocked and an actionable error is shown instead of a partial or guessed destination.
+- **Failure and recovery**: if the destination context cannot be loaded or becomes stale (for example after a network change or draft edit), the review is invalidated and the user must refresh the context before signing. Errors never include credentials, signing material, or private payloads.
+
 ## Resuming pending payments after reload
 
 If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
@@ -92,33 +101,4 @@ The dashboard ships accessible design tokens for both a light and a dark theme a
 Validation:
 
 ```bash
-npm run test -- --run src/theme
-npm run lint
-npm run build
-```
-
-## Installable PWA and offline read-only mode
-
-The dashboard is installable and, when connectivity is lost, switches to a read-only mode backed by a service worker cache.
-
-- **Cache allowlist**: only eligible, non-secret data is cached (e.g. static assets and read-only dashboard views). The service worker never caches API responses containing secrets, signing material, or private keys.
-- **No signing material cached**: keys, seeds, and signing payloads are never written to service-worker storage or the offline cache. Offline mode is strictly read-only.
-- **Freshness indicators**: cached views display when the data was last refreshed so users know they are looking at stale data.
-- **Mutations disabled offline**: all write actions (payments, registration, settings changes) are disabled while offline. Financial operations are never queued for later replay; the user must reconnect and re-initiate them.
-- **Recovery**: when connectivity returns, the dashboard refreshes from the network and re-enables mutations.
-
-Validation:
-
-```bash
-npm run test -- --run src/offline src/sw
-npm run lint
-npm run build
-```
-
-## Bundle performance budgets
-
-Per-route JavaScript and asset budgets are enforced in CI for the registration, history, analytics, and help routes.
-
-- **Budgets**: thresholds for initial and compressed (gzip/brotli) sizes are defined in the budget configuration file. A build that exceeds a budget fails CI.
-- **Reporting**: the budget check reports the offending route and the dependencies that contributed to the overage so the regression can be traced.
-- **Updating budgets**: intentional size increases require updating the budget configuration in the s
+npm run test -- --run 
