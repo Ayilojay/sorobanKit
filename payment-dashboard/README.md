@@ -11,6 +11,16 @@ Currently, two official plugins are available:
 
 The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
 
+## Primary usernames vs. aliases
+
+A recipient can be identified by a **primary username** or by one or more **aliases**. The dashboard treats these as distinct concepts so payment behavior and recovery stay predictable.
+
+- **Primary username**: the canonical, unique identifier for an account. It is the single source of truth for recipient identity and is what the dashboard resolves and displays as the recipient's identity. Payments addressed to a primary username always resolve to that account.
+- **Aliases**: additional, non-canonical names that point to the same account. An alias is a convenience lookup only — it is not a separate account and never becomes the canonical identity. Multiple aliases may resolve to the same primary username.
+- **Payment behavior**: a payment sent to an alias is credited to the account behind that alias, and the review/summary surfaces show the resolved primary username so the recipient identity is unambiguous before signing. If an alias cannot be resolved to a primary username, the payment is blocked with an actionable error rather than guessed.
+- **Recovery implications**: recovery and account restoration always operate on the primary username. Aliases cannot be used to recover an account, and removing or reassigning an alias does not affect the account's primary username or its payment history. Users should keep their primary username available for recovery.
+- **Consistency**: the dashboard does not maintain a second mapping of aliases to accounts; it relies on the existing username/alias resolution behavior. Assumption for clients and operators: alias resolution is performed by the backend, and the dashboard only displays the resolved primary username.
+
 ## Deployment path configuration
 
 The dashboard's asset base path is controlled by the `VITE_BASE_PATH` environment variable, which is passed to Vite's `base` option in `vite.config.js`.
@@ -44,6 +54,15 @@ Before any signature is requested, the dashboard runs a transaction simulation a
 - **Actionable failures**: when the simulation fails, the panel surfaces the failure reason and any actionable details so the user can correct the transaction before signing.
 - **Stale-result protection**: simulation results are bound to the specific transaction (via a fingerprint of the transaction parameters/hash). If the transaction changes after a simulation, the previous result is invalidated and cannot be used to authorize the new transaction — a fresh simulation is required.
 
+## Full destination context before signature
+
+Before a signature is requested, the review surface shows the complete destination context so the user can confirm where funds are going.
+
+- **What is shown**: the resolved recipient identity (primary username, with the alias used for lookup when applicable), the destination account/address, the network, and the amount and asset being sent. The same context is presented on mobile and desktop.
+- **Single source of truth**: the destination context is derived from the same resolved payment draft used for simulation and signing — the dashboard does not maintain a second mapping or re-resolve the recipient for display.
+- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, signing is blocked and an actionable error is shown instead of a partial or guessed destination.
+- **Failure and recovery**: if the destination context cannot be loaded or becomes stale (for example after a network change or draft edit), the review is invalidated and the user must refresh the context before signing. Errors never include credentials, signing material, or private payloads.
+
 ## Resuming pending payments after reload
 
 If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
@@ -53,72 +72,44 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 - **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
 - **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
 
+## Dashboard summary layout
+
+Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
+
+- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
+- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
+- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
+- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
+
+Validation:
+
+```bash
+npm run test -- --run src/dashboard
+npm run lint
+npm run build
+```
+
+## Sticky payment summary on long mobile forms
+
+Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
+
+- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
+- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
+- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
+- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
+- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
+- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
+
+Validation:
+
+```bash
+npm run test -- --run src/payment
+npm run lint
+npm run build
+```
+
 ## Theming (light / dark)
 
-The dashboard ships accessible design tokens for both a light and a dark theme and follows the operating system preference by default, with an explicit user override that is persisted.
+The dashboard ships accessible design tokens for both a light and a dark theme and 
 
-- **Tokens**: colors, surfaces, and contrast-sensitive values are defined as CSS custom properties under `src/styles/tokens.css` (or the equivalent token module). Each token has a light and dark value. Components must consume tokens rather than hard-coded colors so both themes stay accessible.
-- **Adding a token**: define the token in the light theme block, add its dark counterpart in the dark theme block, and verify contrast (WCAG AA) in both themes. Reference the token from components via `var(--token-name)`; do not add raw color literals.
-- **Pre-paint bootstrap**: a small inline script in `index.html` resolves the effective theme (stored choice, otherwise `prefers-color-scheme`) and sets the theme attribute on the root element before first paint, avoiding a flash of the wrong theme.
-- **Persistence and system changes**: the user's explicit choice is stored in `localStorage` and wins over the system preference. When the user has not chosen explicitly, the dashboard tracks `prefers-color-scheme` changes live and updates the theme without a reload.
-
-Validation:
-
-```bash
-npm run test -- --run src/theme
-npm run lint
-npm run build
-```
-
-## Installable PWA and offline read-only mode
-
-The dashboard is installable and, when connectivity is lost, switches to a read-only mode backed by a service worker cache.
-
-- **Cache allowlist**: only eligible, non-secret data is cached (e.g. static assets and read-only dashboard views). The service worker never caches API responses containing secrets, signing material, or private keys.
-- **No signing material cached**: keys, seeds, and signing payloads are never written to service-worker storage or the offline cache. Offline mode is strictly read-only.
-- **Freshness indicators**: cached views display when the data was last refreshed so users know they are looking at stale data.
-- **Mutations disabled offline**: all write actions (payments, registration, settings changes) are disabled while offline. Financial operations are never queued for later replay; the user must reconnect and re-initiate them.
-- **Recovery**: when connectivity returns, the dashboard refreshes from the network and re-enables mutations.
-
-Validation:
-
-```bash
-npm run test -- --run src/offline src/sw
-npm run lint
-npm run build
-```
-
-## Bundle performance budgets
-
-Per-route JavaScript and asset budgets are enforced in CI for the registration, history, analytics, and help routes.
-
-- **Budgets**: thresholds for initial and compressed (gzip/brotli) sizes are defined in the budget configuration file. A build that exceeds a budget fails CI.
-- **Reporting**: the budget check reports the offending route and the dependencies that contributed to the overage so the regression can be traced.
-- **Updating budgets**: intentional size increases require updating the budget configuration in the same pull request, which makes the change explicit and reviewable.
-
-Validation:
-
-```bash
-npm run build
-npm run test -- --run scripts/budgets
-npm run budgets
-```
-
-## Visual regression tests
-
-Deterministic screenshots cover the registration, history, and navigation screens at mobile, tablet, and desktop sizes.
-
-- **Determinism**: dynamic data (timestamps, random ids, live balances) is masked or stubbed so screenshots are stable across runs.
-- **Minimal masking**: masking is limited to genuinely dynamic regions; layout and static content are captured unmasked.
-- **Baseline approval**: when a visual change is intentional, regenerate the baselines and commit them with the pull request. Baseline updates are reviewed like code; unexplained baseline churn should be rejected.
-
-Validation:
-
-```bash
-npm run test:visual
-npm run test:visual -- --update   # regenerate baselines after an approved change
-```
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+/* … truncated 1214 chars — edit only what you need near the top … */
