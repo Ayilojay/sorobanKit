@@ -21,6 +21,42 @@ export interface UsernameIdentity {
 }
 
 /**
+ * Asset identity distinguishing assets that share the same ticker (issue #549):
+ *
+ * A ticker alone is not a unique asset identifier: multiple issuers, contracts,
+ * or networks can publish assets under the same ticker. Clients and operators
+ * must therefore identify an asset by its full identity rather than by ticker
+ * alone, so users can tell apart assets with the same ticker during payment
+ * tasks.
+ *
+ * - `ticker` is the human-facing symbol (e.g. "USDC"). It is NOT unique and
+ *   must never be used on its own to select or route an asset.
+ * - `issuer` identifies the issuing account/authority when the asset is issued
+ *   (e.g. a Stellar issuer). Optional for native or contract-defined assets.
+ * - `contract` identifies the on-chain contract/address when the asset is
+ *   contract-defined. Optional for issued or native assets.
+ * - `network` identifies the network the asset lives on (e.g. "mainnet",
+ *   "testnet"). Required so the same ticker on different networks is distinct.
+ *
+ * `assetKey` is the canonical, stable disambiguating key derived from the
+ * fields above. It is the single source of truth for asset identity and must
+ * be used wherever assets are compared, stored, or routed. `ticker` is for
+ * display only.
+ */
+export interface AssetIdentity {
+  /** Human-facing symbol; not unique on its own. */
+  ticker: string;
+  /** Issuing authority for issued assets, when applicable. */
+  issuer?: string;
+  /** Contract/address for contract-defined assets, when applicable. */
+  contract?: string;
+  /** Network the asset lives on; distinguishes same ticker across networks. */
+  network: string;
+  /** Canonical disambiguating key derived from the fields above. */
+  assetKey: string;
+}
+
+/**
  * Full destination context shown before signature (issue #557):
  *
  * Before a user signs a payment, clients must present the complete
@@ -42,8 +78,8 @@ export interface DestinationContext {
   recipient: UsernameIdentity;
   /** Amount to be authorized, as a decimal string to avoid precision loss. */
   amount: string;
-  /** Asset or currency identifier for the payment. */
-  asset: string;
+  /** Asset identity for the payment; disambiguates assets sharing a ticker. */
+  asset: AssetIdentity;
   /** Recovery choices available to the user before signing. */
   recovery: RecoveryChoice[];
 }

@@ -112,6 +112,62 @@ export function assertWebhookTransition(from, to) {
   return toStatus;
 }
 
+// Native asset code. Native XLM has no issuer, so it is identified by code
+// alone; every other asset must carry an issuer to be distinguishable from
+// other assets that share the same ticker (e.g. USDC from different issuers).
+export const NATIVE_ASSET_CODE = 'XLM';
+
+const assetCodeSchema = z
+  .string()
+  .min(1, 'Asset is required')
+  .max(12, 'Asset code must be 12 characters or fewer');
+
+const assetIssuerSchema = z
+  .string()
+  .min(1, 'Asset issuer is required')
+  .refine((issuer) => StrKey.isValidEd25519PublicKey(issuer), 'Invalid asset issuer address');
+
+/**
+ * Validate an asset reference. Assets are identified by code + issuer so that
+ * two assets sharing a ticker (e.g. USDC issued by different anchors) remain
+ * distinct. Native XLM must not specify an issuer; non-native assets must.
+ */
+export const assetSchema = z
+  .object({
+    code: assetCodeSchema,
+    issuer: assetIssuerSchema.optional(),
+  })
+  .superRefine((asset, ctx) => {
+    const isNative = asset.code.toUpperCase() === NATIVE_ASSET_CODE;
+    if (isNative && asset.issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['issuer'],
+        message: 'Native XLM must not specify an issuer',
+      });
+    }
+    if (!isNative && !asset.issuer) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['issuer'],
+        message: `Asset issuer is required for non-native asset ${asset.code}`,
+      });
+    }
+  });
+
+/**
+ * Build a stable, human-readable asset identifier from a validated asset.
+ * Native XLM resolves to `XLM`; issued assets resolve to `CODE:ISSUER` so
+ * assets sharing a ticker never collide.
+ */
+export function formatAssetId(asset) {
+  if (!asset || typeof asset.code !== 'string') return undefined;
+  const code = asset.code.trim().toUpperCase();
+  if (code === NATIVE_ASSET_CODE) return NATIVE_ASSET_CODE;
+  if (!asset.issuer) return undefined;
+  return `${code}:${asset.issuer}`;
+}
+
 const paymentStatusSchema = z
   .string()
   .transform((val, ctx) => {
@@ -132,7 +188,7 @@ export const paymentSchema = z.object({
     .string()
     .min(1, 'Amount is required')
     .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
-  asset: z.string().min(1, 'Asset is required'),
+  asset: assetSchema,
   memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
 });
 
@@ -147,7 +203,7 @@ export const paymentResponseSchema = z.object({
     .string()
     .min(1, 'Amount is required')
     .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
-  asset: z.string().min(1, 'Asset is required'),
+  asset: assetSchema,
   memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
   transactionHash: z.string().min(1).optional(),
   createdAt: z.string().datetime({ offset: true }),
@@ -168,11 +224,15 @@ export const paymentListResponseSchema = z.object({
  *   ├─ status             PaymentStatus     (pending|submitted|confirmed|failed)
  *   ├─ destinationAddress StellarAddress    (valid Ed25519 public key)
  *   ├─ amount             string            (positive decimal, string-encoded)
- *   ├─ asset              string            (asset code, e.g. XLM / USDC)
+ *   ├─ asset              Asset             ({ code, issuer? })
  *   ├─ memo?              string            (<= 28 chars)
  *   ├─ transactionHash?   string            (response only, set once submitted)
  *   ├─ createdAt          ISO-8601 datetime (response only)
  *   └─ updatedAt?         ISO-8601 datetime (response only)
+ *
+ *   Asset (assetSchema)
+ *   ├─ code               string            (asset ticker, e.g. XLM / USDC)
+ *   └─ issuer?            StellarAddress    (required for non-native assets)
  *
  *   PaymentList (paymentListResponseSchema)
  *   ├─ items              Payment[]
@@ -205,16 +265,8 @@ export const PAYMENT_GLOSSARY = Object.freeze({
     'The recipient Stellar account, validated as an Ed25519 public key via StrKey.',
   Amount:
     'Positive decimal value encoded as a string to avoid floating-point precision loss.',
-  Asset: 'The asset code being transferred (e.g. XLM, USDC).',
-  Memo: 'Optional free-text note attached to a payment, limited to 28 characters.',
-  TransactionHash:
-    'Stellar transaction hash recorded once a payment is submitted on-chain; absent until then.',
-  Cursor:
-    'Opaque token returned by the list endpoint to fetch the next page of payments.',
-  WebhookStatus:
-    'Canonical delivery state of a webhook notification: received, processing, delivered, or failed.',
-  WebhookTransition:
-    'An allowed move between WebhookStatus values; disallowed moves are rejected by assertWebhookTransition.',
+  Asset:
+    'An asset identified by its ticker code plus issuer address. Native XLM has no issuer; issued assets require one so assets sharing a ticker stay distinct.',
+  AssetId:
+    'Stable identifier for an asset: `XLM` for native, `CODE:ISSUER` for issued assets (see formatAssetId).',
 });
-
-export default paymentSchema;
