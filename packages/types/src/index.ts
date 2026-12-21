@@ -83,7 +83,27 @@ export const Errors = {
   /**
    * Payment amount is below the admin-configured minimum transfer amount.
    */
-  10: {message:"AmountBelowMinimum"}
+  10: {message:"AmountBelowMinimum"},
+  /**
+   * Routing failed because the sender's spending window limit would be exceeded.
+   */
+  11: {message:"SpendingLimitExceeded"},
+  /**
+   * Routing failed because the sender's token balance is insufficient.
+   */
+  12: {message:"RoutingInsufficientBalance"},
+  /**
+   * Routing failed because the recipient is not a valid destination.
+   */
+  13: {message:"RoutingInvalidRecipient"},
+  /**
+   * Routing failed because the recipient is blacklisted.
+   */
+  14: {message:"RoutingBlacklisted"},
+  /**
+   * Routing failed because the contract is paused.
+   */
+  15: {message:"RoutingPaused"}
 }
 
 export type DataKey = {tag: "Admin", values: void} | {tag: "PlatformTreasury", values: void} | {tag: "FeeBps", values: void} | {tag: "FeeCap", values: void} | {tag: "Paused", values: void} | {tag: "MaxAmount", values: void} | {tag: "MinAmount", values: void} | {tag: "UserVolume", values: readonly [string]} | {tag: "UserSpending", values: readonly [string]} | {tag: "Blacklist", values: readonly [string]};
@@ -100,6 +120,16 @@ export interface Payment {
 export interface UserSpending {
   accumulated_amount: i128;
   last_reset_time: u64;
+}
+
+/**
+ * Per-user spending window metadata: the current window's accumulated spend,
+ * when the window started, and when it resets.
+ */
+export interface SpendingWindow {
+  accumulated_amount: i128;
+  window_start: u64;
+  window_end: u64;
 }
 
 /**
@@ -227,6 +257,12 @@ export interface Client {
   get_user_volume: ({user}: {user: string}, options?: MethodOptions) => Promise<AssembledTransaction<i128>>
 
   /**
+   * Construct and simulate a get_spending_window transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Returns the per-user spending window metadata for a given sender.
+   */
+  get_spending_window: ({user}: {user: string}, options?: MethodOptions) => Promise<AssembledTransaction<SpendingWindow>>
+
+  /**
    * Construct and simulate a blacklist_address transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Adds an address to the blacklist. Admin-only.
    */
@@ -338,6 +374,7 @@ export class Client extends ContractClient {
         set_fee_config: this.txFromJSON<Result<void>>,
         transfer_admin: this.txFromJSON<Result<void>>,
         get_user_volume: this.txFromJSON<i128>,
+        get_spending_window: this.txFromJSON<SpendingWindow>,
         blacklist_address: this.txFromJSON<Result<void>>,
         emergency_withdraw: this.txFromJSON<Result<void>>,
         add_supported_token: this.txFromJSON<Result<void>>,
@@ -567,6 +604,19 @@ export async function get_user_volume(
   methodOptions?: MethodOptions
 ): Promise<AssembledTransaction<i128>> {
   return new Client(options).get_user_volume(args, methodOptions)
+}
+
+/**
+ * Returns the per-user spending window metadata for a given sender.
+ *
+ * Tree-shakeable named export. Pass the client options as the first argument.
+ */
+export async function get_spending_window(
+  options: ContractClientOptions,
+  args: {user: string},
+  methodOptions?: MethodOptions
+): Promise<AssembledTransaction<SpendingWindow>> {
+  return new Client(options).get_spending_window(args, methodOptions)
 }
 
 /**
