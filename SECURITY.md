@@ -276,6 +276,47 @@ operation, the role or key involved, and any step-up challenge identifiers or
 timestamps you observed. Do not include raw API key material or other live
 secrets in your report; redacted identifiers are sufficient.
 
+### Non-production credential rotation exercise
+
+To keep the rotation and revocation paths above exercised rather than merely
+documented, we run a scheduled credential rotation exercise against
+**non-production environments only**.
+
+- **Schedule.** The exercise runs on a recurring schedule (monthly, on the first
+  business day of the month) via the repository's scheduled workflow, and can
+  also be triggered manually by an operator for a specific non-production
+  environment.
+- **Scope.** Only non-production environments (local, CI, staging, and preview
+  deployments) are eligible. The exercise issues a throwaway credential, rotates
+  it through the normal overlap window, verifies that the predecessor is
+  rejected once the window closes, and revokes the successor. It never touches
+  production credentials, production databases, or production signing material.
+- **Fail-closed production guard.** The exercise hard-fails before performing
+  any rotation if the target environment resolves to production (for example,
+  a production environment name, production network identifier, or production
+  secret store). There is no override flag that allows the exercise to run
+  against production; a guard failure aborts the run and is reported as a
+  failed check.
+- **Redacted logging.** Results are recorded in the workflow run summary and
+  audit log in redacted form: environment, key identifier, rotation and
+  revocation timestamps, and pass/fail outcome. Raw credential values, signing
+  material, and full secret payloads are never written to logs, summaries, or
+  artifacts. Only redacted identifiers are retained.
+- **Recovery if an exercise fails.** A failed exercise does not affect
+  production. Operators should:
+  1. Treat the failure as a signal that the rotation path may be broken and
+     investigate before the next scheduled run.
+  2. Revoke any throwaway credential left behind by the failed run using the
+     normal revocation path (revocation takes effect immediately and is
+     audited).
+  3. Re-run the exercise manually against the same non-production environment
+     once the cause is fixed, and confirm the predecessor is rejected after the
+     overlap window.
+  4. If the failure indicates a defect in rotation or revocation itself,
+     report it privately using the process above rather than opening a public
+     issue.
+=======
+
 ## Scope
 
 This policy applies to the Stellar Tags repository, including the frontend,

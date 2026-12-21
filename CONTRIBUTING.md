@@ -175,9 +175,38 @@ pushing:
   tools or credentials.
 - Run the provenance and signature verification checks against a built
   artifact or image to confirm the digest matches and the signature verifies.
+- Run the required-checks validation to confirm every branch-protection
+  required status check matches an actual workflow and job name.
 
 See the script headers and the workflow files for the exact commands and any
 workspace-specific flags.
+
+### Branch-protection required checks
+
+Branch protection on `main` requires a list of status checks to pass before a
+pull request can merge. Each required check must correspond to a real workflow
+and job: the check name is the workflow name combined with the job name (for
+example `CI / test`). If a required check does not match any workflow or job,
+the branch can never become mergeable, because the expected check never
+reports.
+
+- **Names must match exactly.** The required-check list is compared against the
+  workflow and job names defined under `.github/workflows/`. Renaming a
+  workflow or job without updating the required-check list leaves a stale
+  entry that blocks every pull request.
+- **Run the check locally.** Run the required-checks validation script before
+  pushing any change that touches `.github/workflows/` or the branch-protection
+  configuration. It reports each required check that has no matching workflow
+  and job, naming the missing check so you can fix it. See the script header
+  for the exact command and any flags.
+- **Updating the required-check list.** When you rename, add, or remove a
+  workflow or job, update the branch-protection required-check list in the same
+  pull request so the two stay in sync. Do not remove a required check to work
+  around a failing job; fix the job or update the list deliberately and explain
+  the change in the pull request description.
+- **Failure behavior.** The validation fails visibly when a required check has
+  no matching workflow or job. Treat a failure as a blocker: resolve the
+  mismatch rather than merging with a stale required check.
 
 ## Contract upgrades and ledger snapshots
 

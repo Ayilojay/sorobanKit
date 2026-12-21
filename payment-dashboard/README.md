@@ -27,7 +27,16 @@ VITE_BASE_PATH=/app/ npm run build
 
 You can also set `VITE_BASE_PATH` in a local `.env` file (see `.env.example`). The same build can be deployed at any path by rebuilding with the appropriate value.
 
+## Asset cache-control policy
+
+The dashboard sets an explicit cache-control policy for deployed assets so that new releases are picked up immediately while hashed assets stay cached.
+
+- **Hashed assets (`/assets/*`)**: files emitted under the assets directory are served with long-lived, immutable caching (`Cache-Control: public, max-age=31536000, immutable`). Because their filenames are content-hashed, a change to a file produces a new URL and the old URL can be cached indefinitely.
+- **Entry document and SPA fallback**: `index.html` and the SPA fallback route are served with `Cache-Control: no-cache, must-revalidate` so clients always revalidate and receive the latest asset references after a deployment.
+- **Assumption**: this policy relies on Vite emitting content-hashed filenames for everything under `/assets/`. The deploy script verifies this before publishing and fails visibly if an unhashed file is found under `/assets/`, since serving such a file as immutable would pin stale content.
+
 ## Network safety for signing
+=======
 
 The dashboard refuses to simulate or sign a transaction when the connected wallet's network does not match the application's configured network, or when either network is unknown.
 

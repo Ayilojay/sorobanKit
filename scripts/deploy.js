@@ -89,6 +89,292 @@ const CANARY_DEFAULT_POLICY = {
 const CANARY_LOCK_STALE_MS = 30 * 60 * 1000;
 const CANARY_LOCK_MAX_ATTEMPTS = 3;
 const CANARY_LOCK_RETRY_MS = 100;
+const DEFAULT_DIAGNOSTICS_DIR = path.join(ROOT_DIR, 'deploy', 'diagnostics');
+const DASHBOARD_INDEX_FILE = 'index.html';
+const DASHBOARD_ASSETS_DIR = 'assets';
+// Content-hashed asset filenames produced by Vite/Rollup, e.g. "index-a1b2c3d4.js".
+// The hash segment must be at least 8 hex characters to avoid false positives.
+const CONTENT_HASHED_ASSET_PATTERN = /^[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
+const ASSET_EXTENSIONS = ['.js', '.mjs', '.css', '.woff', '.woff2', '.ttf', '.eot', '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.map'];
+const SECRET_ENV_KEY_PATTERN = /(SECRET|TOKEN|PASSWORD|PASSWD|PASS|PRIVATE|CREDENTIAL|API_?KEY|ACCESS_?KEY|AUTH|SIGNING|MNEMONIC|SEED)/i;
+const REDACTED = '[REDACTED]';
+const SECRET_VALUE_PATTERNS = [
+  // PEM private key blocks.
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  // JWTs (three base64url segments).
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+  // GitHub tokens.
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  // Slack tokens.
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  // Stripe-style API keys.
+  /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g,
+  // AWS access key IDs.
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  // Connection strings with embedded credentials.
+  /\b([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi,
+  // Generic key=value / key: value assignments for sensitive keys.
+  /\b([A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[A-Za-z0-9_]*)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+];
+const SECRET_KEY_ASSIGNMENT_PATTERN = /\b([A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[A-Za-z0-9_]*)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi;
+const CONNECTION_STRING_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
+
+/**
+ * Redacts known secret patterns from an arbitrary string. Used before any
+ * diagnostic value is written to disk or printed to the console.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+const redactSecrets = (value) => {
+  let output = String(value === undefined || value === null ? '' : value);
+  for (const pattern of SECRET_VALUE_PATTERNS) {
+    output = output.replace(pattern, (match, ...groups) => {
+      if (pattern === CONNECTION_STRING_PATTERN) {
+        return `${groups[0]}${REDACTED}:${REDACTED}@`;
+      }
+      if (pattern === SECRET_KEY_ASSIGNMENT_PATTERN) {
+        return `${groups[0]}=${REDACTED}`;
+      }
+      return REDACTED;
+    });
+  }
+  return output;
+};
+
+/**
+ * Returns a sorted list of environment variable keys only (never values),
+ * with sensitive keys flagged so operators can see what is configured without
+ * ever exposing credentials.
+ *
+ * @param {object} [env]
+ * @returns {Array<{key: string, sensitive: boolean}>}
+ */
+const collectSanitizedEnvKeys = (env = process.env) => {
+  return Object.keys(env || {})
+    .sort()
+    .map((key) => ({ key, sensitive: SECRET_ENV_KEY_PATTERN.test(key) }));
+};
+
+/**
+ * Verifies that the built dashboard output is safe to serve with an immutable
+ * cache policy: index.html must exist and every file under assets/ must carry
+ * a content hash in its filename. Throws with an actionable message otherwise.
+ *
+ * @param {object} [options]
+ * @returns {object} Verification report.
+ */
+const verifyDashboardCachePolicy = (options = {}) => {
+  const dashboardDir = path.resolve(options.dashboardDir || DEFAULT_DASHBOARD_DIR);
+  const distDir = path.resolve(options.distDir || path.join(dashboardDir, 'dist'));
+  const indexFile = path.join(distDir, DASHBOARD_INDEX_FILE);
+  const assetsDir = path.join(distDir, DASHBOARD_ASSETS_DIR);
+
+  if (!fs.existsSync(distDir)) {
+    throw new Error(
+      `Dashboard build output not found at ${distDir}. Run the dashboard build before deploying.`
+    );
+  }
+  if (!fs.existsSync(indexFile)) {
+    throw new Error(
+      `Dashboard build is missing ${DASHBOARD_INDEX_FILE} at ${indexFile}. ` +
+        'The immutable cache policy requires index.html to be served with no-cache.'
+    );
+  }
+  if (!fs.existsSync(assetsDir) || !fs.statSync(assetsDir).isDirectory()) {
+    throw new Error(
+      `Dashboard build is missing the ${DASHBOARD_ASSETS_DIR}/ directory at ${assetsDir}. ` +
+        'Cannot verify content-hashed asset filenames.'
+    );
+  }
+
+  const entries = fs.readdirSync(assetsDir, { withFileTypes: true });
+  const files = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort();
+  if (files.length === 0) {
+    throw new Error(
+      `Dashboard assets directory ${assetsDir} is empty; refusing to apply immutable caching.`
+    );
+  }
+
+  const unhashed = files.filter((name) => !CONTENT_HASHED_ASSET_PATTERN.test(name));
+  if (unhashed.length > 0) {
+    throw new Error(
+      `Dashboard assets are not content-hashed: ${unhashed.join(', ')}. ` +
+        'Immutable caching would serve stale files; enable hashed filenames in the build.'
+    );
+  }
+
+  const report = {
+    ok: true,
+    dist_dir: distDir,
+    index_file: indexFile,
+    asset_count: files.length,
+    assets: files,
+  };
+  console.log(
+    `✅ Dashboard cache policy verified: ${files.length} content-hashed asset(s) under ${assetsDir}.`
+  );
+  return report;
+};
+
+const computeFileSha256OrNull = (filePath) => {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      return null;
+    }
+    return computeFileSha256(filePath);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Collects deterministic, sanitized diagnostics for a failed deployment job.
+ * All values are redacted before being returned or persisted; environment
+ * variables are recorded as sorted keys only.
+ *
+ * @param {object} [options]
+ * @returns {object} Diagnostics report.
+ */
+const collectDeploymentDiagnostics = (options = {}) => {
+  const rootDir = path.resolve(options.rootDir || ROOT_DIR);
+  const runCommand = options.runCommand || execFileSync;
+  const now = options.now ? options.now() : new Date();
+
+  const toolVersions = {};
+  const toolCommands = {
+    node: ['node', ['--version']],
+    npm: ['npm', ['--version']],
+    rustc: ['rustc', ['--version']],
+    cargo: ['cargo', ['--version']],
+    stellar_cli: ['stellar', ['--version']],
+    docker: ['docker', ['--version']],
+  };
+  for (const [name, [command, args]] of Object.entries(toolCommands)) {
+    if (options.toolVersions && typeof options.toolVersions[name] === 'string') {
+      toolVersions[name] = redactSecrets(options.toolVersions[name]);
+      continue;
+    }
+    try {
+      const output = String(runCommand(command, args, { encoding: 'utf8' })).trim();
+      toolVersions[name] = redactSecrets(output.split('\n')[0]);
+    } catch {
+      toolVersions[name] = null;
+    }
+  }
+
+  const configCandidates = [
+    'package.json',
+    'payment_router/Cargo.toml',
+    'payment_router/wasm.sha256',
+    'payment_router/release-manifest.json',
+    'stellar-payment-platform/package.json',
+    'payment-dashboard/package.json',
+    'payment-dashboard/vite.config.js',
+    'payment-dashboard/vite.config.ts',
+  ];
+  const configChecksums = {};
+  for (const relativePath of configCandidates) {
+    const checksum = computeFileSha256OrNull(path.join(rootDir, relativePath));
+    if (checksum) {
+      configChecksums[relativePath] = checksum;
+    }
+  }
+
+  const commitSha = options.commitSha || process.env.GITHUB_SHA || null;
+  const report = {
+    schema_version: 1,
+    generated_at: now.toISOString(),
+    commit_sha: commitSha ? redactSecrets(commitSha) : null,
+    workflow: {
+      repository: process.env.GITHUB_REPOSITORY || null,
+      workflow_ref: process.env.GITHUB_WORKFLOW_REF || null,
+      run_id: process.env.GITHUB_RUN_ID || null,
+      run_attempt: process.env.GITHUB_RUN_ATTEMPT || null,
+      job: process.env.GITHUB_JOB || null,
+    },
+    tool_versions: toolVersions,
+    config_checksums: configChecksums,
+    environment_keys: collectSanitizedEnvKeys(options.env || process.env),
+    failure: options.failure
+      ? {
+          command: options.failure.command ? redactSecrets(options.failure.command) : null,
+          message: options.failure.message ? redactSecrets(options.failure.message) : null,
+        }
+      : null,
+  };
+  return report;
+};
+
+/**
+ * Writes a sanitized diagnostics artifact for a failed deployment job.
+ *
+ * @param {object} [options]
+ * @returns {object} The persisted diagnostics report.
+ */
+const writeDeploymentDiagnostics = (options = {}) => {
+  const report = collectDeploymentDiagnostics(options);
+  const outputPath = path.resolve(
+    options.outputPath ||
+      path.join(
+        options.diagnosticsDir || DEFAULT_DIAGNOSTICS_DIR,
+        `diagnostics-${report.commit_sha || 'unknown'}-${Date.now()}.json`
+      )
+  );
+  writeJsonFileAtomic(outputPath, report, 'deployment diagnostics');
+  console.log(`✅ Wrote sanitized deployment diagnostics to ${outputPath}.`);
+  return { ...report, output_path: outputPath };
+};
+======
+
+<<<<<<< SEARCH
+    } else if (arg === '--env-file') {
+      options.envFiles.push(path.resolve(argv[++i]));
+    } else if (!arg.startsWith('-')) {
+      positional.push(arg);
+    }
+  }
+
+  if (positional.length > 0) {
+    const cmd = positional[0].toLowerCase();
+    if (['build', 'deploy', 'upgrade', 'upgrade-manifest', 'execute-action', 'init', 'status', 'verify-hash', 'provenance', 'canary'].includes(cmd)) {
+      options.command = cmd;
+    }
+    if (options.command === 'provenance' && positional[1]) {
+      options.provenanceAction = positional[1].toLowerCase();
+    } else if (positional[1] && !options.contractId) {
+      options.contractId = positional[1];
+    }
+  }
+=======
+    } else if (arg === '--env-file') {
+      options.envFiles.push(path.resolve(argv[++i]));
+    } else if (arg === '--dist-dir') {
+      options.distDir = path.resolve(argv[++i]);
+    } else if (arg === '--diagnostics-output') {
+      options.diagnosticsOutputPath = path.resolve(argv[++i]);
+    } else if (arg === '--failure-message') {
+      options.failureMessage = argv[++i];
+    } else if (!arg.startsWith('-')) {
+      positional.push(arg);
+    }
+  }
+
+  if (positional.length > 0) {
+    const cmd = positional[0].toLowerCase();
+    if (['build', 'deploy', 'upgrade', 'upgrade-manifest', 'execute-action', 'init', 'status', 'verify-hash', 'provenance', 'canary', 'verify-dashboard-cache', 'diagnostics'].includes(cmd)) {
+      options.command = cmd;
+    }
+    if (options.command === 'provenance' && positional[1]) {
+      options.provenanceAction = positional[1].toLowerCase();
+    } else if (positional[1] && !options.contractId) {
+      options.contractId = positional[1];
+    }
+  }
 =======
 
 // Environment configuration is always supplied externally at deploy time; it is
@@ -2179,6 +2465,8 @@ Commands:
   provenance generate   Generate a SLSA provenance attestation for an artifact
   provenance verify     Verify an attestation against an artifact digest
   canary                Run a canary rollout with automated rollback gates
+  verify-dashboard-cache Verify dashboard assets are content-hashed before immutable caching
+  diagnostics           Write sanitized diagnostics for a failed deployment job
 
 Options:
   -n, --network <name>  Network: testnet | mainnet | futurenet | local (default: testnet)
@@ -2208,6 +2496,9 @@ Options:
       --override-actor <id> Audited manual override actor
       --override-reason <r> Audited manual override reason
       --env-file <path> Additional .env file to update
+      --dist-dir <path> Dashboard build output directory (default: payment-dashboard/dist)
+      --diagnostics-output <path> Output path for the diagnostics JSON artifact
+      --failure-message <msg> Failure message to include in diagnostics (redacted)
   -h, --help            Show this help
   -v, --version         Show version
 `);
@@ -2247,6 +2538,19 @@ const main = async () => {
 
   if (options.command === 'canary') {
     await runCanaryRollout(options);
+    return;
+  }
+
+  if (options.command === 'verify-dashboard-cache') {
+    verifyDashboardCachePolicy(options);
+    return;
+  }
+
+  if (options.command === 'diagnostics') {
+    writeDeploymentDiagnostics({
+      outputPath: options.diagnosticsOutputPath,
+      failure: options.failureMessage ? { message: options.failureMessage } : undefined,
+    });
     return;
   }
 
@@ -2404,5 +2708,10 @@ module.exports = {
   acquireCanaryLock,
   runCanaryRollout,
   CANARY_DEFAULT_POLICY,
+  redactSecrets,
+  collectSanitizedEnvKeys,
+  verifyDashboardCachePolicy,
+  collectDeploymentDiagnostics,
+  writeDeploymentDiagnostics,
   main,
 };
