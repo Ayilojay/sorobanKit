@@ -1,7 +1,12 @@
 const { rpc, Contract, xdr, scValToNative, TransactionBuilder, Account, Keypair, Networks } = require('@stellar/stellar-sdk');
 
+const fs = require('fs');
+const path = require('path');
+
 const RPC_URL = process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
 const CONTRACT_ID = process.env.CONTRACT_ID;
+const INTERFACE_ARTIFACT_PATH = process.env.CONTRACT_INTERFACE_PATH
+  || path.resolve(__dirname, '../../../docs/contract-interface.json');
 
 
 let cache = {
@@ -10,6 +15,57 @@ let cache = {
 };
 
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+
+/**
+ * Load the machine-readable contract interface artifact (if present).
+ * Returns null when the artifact is missing or unreadable so that status
+ * reporting keeps working for deployments that do not publish one.
+ */
+function loadInterfaceArtifact() {
+  try {
+    const raw = fs.readFileSync(INTERFACE_ARTIFACT_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    return parsed;
+  } catch (error) {
+    if (error && error.code !== 'ENOENT') {
+      console.error('Failed to load contract interface artifact:', error.message);
+    }
+    return null;
+  }
+}
+
+/**
+ * Build a compact, non-sensitive summary of the interface artifact.
+ */
+function summarizeInterfaceArtifact(artifact) {
+  if (!artifact) {
+    return null;
+  }
+
+  const summary = {
+    path: INTERFACE_ARTIFACT_PATH,
+    version: artifact.version ?? null,
+    contract_name: artifact.contract_name ?? artifact.name ?? null,
+  };
+
+  const functions = artifact.functions || artifact.methods;
+  if (Array.isArray(functions)) {
+    summary.function_count = functions.length;
+    summary.functions = functions
+      .map((fn) => (typeof fn === 'string' ? fn : fn && (fn.name || fn.method)))
+      .filter((name) => typeof name === 'string');
+  } else if (functions && typeof functions === 'object') {
+    const names = Object.keys(functions);
+    summary.function_count = names.length;
+    summary.functions = names;
+  }
+
+  return summary;
+}
+=======
 
 async function getContractStatus() {
   if (!CONTRACT_ID) {
@@ -53,7 +109,9 @@ async function getContractStatus() {
     fee_bps: null,
     fee_cap: null,
     treasury: null,
+    interface: summarizeInterfaceArtifact(loadInterfaceArtifact()),
   };
+=======
 
   if (storageMap) {
     for (const mapEntry of storageMap) {
@@ -109,5 +167,7 @@ async function getContractStatus() {
 }
 
 module.exports = {
-  getContractStatus
+  getContractStatus,
+  loadInterfaceArtifact,
+  summarizeInterfaceArtifact,
 };

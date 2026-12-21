@@ -2447,6 +2447,178 @@ mod test {
         assert_eq!(res.unwrap_err().unwrap(), Error::TimelockNotFound);
     }
 
+    // ── Timelock expiry / cancellation boundary tests (#621) ────────────────
+    //
+    // The timelock delay is `SECONDS_IN_24H`.  An action queued at `queued_at`
+    // becomes executable at `queued_at + SECONDS_IN_24H` (inclusive).  These
+    // tests pin the exact boundary semantics so a future refactor cannot
+    // silently shift the window by one second in either direction.
+
+    #[test]
+    fn test_execute_action_at_expiry_minus_one_is_not_ready() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H - 1);
+
+        let res = client.try_execute_action(&nonce);
+        assert_eq!(res.unwrap_err().unwrap(), Error::TimelockNotReady);
+
+        // Atomicity: the entry is still queued and the fee is unchanged.
+        assert!(client.try_get_queued_action(&nonce).is_ok());
+        assert_eq!(client.get_fee(), 100);
+    }
+
+    #[test]
+    fn test_execute_action_exactly_at_expiry_succeeds() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H);
+
+        client.execute_action(&nonce);
+        assert_eq!(client.get_fee(), 250);
+        assert_eq!(
+            client.try_get_queued_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+    }
+
+    #[test]
+    fn test_execute_action_after_expiry_succeeds() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H + 1);
+
+        client.execute_action(&nonce);
+        assert_eq!(client.get_fee(), 250);
+    }
+
+    #[test]
+    fn test_cancel_action_before_expiry() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H - 1);
+
+        client.cancel_action(&nonce);
+        assert_eq!(
+            client.try_get_queued_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+        // Cancelling before expiry must prevent execution afterwards.
+        advance_time(&env, 2);
+        assert_eq!(
+            client.try_execute_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+        assert_eq!(client.get_fee(), 100);
+    }
+
+    #[test]
+    fn test_cancel_action_exactly_at_expiry() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H);
+
+        // Cancellation is still permitted at the exact expiry timestamp.
+        client.cancel_action(&nonce);
+        assert_eq!(
+            client.try_get_queued_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+        assert_eq!(
+            client.try_execute_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+        assert_eq!(client.get_fee(), 100);
+    }
+
+    #[test]
+    fn test_cancel_action_after_expiry() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H + 1);
+
+        client.cancel_action(&nonce);
+        assert_eq!(
+            client.try_get_queued_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+        assert_eq!(
+            client.try_execute_action(&nonce).unwrap_err().unwrap(),
+            Error::TimelockNotFound
+        );
+        assert_eq!(client.get_fee(), 100);
+    }
+
+    #[test]
+    fn test_double_cancel_action_returns_not_found() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+        client.cancel_action(&nonce);
+
+        let res = client.try_cancel_action(&nonce);
+        assert_eq!(res.unwrap_err().unwrap(), Error::TimelockNotFound);
+        assert_eq!(client.get_fee(), 100);
+    }
+
+    #[test]
+    fn test_cancel_action_requires_admin_authorization() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        let nonce = client.queue_action(&ActionType::SetFeeBps(250));
+
+        // An unauthorized caller must not be able to cancel the queued action.
+        let res = client
+            .mock_auths(&[soroban_sdk::testutils::MockAuth {
+                address: &attacker,
+                invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                    contract: &client.address,
+                    fn_name: "cancel_action",
+                    args: (nonce,).into_val(&env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_cancel_action(&nonce);
+        assert!(res.is_err(), "non-admin must not cancel a queued action");
+
+        // Atomicity: the entry is still present and executable after the delay.
+        assert!(client.try_get_queued_action(&nonce).is_ok());
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H);
+        client.execute_action(&nonce);
+        assert_eq!(client.get_fee(), 250);
+    }
+
     #[test]
     fn test_queue_and_execute_set_platform_treasury() {
         let (env, client, _) = setup_env();
@@ -2807,6 +2979,91 @@ mod test {
                 .unwrap_or(false)
         });
         assert!(found, "emergency_freeze event not found");
+    }
+
+    // ── Freeze-state transition event tests (#622) ───────────────────────────
+    //
+    // Every freeze/unfreeze transition must emit exactly one unambiguous
+    // `freeze_state_changed` event carrying (previous_state, new_state,
+    // acting_address).  No event may be emitted for a no-op (freezing an
+    // already-frozen contract) or for a failed call.
+
+    fn freeze_state_events(env: &Env) -> std::vec::Vec<(bool, bool, Address)> {
+        let mut out = std::vec::Vec::new();
+        for (_, topics, data) in env.events().all().iter() {
+            if topics.is_empty() {
+                continue;
+            }
+            let sym: Result<Symbol, _> = topics.get(0).unwrap().try_into_val(env);
+            if sym.map(|s| s == Symbol::new(env, "freeze_state_changed")).unwrap_or(false) {
+                let payload: (bool, bool, Address) = data.try_into_val(env).unwrap();
+                out.push(payload);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_freeze_transition_emits_single_event_with_payload() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        client.emergency_freeze();
+
+        let transitions = freeze_state_events(&env);
+        assert_eq!(transitions.len(), 1, "exactly one transition event expected");
+        assert_eq!(transitions[0], (false, true, admin));
+    }
+
+    #[test]
+    fn test_unfreeze_transition_emits_single_event_with_payload() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        client.emergency_freeze();
+        let nonce = client.queue_action(&ActionType::Unfreeze);
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H);
+        client.execute_action(&nonce);
+
+        let transitions = freeze_state_events(&env);
+        assert_eq!(transitions.len(), 2, "freeze then unfreeze expected");
+        assert_eq!(transitions[0], (false, true, admin.clone()));
+        assert_eq!(transitions[1], (true, false, admin));
+    }
+
+    #[test]
+    fn test_noop_freeze_emits_no_event() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        client.emergency_freeze();
+        let before = freeze_state_events(&env).len();
+        assert_eq!(before, 1);
+
+        // Freezing again is a no-op and must not emit another transition event.
+        client.emergency_freeze();
+        assert_eq!(freeze_state_events(&env).len(), before);
+    }
+
+    #[test]
+    fn test_failed_freeze_call_emits_no_event() {
+        let (env, client, _) = setup_env();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        client.initialize(&admin, &treasury, &100, &1000, &PaymentRouter::MAX_AMOUNT);
+
+        // Unfreeze while not frozen is a no-op / failure path and must not
+        // emit a transition event.
+        let nonce = client.queue_action(&ActionType::Unfreeze);
+        advance_time(&env, PaymentRouter::SECONDS_IN_24H);
+        let _ = client.try_execute_action(&nonce);
+        assert_eq!(freeze_state_events(&env).len(), 0);
     }
 
     // ── Original tests (retained) ────────────────────────────────────────────
@@ -4950,5 +5207,97 @@ mod prop_tests {
                 fee_discounted, fee_full
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Fee-cap invariants at extreme values (#623)
+    // -----------------------------------------------------------------------
+
+    /// Checked fee computation mirroring the contract's overflow-safe path.
+    /// Returns `Err` instead of panicking when `amount * fee_bps` would
+    /// overflow `i128`, so callers can assert on actionable errors.
+    fn try_compute_fee(
+        amount: i128,
+        fee_bps: i128,
+        fee_cap: i128,
+    ) -> Result<(i128, i128), &'static str> {
+        let product = amount
+            .checked_mul(fee_bps)
+            .ok_or("fee multiplication overflow")?;
+        let mut fee_amount = product / BPS_DIVISOR;
+        if fee_amount > fee_cap {
+            fee_amount = fee_cap;
+        }
+        if fee_amount > amount {
+            fee_amount = amount;
+        }
+        let remainder = amount
+            .checked_sub(fee_amount)
+            .ok_or("remainder subtraction overflow")?;
+        Ok((fee_amount, remainder))
+    }
+
+    #[test]
+    fn test_fee_cap_zero_never_charges_fee() {
+        for amount in [1i128, 2, MAX_AMOUNT] {
+            for fee_bps in [0i128, 1, MAX_FEE_BPS] {
+                let (fee, remainder) = try_compute_fee(amount, fee_bps, 0).unwrap();
+                assert_eq!(fee, 0, "cap=0 must yield zero fee");
+                assert_eq!(remainder, amount);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fee_cap_boundary_cap_minus_one_cap_cap_plus_one() {
+        let amount = 1_000_000i128;
+        let fee_bps = 100i128; // 1%
+        let raw_fee = (amount * fee_bps) / BPS_DIVISOR; // 10_000
+
+        // cap - 1: fee is clamped to cap - 1.
+        let (fee, remainder) = try_compute_fee(amount, fee_bps, raw_fee - 1).unwrap();
+        assert_eq!(fee, raw_fee - 1);
+        assert_eq!(fee + remainder, amount);
+
+        // cap == raw fee: fee is exactly the raw fee.
+        let (fee, remainder) = try_compute_fee(amount, fee_bps, raw_fee).unwrap();
+        assert_eq!(fee, raw_fee);
+        assert_eq!(fee + remainder, amount);
+
+        // cap + 1: fee is still the raw fee (cap not binding).
+        let (fee, remainder) = try_compute_fee(amount, fee_bps, raw_fee + 1).unwrap();
+        assert_eq!(fee, raw_fee);
+        assert_eq!(fee + remainder, amount);
+    }
+
+    #[test]
+    fn test_fee_cap_extreme_max_values_never_exceed_cap() {
+        let amount = MAX_AMOUNT;
+        let fee_bps = MAX_FEE_BPS;
+        let fee_cap = MAX_AMOUNT;
+
+        let (fee, remainder) = try_compute_fee(amount, fee_bps, fee_cap).unwrap();
+        assert!(fee <= fee_cap, "fee must never exceed cap");
+        assert!(fee <= amount, "fee must never exceed amount");
+        assert_eq!(fee + remainder, amount);
+    }
+
+    #[test]
+    fn test_fee_cap_overflow_prone_sum_is_reported_not_panicked() {
+        // amount * fee_bps overflows i128 for these extreme inputs.
+        let amount = i128::MAX;
+        let fee_bps = i128::MAX;
+        let err = try_compute_fee(amount, fee_bps, i128::MAX).unwrap_err();
+        assert_eq!(err, "fee multiplication overflow");
+    }
+
+    #[test]
+    fn test_fee_cap_i128_max_cap_is_never_exceeded() {
+        let amount = MAX_AMOUNT;
+        let fee_bps = MAX_FEE_BPS;
+        let (fee, remainder) = try_compute_fee(amount, fee_bps, i128::MAX).unwrap();
+        assert!(fee <= i128::MAX);
+        assert!(fee <= amount);
+        assert_eq!(fee + remainder, amount);
     }
 }

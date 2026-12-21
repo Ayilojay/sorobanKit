@@ -252,6 +252,43 @@ jobs:
             exit 1
           fi
 
+  contract-interface-check:
+    name: Contract Interface Artifact up-to-date
+    needs: contract-checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@${{ env.CHECKOUT_SHA }} # v4.2.2
+
+      - name: Setup Rust toolchain (pinned)
+        uses: dtolnay/rust-toolchain@${{ env.RUST_TOOLCHAIN_SHA }} # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.WASM_TARGET }}
+
+      - name: Cache cargo registry and build artifacts
+        uses: Swatinem/rust-cache@${{ env.RUST_CACHE_SHA }} # v2.7.8
+        with:
+          workspaces: ./payment_router
+
+      - name: Download stellar CLI (pinned)
+        run: |
+          curl -sL -o /tmp/stellar-cli.tar.gz \
+            "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf /tmp/stellar-cli.tar.gz -C /tmp
+          chmod +x /tmp/stellar
+          /tmp/stellar --version
+
+      - name: Verify contract interface artifact matches contract ABI
+        run: STELLAR_CLI=/tmp/stellar ./scripts/generate-contract-interface.sh --check
+
+      - name: Fail if contract interface artifact drifted
+        run: |
+          if ! git diff --exit-code -- docs/contract-interface.json; then
+            echo "::error::docs/contract-interface.json is out of date. Run 'scripts/generate-contract-interface.sh' and commit the result."
+            exit 1
+          fi
+
   coverage:
     name: Coverage Report (cargo tarpaulin)
     runs-on: ubuntu-latest

@@ -238,6 +238,54 @@ mod test {
     }
 
     #[test]
+    #[should_panic(expected = "timelock not elapsed")]
+    fn apply_one_ledger_before_unlock_panics_and_preserves_pending_state() {
+        let (env, client, admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        // Boundary: exactly one ledger before the unlock ledger must still fail.
+        env.ledger().set_sequence_number(unlock - 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.apply_admin_change();
+        }));
+        assert!(result.is_err(), "apply must fail at unlock - 1");
+
+        // Failed apply must not mutate state: admin and pending admin unchanged.
+        assert_eq!(client.admin(), admin);
+        assert_eq!(client.pending_admin(), Some(candidate));
+    }
+
+    #[test]
+    fn apply_exactly_at_unlock_succeeds() {
+        let (env, client, _admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        env.ledger().set_sequence_number(unlock);
+        client.apply_admin_change();
+
+        assert_eq!(client.admin(), candidate);
+        assert_eq!(client.pending_admin(), None);
+    }
+
+    #[test]
+    fn apply_after_unlock_succeeds() {
+        let (env, client, _admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        env.ledger().set_sequence_number(unlock + 5);
+        client.apply_admin_change();
+
+        assert_eq!(client.admin(), candidate);
+        assert_eq!(client.pending_admin(), None);
+    }
+
+    #[test]
     #[should_panic(expected = "incompatible governance interface version")]
     fn propose_rejects_wrong_version() {
         let (env, client, _admin) = setup();
@@ -263,5 +311,42 @@ mod test {
         client.propose_admin(&candidate, &unlock);
         client.cancel_admin_change();
         assert_eq!(client.pending_admin(), None);
+    }
+
+    #[test]
+    fn cancel_at_unlock_boundary_prevents_apply() {
+        let (env, client, admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        // Cancelling exactly at the unlock ledger must still clear the pending
+        // change so a subsequent apply cannot succeed.
+        env.ledger().set_sequence_number(unlock);
+        client.cancel_admin_change();
+        assert_eq!(client.pending_admin(), None);
+        assert_eq!(client.admin(), admin);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.apply_admin_change();
+        }));
+        assert!(result.is_err(), "apply after cancel must fail");
+        assert_eq!(client.admin(), admin);
+    }
+
+    #[test]
+    #[should_panic(expected = "no pending admin")]
+    fn apply_without_pending_admin_panics() {
+        let (_env, client, _admin) = setup();
+        client.apply_admin_change();
+    }
+
+    #[test]
+    fn cancel_without_pending_admin_is_noop() {
+        let (env, client, admin) = setup();
+        // No pending admin: cancel must not panic and must not alter admin.
+        client.cancel_admin_change();
+        assert_eq!(client.pending_admin(), None);
+        assert_eq!(client.admin(), admin);
     }
 }

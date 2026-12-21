@@ -431,6 +431,76 @@ The result is committed to `packages/types` and consumed by the frontend as
 job fails the build if the checked-in bindings ever drift from the contract
 ABI.
 
+### Machine-readable contract interface artifact
+
+Alongside the TypeScript bindings, the repository publishes a
+machine-readable description of the contract's public interface at
+[`docs/contract-interface.json`](docs/contract-interface.json). It is the
+single source of truth for tooling that needs the contract ABI without
+compiling Rust or running the `stellar` CLI: indexers, release preflight
+checks, and external integrators.
+
+The artifact is generated from the contract source, not hand-written:
+
+```bash
+# Regenerate docs/contract-interface.json from payment_router
+./scripts/generate-contract-interface.sh
+
+# Verify the checked-in artifact matches the contract (no writes)
+./scripts/generate-contract-interface.sh --check
+```
+
+The generator builds the contract for `wasm32-unknown-unknown`, extracts the
+exported functions, their argument names and types, and the contract's
+`interface_version`, and writes them as deterministic JSON (stable key order,
+no timestamps) so regenerating on any machine produces byte-identical output.
+
+#### What it contains
+
+- `interface_version` — the contract's declared interface version, matching
+  the value returned by the contract's `interface_version` entry point.
+- `contract` — the crate/package name the interface was extracted from.
+- `functions` — every public contract entry point with its parameter list
+  (name and type) and return type.
+- `errors` — the stable numeric contract error codes and their names.
+
+#### Versioning
+
+The artifact carries the contract's `interface_version` and is versioned with
+it. Any change to a public entry point, its argument types, or the error codes
+requires bumping `interface_version` in the contract and regenerating the
+artifact in the same change. Additive changes (new functions, new error codes)
+are backward compatible for existing callers; removing or renaming a function,
+changing an argument type, or reusing an error code is a breaking change and
+must be called out in the release notes.
+
+#### CI verification
+
+The `contract-interface-check` CI job runs
+`./scripts/generate-contract-interface.sh --check` and fails the build if the
+checked-in `docs/contract-interface.json` drifts from the contract source. The
+same check runs as part of the release preflight, so a release cannot ship an
+artifact that disagrees with the deployed WASM. Regenerate and commit the
+artifact whenever the contract interface changes, exactly as with the
+TypeScript bindings.
+
+#### Compatibility and rollout
+
+- **Clients** should read `interface_version` from the artifact (or from the
+  deployed contract) and refuse to call entry points they do not know about
+  rather than guessing argument shapes. Treat unknown error codes as generic
+  failures and surface the numeric code for support.
+- **Operators** should compare the artifact's `interface_version` with the
+  deployed contract during upgrade preflight (see
+  [Coordinated release manifest](#coordinated-release-manifest)); a mismatch
+  means the artifact and the on-chain contract are out of step.
+- **Rollout** follows the existing contract upgrade path: the artifact is
+  regenerated and committed with the contract change, verified in CI, and
+  shipped with the release. Because upgrades are timelocked, clients may talk
+  to the previous interface version during the delay window — keep callers
+  compatible with both versions until the upgrade executes.
+=======
+
 The generated `index.ts` exposes each contract method as an **individual named
 export** rather than a single class instance, so bundlers can tree-shake
 contract methods the dashboard never calls. Import only what you use:

@@ -23,7 +23,8 @@
     { "name": "Addresses", "description": "Stellar address lookups" },
     { "name": "Activity", "description": "Activity feed with cursor pagination" },
     { "name": "Stats", "description": "Aggregate platform statistics" },
-    { "name": "Admin", "description": "Administrative endpoints" }
+    { "name": "Admin", "description": "Administrative endpoints" },
+    { "name": "Contracts", "description": "Machine-readable contract interface artifacts" }
   ],
   "paths": {
     "/health": {
@@ -861,6 +862,36 @@
         }
       }
     },
+    "/api/contracts/interface": {
+      "get": {
+        "tags": ["Contracts"],
+        "summary": "Get the machine-readable contract interface artifact",
+        "description": "Returns the published, machine-readable contract interface artifact for the Soroban contract: the contract id, the interface version, the exported ABI/interface specification (functions, arguments, return types, and events), and the artifact digest. The artifact is deterministic for a given contract build and is safe to cache; clients may send `If-None-Match` to receive `304 Not Modified` when the interface is unchanged. The artifact contains only public interface metadata and never includes signing material or private payloads.",
+        "operationId": "getContractInterface",
+        "parameters": [
+          { "$ref": "#/components/parameters/IfNoneMatchParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Published contract interface artifact",
+            "headers": {
+              "ETag": { "$ref": "#/components/headers/ETagHeader" },
+              "Cache-Control": { "$ref": "#/components/headers/PublicCacheControlHeader" },
+              "Vary": { "$ref": "#/components/headers/VaryHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ContractInterfaceArtifact" }
+              }
+            }
+          },
+          "304": { "$ref": "#/components/responses/NotModified" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "503": { "$ref": "#/components/responses/ApiErrorResponse" }
+        }
+      }
+    },
     "/api/admin/contracts/{contractId}/upgrade": {
       "parameters": [
         { "$ref": "#/components/parameters/ContractIdParam" }
@@ -1562,6 +1593,73 @@
           "wasmHash": { "type": "string" },
           "status": { "type": "string", "enum": ["accepted", "in_progress", "succeeded", "failed"] },
           "auditId": { "type": "string", "description": "Audit record correlating actor, action, payload hash, and challenge id" }
+        }
+      },
+      "ContractInterfaceArtifact": {
+        "type": "object",
+        "description": "Machine-readable contract interface artifact. Deterministic for a given contract build; contains only public interface metadata.",
+        "required": ["contractId", "interfaceVersion", "digest", "functions", "events"],
+        "properties": {
+          "contractId": { "type": "string", "description": "Soroban contract identifier" },
+          "interfaceVersion": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$",
+            "description": "Semantic version of the published contract interface"
+          },
+          "wasmHash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "SHA-256 hash of the contract WASM build the artifact was generated from"
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "SHA-256 digest of the canonical artifact content; changes whenever the interface changes"
+          },
+          "generatedAt": { "type": "string", "format": "date-time" },
+          "functions": {
+            "type": "array",
+            "description": "Exported contract functions in canonical order",
+            "items": { "$ref": "#/components/schemas/ContractInterfaceFunction" }
+          },
+          "events": {
+            "type": "array",
+            "description": "Emitted contract events in canonical order",
+            "items": { "$ref": "#/components/schemas/ContractInterfaceEvent" }
+          }
+        }
+      },
+      "ContractInterfaceFunction": {
+        "type": "object",
+        "required": ["name", "inputs", "outputs"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "type"],
+              "properties": {
+                "name": { "type": "string" },
+                "type": { "type": "string" },
+                "required": { "type": "boolean" }
+              }
+            }
+          },
+          "outputs": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "ContractInterfaceEvent": {
+        "type": "object",
+        "required": ["name", "topics", "data"],
+        "properties": {
+          "name": { "type": "string" },
+          "topics": { "type": "array", "items": { "type": "string" } },
+          "data": { "type": "array", "items": { "type": "string" } }
         }
       }
     }

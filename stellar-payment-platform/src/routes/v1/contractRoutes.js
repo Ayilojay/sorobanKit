@@ -1,5 +1,9 @@
 const express = require('express');
-const { getContractStatus, upgradeContract } = require('../../services/contractService');
+const {
+  getContractStatus,
+  getContractInterfaceArtifact,
+  upgradeContract,
+} = require('../../services/contractService');
 const { ApiError } = require('../../errors');
 const { requirePermission } = require('../../middleware/requirePermission');
 const { requireStepUp } = require('../../middleware/requireStepUp');
@@ -19,6 +23,35 @@ router.get('/contract/status', async (req, res, next) => {
       }));
     }
     return next(new ApiError('INTERNAL_ERROR', 'Failed to fetch contract status', { cause: error }));
+  }
+});
+
+// Read-only, machine-readable contract interface artifact (ABI/spec).
+// Publicly readable like /contract/status; never includes signing material,
+// credentials, or deployment secrets.
+router.get('/contract/interface', async (req, res, next) => {
+  try {
+    const artifact = await getContractInterfaceArtifact();
+    if (!artifact) {
+      return next(new ApiError('NOT_FOUND', 'Contract interface artifact is not available', {
+        retryable: false,
+      }));
+    }
+    return res.status(200).json(artifact);
+  } catch (error) {
+    if (error && typeof error.message === 'string' && error.message.includes('not set')) {
+      return next(new ApiError('SERVICE_UNAVAILABLE', 'Contract configuration is missing', {
+        cause: error,
+        retryable: false,
+      }));
+    }
+    if (error && error.code === 'CONTRACT_INTERFACE_INVALID') {
+      return next(new ApiError('SERVICE_UNAVAILABLE', 'Contract interface artifact is invalid or unavailable', {
+        cause: error,
+        retryable: true,
+      }));
+    }
+    return next(new ApiError('INTERNAL_ERROR', 'Failed to fetch contract interface artifact', { cause: error }));
   }
 });
 
