@@ -83,8 +83,24 @@ export const Errors = {
   /**
    * Payment amount is below the admin-configured minimum transfer amount.
    */
-  10: {message:"AmountBelowMinimum"}
+  10: {message:"AmountBelowMinimum"},
+  /**
+   * Batch passed to `route_payments` is empty or exceeds the configured
+   * maximum batch size.
+   */
+  11: {message:"InvalidBatchSize"},
+  /**
+   * Estimated resource cost of a batch exceeds the configured preflight
+   * budget, so the batch is rejected before any transfer is attempted.
+   */
+  12: {message:"ResourceCostExceeded"},
+  /**
+   * A recovery path would withdraw tokens that are accounted for as
+   * collected fees or pending refunds.
+   */
+  13: {message:"ProtectedFunds"}
 }
+=======
 
 export type DataKey = {tag: "Admin", values: void} | {tag: "PlatformTreasury", values: void} | {tag: "FeeBps", values: void} | {tag: "FeeCap", values: void} | {tag: "Paused", values: void} | {tag: "MaxAmount", values: void} | {tag: "MinAmount", values: void} | {tag: "UserVolume", values: readonly [string]} | {tag: "UserSpending", values: readonly [string]} | {tag: "Blacklist", values: readonly [string]};
 
@@ -101,6 +117,33 @@ export interface UserSpending {
   accumulated_amount: i128;
   last_reset_time: u64;
 }
+
+/**
+ * Payload emitted with the `refund_created` event.
+ *
+ * Topics: `["refund_created", sender, recipient]`
+ * Data: `RefundCreated`
+ */
+export interface RefundCreated {
+  amount: i128;
+  fee: i128;
+  recipient: string;
+  sender: string;
+  token_address: string;
+}
+
+/**
+ * Payload emitted with the `refund_withdrawn` event.
+ *
+ * Topics: `["refund_withdrawn", recipient]`
+ * Data: `RefundWithdrawn`
+ */
+export interface RefundWithdrawn {
+  amount: i128;
+  recipient: string;
+  token_address: string;
+}
+=======
 
 /**
  * Tree-shakeable contract bindings.
@@ -198,13 +241,18 @@ export interface Client {
   /**
    * Construct and simulate a recover_tokens transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Recovers tokens accidentally sent directly to the contract address. Admin-only.
+   * Amounts accounted for as collected fees or pending refunds are protected
+   * and cannot be recovered; such a request returns `ProtectedFunds`.
    */
   recover_tokens: ({token, amount}: {token: string, amount: i128}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
    * Construct and simulate a route_payments transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Routes multiple payments in a single transaction. If any payment fails,
-   * the entire batch is reverted atomically.
+   * the entire batch is reverted atomically. The batch size and estimated
+   * resource cost are preflighted before any transfer is attempted; an empty
+   * or oversized batch returns `InvalidBatchSize`, and a batch whose estimated
+   * cost exceeds the configured budget returns `ResourceCostExceeded`.
    */
   route_payments: ({payments}: {payments: Array<Payment>}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
@@ -234,7 +282,9 @@ export interface Client {
 
   /**
    * Construct and simulate a emergency_withdraw transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
-   * Admin-only emergency withdrawal of tokens held by this contract.
+   * Admin-only emergency withdrawal of tokens held by this contract. Amounts
+   * accounted for as collected fees or pending refunds are protected and
+   * cannot be withdrawn; such a request returns `ProtectedFunds`.
    */
   emergency_withdraw: ({token, amount}: {token: string, amount: i128}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
@@ -505,6 +555,8 @@ export async function is_blacklisted(
 
 /**
  * Recovers tokens accidentally sent directly to the contract address. Admin-only.
+ * Amounts accounted for as collected fees or pending refunds are protected
+ * and cannot be recovered; such a request returns `ProtectedFunds`.
  *
  * Tree-shakeable named export. Pass the client options as the first argument.
  */
@@ -518,7 +570,10 @@ export async function recover_tokens(
 
 /**
  * Routes multiple payments in a single transaction. If any payment fails,
- * the entire batch is reverted atomically.
+ * the entire batch is reverted atomically. The batch size and estimated
+ * resource cost are preflighted before any transfer is attempted; an empty
+ * or oversized batch returns `InvalidBatchSize`, and a batch whose estimated
+ * cost exceeds the configured budget returns `ResourceCostExceeded`.
  *
  * Tree-shakeable named export. Pass the client options as the first argument.
  */
@@ -583,7 +638,9 @@ export async function blacklist_address(
 }
 
 /**
- * Admin-only emergency withdrawal of tokens held by this contract.
+ * Admin-only emergency withdrawal of tokens held by this contract. Amounts
+ * accounted for as collected fees or pending refunds are protected and
+ * cannot be withdrawn; such a request returns `ProtectedFunds`.
  *
  * Tree-shakeable named export. Pass the client options as the first argument.
  */
