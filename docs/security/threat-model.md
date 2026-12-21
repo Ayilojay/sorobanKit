@@ -106,6 +106,35 @@ The following controls map to the trust boundaries above. Each control is an exi
 - **API keys** authenticate programmatic/service access. Keys are scoped to least privilege and validated on every request; they are treated as secrets and never logged.
 - **Admin actions** require elevated authorization distinct from ordinary sessions, and privileged endpoints enforce role checks at the boundary.
 
+### Admin Roles
+
+Administrative capability is expressed as a role attached to the authenticated principal and is checked server-side at the admin boundary. Roles are additive: a principal holds the union of the permissions granted by its roles, and no role is implied by ordinary user authentication.
+
+- **Role model:** roles are assigned to principals (users or service identities) and are evaluated on every privileged request. Role membership is not cached across requests in a way that would outlive a revocation.
+- **Permission boundaries:** each admin endpoint declares the role(s) it requires. A principal lacking the required role is rejected at the boundary before any side effect occurs. Role checks are never derived from client-supplied claims alone.
+- **Separation of duties:** role grants and revocations are themselves privileged operations and are recorded in the audit log with the acting principal, target principal, role, and timestamp.
+- **Least privilege:** roles are granted for the narrowest scope that satisfies an operator's duties. Broad or standing admin roles are avoided where a narrower role suffices.
+- **Revocation:** removing a role takes effect for subsequent requests; in-flight requests that already passed the boundary check are not retroactively cancelled, so revocation latency is bounded by request duration.
+
+### Step-Up Action Lifecycle
+
+Sensitive admin actions require a step-up challenge in addition to the principal's role, so that possession of a session alone is not sufficient to perform high-impact operations. The lifecycle is:
+
+1. **Initiation:** the client requests a step-up for a specific action. The server records the intended action and binds the challenge to the authenticated principal and the action being authorized.
+2. **Verification / challenge:** the server issues a challenge that the principal must satisfy (for example, re-authentication or a second factor). The challenge is single-use and time-bounded.
+3. **Authorization:** on successful verification, the server issues a short-lived step-up grant scoped to the specific action. The grant is bound to the principal and action and cannot be reused for a different action.
+4. **Execution:** the privileged action is executed only when presented with a valid, unexpired, action-scoped step-up grant. The grant is consumed on use.
+5. **Expiry:** step-up grants and challenges expire after a short window. Expired grants are rejected and must be re-initiated; expiry is enforced server-side.
+6. **Retry:** a failed verification may be retried within the challenge's lifetime up to a bounded number of attempts. Exceeding the attempt limit invalidates the challenge and requires a fresh initiation.
+7. **Failure and recovery:** failed or expired step-ups produce actionable errors that do not disclose challenge secrets or sensitive account data. Operators recover by re-initiating the step-up; repeated failures are recorded in the audit log for detection.
+
+Environment-specific behavior and assumptions:
+
+- **Local / development:** step-up may be satisfied through a local development mechanism to keep contributor workflows usable. This relaxation applies only to non-production environments and must never be enabled in production configuration.
+- **Testnet / staging:** step-up follows the production lifecycle so that operators exercise the same path before release.
+- **Production:** step-up is mandatory for all actions declared as sensitive; there is no bypass. Operators must ensure the verification factor is available before initiating a step-up, since an unavailable factor blocks the action until recovery.
+- **Integrators:** clients must treat step-up grants as opaque, single-use, and short-lived, and must re-initiate rather than cache or replay them. Error responses distinguish retryable verification failures from terminal expiry or attempt-limit failures so clients can recover correctly.
+
 ### Webhook Integrity
 
 - **Webhook signatures** are verified on every inbound payload using the shared signing secret. Payloads that fail verification are rejected. Signature verification is performed before any side effects, and replay protection is applied to signed payloads.
@@ -120,34 +149,4 @@ The following controls map to the trust boundaries above. Each control is an exi
 
 ### Contract Governance
 
-- **Contract governance** authority is held by a controlled set of signers with review before execution. Role grants and upgrades are auditable on-chain and cross-checked against off-chain records. Governance changes follow a documented review process.
-
-### Artifact Provenance
-
-- Release artifacts are verified before deployment by checking the artifact digest and its provenance attestation against the expected source revision and build identity produced by the existing release pipeline. Verification is performed before the artifact is promoted or run, and a mismatch is treated as a hard failure rather than a warning.
-- Verification diagnostics report the expected and observed digest/revision without exposing signing material, credentials, or private payloads.
-
-### Cross-Cutting
-
-- **Audit logs** provide a tamper-evident record across admin actions, signing events, and governance changes, supporting detection and post-incident review.
-- Secrets (JWT signing keys, API keys, webhook secrets, RPC credentials) are managed as configuration secrets and never committed to source.
-
-## Owners
-
-| Area | Owner |
-| --- | --- |
-| Wallet signing boundary | Wallet Team |
-| Admin actions boundary | Platform Security Team |
-| Webhooks boundary | Integrations Team |
-| Persistence boundary | Data Platform Team |
-| RPC boundary | Blockchain Infrastructure Team |
-| Contract governance boundary | Smart Contract Team |
-| Artifact provenance boundary | Platform Security Team |
-| Audit logging | Platform Security Team |
-| This threat model document | Security Team |
-
-Owners are responsible for reviewing this document when their boundary changes and for ensuring the listed mitigations remain in place.
-
-## Review
-
-/* … truncated 433 chars — edit only what you need near the top … */
+- **Contract governance** authority is held by a controlled set of signers with review before execution. Role grants and upgrades are auditable on-chain and cross-checked against off-chain records. Govern
