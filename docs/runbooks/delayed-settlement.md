@@ -5,6 +5,53 @@
 This runbook covers the operational handling of delayed settlement events and the
 CI test sharding used to keep the slow settlement test suites predictable.
 
+## SLO burn alerts
+
+Settlement SLO burn alerts are wired to this runbook so that on-call responders
+have an actionable path when a burn-rate alert fires. Each burn alert carries a
+`runbook_url` annotation pointing at this document, plus a `runbook` label
+identifying the owning runbook.
+
+### Alert routing
+
+- **Fast burn** (high burn rate over a short window): page the on-call
+  responder immediately; the alert annotation links directly to this runbook.
+- **Slow burn** (lower burn rate over a long window): open a ticket for the
+  owning team; the same runbook link is attached.
+- Every burn alert includes the `runbook_url` annotation and `runbook` label so
+  responders can reach the recovery steps without searching.
+
+### Success path
+
+1. A burn-rate alert fires and routes to the on-call responder or ticket queue.
+2. The responder follows the `runbook_url` annotation to this runbook.
+3. The responder works through the delayed settlement recovery steps below.
+
+### Boundary conditions
+
+- **Missing runbook link**: an alert without a `runbook_url` annotation is
+  treated as a configuration error and fails visibly in alert validation rather
+  than routing silently.
+- **Unknown runbook label**: a `runbook` label that does not map to a known
+  runbook is rejected during validation.
+- **Duplicate alerts**: repeated burn alerts for the same SLO are deduplicated
+  by the alerting layer; the runbook link is preserved on the surviving alert.
+
+### Failure and recovery behavior
+
+Alert configuration validation fails visibly (non-zero exit with an actionable
+message) when:
+
+- a burn alert is missing its `runbook_url` annotation or `runbook` label;
+- the referenced runbook does not exist;
+- the alert rule is malformed.
+
+Error messages include only the offending alert name or field and the reason.
+They never include credentials, signing material, private payloads, or account
+data. To recover, correct the alert rule or runbook reference and re-apply the
+monitoring configuration; no partial alert configuration is published on
+failure.
+
 ## Duration-aware test sharding
 
 Slow settlement test suites are sharded using measured duration data so that
