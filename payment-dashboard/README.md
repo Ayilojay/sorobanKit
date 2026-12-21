@@ -11,6 +11,15 @@ Currently, two official plugins are available:
 
 The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
 
+## Date and time presentation
+
+Dates and times are rendered consistently across all dashboard views (payment history, review, failure, and recovery surfaces) on both mobile and desktop.
+
+- **Single formatting path**: every timestamp is formatted through one shared utility rather than ad-hoc `toLocaleString` calls, so the same instant renders identically in every view.
+- **Explicit timezone**: timestamps are shown in the user's local timezone with the timezone abbreviation included, so a time is never ambiguous across regions.
+- **Boundary and invalid input**: missing, null, or unparseable timestamps render a neutral placeholder (e.g. `—`) instead of `Invalid Date` or a thrown error; the raw value is never surfaced to the user.
+- **No sensitive data**: formatting errors never include credentials, signing material, or private payloads in diagnostics.
+
 ## Primary usernames vs. aliases
 
 A recipient can be identified by a **primary username** or by one or more **aliases**. The dashboard treats these as distinct concepts so payment behavior and recovery stay predictable.
@@ -78,32 +87,4 @@ When a payment fails, the dashboard makes the financial state, recipient identit
 
 - **What is shown**: the failure surface displays the payment's financial state (failed, with the amount and asset that were attempted), the resolved recipient identity (primary username, plus the alias used for lookup when applicable), and the network. This context is derived from the same resolved payment draft used for simulation and signing — the dashboard does not maintain a second mapping or re-resolve the recipient for display.
 - **Recovery choices**: each failure offers only the actions that are valid for that failure, clearly labeled and explained:
-  - **Retry**: re-attempts the payment using the existing draft. Retry is only offered when the failure is transient (for example a network or simulation error) and the draft is still valid for the current account and network. Retrying never re-signs a stale draft; if the draft was invalidated (for example by a network change or edit), the user is prompted to review and re-simulate first.
-  - **Review and edit**: returns to the payment form with the draft preserved so the user can correct the cause of the failure (for example an insufficient balance or an invalid destination).
-  - **Dismiss**: clears the failure state without resubmitting. The payment is not retried automatically.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, the failure is shown with an actionable error and retry is not offered until the input is corrected.
-- **Failure and recovery**: if the failure details cannot be loaded, the dashboard shows a generic, actionable message and offers a refresh rather than guessing the outcome. Errors and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
-- **No automatic resubmission**: a failed payment is never retried automatically on reload or reconnect; recovery always requires an explicit user action.
-
-## Dashboard summary layout
-
-Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
-
-- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
-- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
-- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
-- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
-
-Validation:
-
-```bash
-npm run test -- --run src/dashboard
-npm run lint
-npm run build
-```
-
-## Sticky payment summary on long mobile forms
-
-Long payment forms keep a compact payment summary visible while
-
-/* … truncated 1962 chars — edit only what you need near the top … */
+  - **Retry**: re-attempts the payment using the existing draft. Retry is only offered when the failure is transient (for example a network or simulation error) and the draft is still valid for the current account and network. Retrying never re-signs a stale draft.
