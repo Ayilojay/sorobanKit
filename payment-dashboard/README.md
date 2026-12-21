@@ -74,32 +74,20 @@ Before a signature is requested, the review surface shows the complete destinati
 - **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, signing is blocked and an actionable error is shown instead of a partial or guessed destination.
 - **Failure and recovery**: if the destination context cannot be loaded or becomes stale (for example after a network change or draft edit), the review is invalidated and the user must refresh the context before signing. Errors never include credentials, signing material, or private payloads.
 
+## In-view recovery for lazy route chunk failures
+
+Route-level screens are loaded lazily, so a deploy or a flaky connection can leave the browser requesting a chunk that no longer exists. Instead of a blank screen or a dead end, the dashboard recovers in place.
+
+- **Detection**: a failed dynamic import (for example `ChunkLoadError`, `Loading chunk … failed`, or a failed module fetch) is caught by the route error boundary and rendered as an in-view recovery panel rather than an unhandled error.
+- **Recovery actions**: the panel offers **Retry** (re-attempts loading the route chunk without a full page reload) and **Reload** (a full page reload, which fetches the current asset manifest after a deploy). Retry is attempted automatically once before the panel is shown, so a transient network blip recovers without user action.
+- **Repeated failures**: after the automatic retry fails, the panel stays visible and further retries are user-initiated only — the dashboard does not loop or hammer the network. Each manual retry resets the attempt counter.
+- **Network and account changes**: a network change or account switch while the panel is shown clears the pending retry state and re-evaluates the route against the new context, so a chunk failure on one network/account is never carried over to another.
+- **Offline**: when the browser reports it is offline, the panel explains that the connection is unavailable and disables Retry until connectivity returns, then re-enables it.
+- **Diagnostics**: the panel shows an actionable message and a non-sensitive error code (for example the failing chunk name). It never includes credentials, signing material, private payloads, or account data.
+- **Preserved behavior**: non-chunk errors continue to use the existing error handling path; only chunk-load failures get this recovery surface.
+
 ## Resuming pending payments after reload
 
-If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
+If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the paym
 
-- **Versioned reference only**: the dashboard persists only a small, versioned operation reference (an operation id plus a schema version) — never the full payment payload, amounts, or signing material.
-- **Bound to account and network**: the persisted reference is stored together with the account and network it was created for. On reload it is only resumed when the currently connected account and network match; otherwise it is discarded.
-- **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
-- **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
-
-## Dashboard summary layout
-
-Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
-
-- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
-- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
-- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
-- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
-
-Validation:
-
-```bash
-npm run test -- --run src/dashboard
-npm run lint
-npm run build
-```
-
-## Sticky payment summary on long mobile forms
-
-Long payment forms keep a compact payment summary visible while
+/* … truncated 1938 chars — edit only what you need near the top … */
