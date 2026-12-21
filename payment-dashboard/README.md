@@ -72,6 +72,17 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 - **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
 - **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
 
+## Clearing account-scoped cached data on wallet disconnect
+
+When the wallet disconnects, the dashboard clears all account-scoped cached data so nothing from the previous account can leak into a later session.
+
+- **What is cleared**: cached API responses (balances, recipient lookups, payment history), in-memory account state, and any account-scoped persisted entries (such as the pending-payment reference and account-bound preferences).
+- **When it runs**: on an explicit wallet disconnect and whenever the connected account changes, so switching accounts never shows the previous account's data.
+- **In-flight requests**: requests started for the previous account are ignored when they resolve, so a slow or failed response cannot repopulate cleared state. Errors from those requests are not surfaced to the new session.
+- **Network changes**: a network change invalidates account-scoped caches the same way, since cached data is only valid for the account and network it was fetched on.
+- **Failure handling**: clearing is best-effort and idempotent; if a cache entry cannot be removed (for example unreadable storage), it is discarded and the dashboard continues in a clean state. No credentials, signing material, or private payloads are logged during clearing.
+- **No second source of truth**: the dashboard does not keep a separate account cache; it clears the existing caches and state rather than maintaining a parallel copy.
+
 ## Dashboard summary layout
 
 Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
@@ -85,14 +96,6 @@ Users can choose how the dashboard summary is laid out. The choice is a display-
 
 Long payment histories are rendered with windowed virtualization so only the rows near the viewport are mounted, keeping scrolling smooth as history grows.
 
-- **Preserved content and interactions**: each row renders the same payment item content and interactions (status, amount, counterparty, and row actions) as before; virtualization only changes how many rows are mounted at once.
-- **Single source of truth**: the virtualized list renders directly from the existing payment history data returned by the API — the dashboard does not keep a second copy or re-fetch per row.
-- **Account and network changes**: when the connected account or network changes, the list resets its scroll position and discards in-flight history requests so rows from a previous account/network are never shown.
-- **Slow or failed requests**: while history is loading, a loading state is shown; on failure, an actionable, non-sensitive error is surfaced with a retry action. Responses that arrive after the account/network changed or after a newer request was issued are ignored (stale-response protection).
-- **Errors and diagnostics**: history errors never include credentials, signing material, private payloads, or sensitive account data.
+- **Preser
 
-## Support reference on unexpected API errors
-
-When an API request fails unexpectedly (for example a 5xx response, a network failure, or a malformed/unparseable response), the dashboard surfaces a **
-
-/* … truncated 1415 chars — edit only what you need near the top … */
+/* … truncated 1328 chars — edit only what you need near the top … */
