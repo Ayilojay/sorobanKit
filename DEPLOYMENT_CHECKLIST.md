@@ -144,87 +144,37 @@ documented in the target environment:
 - [ ] Confirm readiness failures remove the instance from traffic without
       restarting it, and liveness failures trigger a restart
 
-## Testnet-to-Mainnet Promotion
+## Production Dashboard Security Headers (#592)
 
-Promotion from testnet to mainnet is a controlled, reversible sequence. Do not
-promote until every testnet gate below is green and the mainnet-specific
-configuration has been verified.
+After every production dashboard deploy, verify the live response headers
+before declaring the release healthy. Run the check against the production
+dashboard URL (no credentials are required or sent):
 
-### 1. Testnet Exit Criteria (Success Path)
+```sh
+curl -sS -D - -o /dev/null "$PRODUCTION_DASHBOARD_URL" \
+  | grep -iE '^(strict-transport-security|x-content-type-options|x-frame-options|content-security-policy|referrer-policy|permissions-policy):'
+```
 
-- [ ] The exact digest promoted to testnet has passed all post-deploy smoke
-      checks (#471) and the `/health` verification returned `200 OK` with
-      `status: "up"`.
-- [ ] The testnet deployment has soaked for the agreed observation window with
-      no unresolved P1/P2 incidents and no unexpected error-rate or latency
-      regressions on the dashboards linked from `docs/runbooks/`.
-- [ ] Contract identity preflight and the focused compatibility tests passed
-      against the **same digest** now being promoted (no rebuild between
-      testnet and mainnet).
-- [ ] Any testnet-only configuration (testnet network passphrase, testnet
-      contract IDs, testnet RPC/API URLs, testnet `TESTNET_API_URL`) is
-      identified and confirmed to be supplied externally, never baked into the
-      image.
+- [ ] **Success path:** the response includes all required headers with
+      acceptable values:
+      - `Strict-Transport-Security` with `max-age` ≥ 31536000 and `includeSubDomains`
+      - `X-Content-Type-Options: nosniff`
+      - `X-Frame-Options: DENY` (or a `frame-ancestors` directive in CSP)
+      - `Content-Security-Policy` present and not containing `unsafe-eval`
+      - `Referrer-Policy` set to a restrictive value (e.g. `strict-origin-when-cross-origin`)
+      - `Permissions-Policy` present
+- [ ] **Redirects:** follow redirects (`curl -sSL`) and verify the headers are
+      present on the final `200` response, not only on the `301`/`302` hop.
+- [ ] **Missing or weak headers fail visibly:** if any required header is
+      missing, malformed, or weaker than the values above, treat the deploy as
+      failed — do not mark the release healthy. Record which header failed and
+      the observed value (headers only; never paste cookies, tokens, or response
+      bodies) and escalate to the release owner.
+- [ ] **Recovery:** if verification fails, roll back to the last known-good
+      digest (see *Build Once, Promote by Digest*) or fix the header
+      configuration and redeploy, then re-run the verification above until it
+      passes.
 
-### 2. Mainnet Environment Configuration
-
-- [ ] Confirm mainnet environment variables/secrets are set in the production
-      environment and are distinct from testnet values: mainnet network
-      passphrase, mainnet contract IDs, mainnet RPC/API base URLs, and
-      mainnet-scoped credentials. Never reuse testnet secrets in production.
-- [ ] Confirm `MIGRATION_POLICY: strict` is set for the production deploy so
-      pending migrations fail fast rather than starting in `warn` mode.
-- [ ] Confirm production secrets are stored only in the secret manager /
-      environment configuration and are not echoed into logs, release notes, or
-      deployment records. Record only secret **names**, never values.
-- [ ] Confirm the production database, caches, and queues are isolated from
-      testnet and preview environments.
-
-### 3. Mainnet Promotion Steps
-
-- [ ] Re-verify build provenance and image signature for the promoted digest
-      immediately before the mainnet rollout (see *Build Provenance* and
-      *Image Signing* above). A failed or mismatched verification blocks the
-      promotion.
-- [ ] Schedule the mainnet rollout through the production deploy path with the
-      required reviewer approval; confirm deploy steps run only after approval.
-- [ ] Apply any timelocked governance/authority changes only after the
-      governance contract identity preflight reports the expected contract
-      identity for the mainnet candidate.
-- [ ] Run the post-deploy smoke checks against the mainnet contract and confirm
-      the on-chain WASM hash, network, admin state, and read interface match the
-      promoted release. Publish results keyed by the deployment ID.
-- [ ] Confirm the `/health` endpoint returns `200 OK` with `status: "up"` and
-      that startup, liveness, and readiness probes behave as documented.
-
-### 4. Boundary Conditions
-
-- [ ] **Digest mismatch:** if the promoted digest differs from the attested or
-      signed digest, stop and open an incident; do not promote.
-- [ ] **Pending migrations:** with `MIGRATION_POLICY: strict`, a pending
-      migration fails the deploy fast. Resolve the migration and re-run the
-      promotion; do not switch to `warn` mode to bypass it.
-- [ ] **Contract identity mismatch:** if the governance contract identity
-      preflight reports an unexpected address/version/interface, reject the
-      candidate and do not schedule or delegate authority changes.
-- [ ] **Probe misconfiguration:** if readiness flaps or liveness restarts on
-      transient dependency outages, stop the rollout and correct the probe
-      configuration before continuing.
-
-### 5. Failure and Recovery Behavior
-
-- [ ] If a mainnet smoke check or health verification fails after rollout,
-      halt further promotion, roll back to the last known-good signed digest,
-      and open an incident referencing the deployment ID.
-- [ ] If signature or provenance verification fails at any point, do not
-      override; follow the *Break-Glass: Signing Unavailable* procedure and
-      escalate to the release owner.
-- [ ] If a rollback is required, promote the previously recorded known-good
-      digest (never a rebuild) and re-run the smoke checks and health
-      verification against it.
-- [ ] Record the outcome (success, rollback, or break-glass exception) in the
-      deployment record with the deployment ID, promoted digest, and approver,
-      without including secret values or private payloads.
-
-> Mainnet promotion must never be performed from a preview environment, and
-> testnet and mainnet must always run the same promoted digest.
+> Diagnostics from this check must contain only header names and values. Do
+> not include request cookies, authorization headers, or response payloads in
+> tickets, logs, or incident reports.

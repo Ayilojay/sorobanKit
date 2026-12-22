@@ -3,6 +3,7 @@ const { z } = require('zod');
 const DEFAULT_PAGE = 1;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
+const MIN_LIMIT = 1;
 
 /**
  * Shared pagination query schema.
@@ -19,7 +20,7 @@ const paginationSchema = z.object({
   limit: z.coerce
     .number()
     .int()
-    .positive()
+    .min(MIN_LIMIT)
     .max(MAX_LIMIT)
     .default(DEFAULT_LIMIT),
 });
@@ -71,13 +72,16 @@ function parsePagination(query = {}) {
     const page = Number.parseInt(query.page, 10);
     const limit = Number.parseInt(query.limit, 10);
 
+    const safePage = Number.isInteger(page) && page > 0 ? page : DEFAULT_PAGE;
+    const safeLimit =
+      Number.isInteger(limit) && limit > 0
+        ? Math.min(limit, MAX_LIMIT)
+        : DEFAULT_LIMIT;
+
     return {
-      page: Number.isInteger(page) && page > 0 ? page : DEFAULT_PAGE,
-      limit:
-        Number.isInteger(limit) && limit > 0
-          ? Math.min(limit, MAX_LIMIT)
-          : DEFAULT_LIMIT,
-      offset: 0,
+      page: safePage,
+      limit: safeLimit,
+      offset: (safePage - 1) * safeLimit,
     };
   }
 
@@ -136,6 +140,7 @@ function buildPaginationMeta({ total, page, limit, nextCursor = null }) {
 module.exports = {
   DEFAULT_PAGE,
   DEFAULT_LIMIT,
+  MIN_LIMIT,
   MAX_LIMIT,
   paginationSchema,
   assetCodeSchema,
