@@ -219,10 +219,71 @@ router.post('/webhooks/verify-test', asyncHandler(async (req, res, next) => {
  *       Operators can tune the bound via the
  *       `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION` environment variable; values
  *       must be positive integers. Invalid or unset values fall back to the
- *       default of 5.
+ *       default of 5. A per-destination override may also be supplied at
+ *       registration time via `maxConcurrency` (integer 1-100); it takes
+ *       precedence over the environment default for that destination.
+ *
+ *       Delivery ordering: deliveries for a single destination are attempted
+ *       in the order they were enqueued, but ordering is **not** guaranteed
+ *       end-to-end. Concurrent in-flight deliveries (up to the bound above),
+ *       retries, and deferred deliveries can cause later events to be
+ *       delivered before earlier ones. Consumers must treat deliveries as
+ *       at-least-once and de-duplicate using the event ID.
+ *
+ *       Retry/backoff: a delivery is considered successful on any 2xx
+ *       response. Non-2xx responses, timeouts, and network errors are retried
+ *       with exponential backoff up to the configured maximum attempts. Once
+ *       attempts are exhausted the delivery is moved to the dead-letter queue
+ *       (DLQ) and is no longer retried automatically; operators can inspect
+ *       and replay DLQ entries. A destination that keeps failing is marked
+ *       with `failing_since` (visible on GET /webhooks) until a delivery
+ *       succeeds again.
+ *
+ *       The response returns the signing secret exactly once. It is never
+ *       included in subsequent reads, logs, or error responses.
  *     responses:
- *       200:
- *         description: Success
+ *       201:
+ *         description: Webhook registered. The signing secret is returned once.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                   example: true
+ *                 webhook:
+ *                   type: object
+ *                   properties:
+ *                     id:
+ *                       type: string
+ *                       format: uuid
+ *                     username:
+ *                       type: string
+ *                     url:
+ *                       type: string
+ *                       format: uri
+ *                     events:
+ *                       type: array
+ *                       items:
+ *                         type: string
+ *                       example: ["payment.completed"]
+ *                     secret:
+ *                       type: string
+ *                       description: HMAC-SHA256 signing secret. Returned only in this response.
+ *                     max_concurrency:
+ *                       type: integer
+ *                       nullable: true
+ *                       description: Per-destination override, or null when the environment default applies.
+ *                     created_at:
+ *                       type: string
+ *                       format: date-time
+ *                 note:
+ *                   type: string
+ *       400:
+ *         description: Invalid input (URL, events, or maxConcurrency).
+ *       409:
+ *         description: A webhook with this URL is already registered for the user.
  */
 router.post('/webhooks', asyncHandler(async (req, res, next) => {
   try {
@@ -334,9 +395,52 @@ router.post('/webhooks', asyncHandler(async (req, res, next) => {
  *       Deliveries that exceed the bound are deferred (queued) rather than
  *       dropped, and are processed once a slot frees up. See the webhook
  *       worker documentation for retry/backoff and deferral semantics.
+ *
+ *       Ordering is not guaranteed: concurrent in-flight deliveries, retries,
+ *       and deferred deliveries may arrive out of enqueue order. Consumers
+ *       should de-duplicate by event ID and treat delivery as at-least-once.
+ *
+ *       `last_sent_at` is the timestamp of the most recent delivery attempt
+ *       for the destination. `failing_since` is set when a delivery fails and
+ *       cleared once a delivery succeeds; it is null for healthy destinations.
+ *       Signing secrets are never returned by this endpoint.
  *     responses:
  *       200:
  *         description: Success
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                   example: true
+ *                 webhooks:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       id:
+ *                         type: string
+ *                         format: uuid
+ *                       url:
+ *                         type: string
+ *                         format: uri
+ *                       events:
+ *                         type: array
+ *                         items:
+ *                           type: string
+ *                       created_at:
+ *                         type: string
+ *                         format: date-time
+ *                       last_sent_at:
+ *                         type: string
+ *                         format: date-time
+ *                         nullable: true
+ *                       failing_since:
+ *                         type: string
+ *                         format: date-time
+ *                         nullable: true
  */
 router.get('/webhooks', asyncHandler(async (req, res, next) => {
   try {
@@ -408,10 +512,26 @@ router.get('/webhooks', asyncHandler(async (req, res, next) => {
  *       deliveries already deferred due to the per-destination concurrency
  *       bound (`WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION`, default: 5) are
  *       discarded once the destination no longer exists; in-flight deliveries
- *       are allowed to finish.
+ *       are allowed to finish. Pending retries for the destination are not
+ *       attempted after deletion, and DLQ entries for the destination are
+ *       retained for operator inspection but are not replayed to a deleted
+ *       destination.
  *     responses:
  *       200:
  *         description: Success
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                   example: true
+ *                 deleted:
+ *                   type: boolean
+ *                   example: true
+ *       404:
+ *         description: Webhook not found for the authenticated user.
  */
 router.delete('/webhooks/:id', asyncHandler(async (req, res, next) => {
   try {
@@ -473,11 +593,28 @@ router.delete('/webhooks/:id', asyncHandler(async (req, res, next) => {
    *       provider event ID (X-Webhook-Event-Id header or payload eventId /
    *       event_id / id). Duplicate deliveries return the existing event
    *       reference with 200 and do not re-enqueue deliveries.
+   *
+   *       The signature is verified with HMAC-SHA256 over the payload using
+   *       the destination's secret before any persistence occurs; invalid or
+   *       missing signatures are rejected with 401/400 and never echoed back.
+   *       Provider event IDs must be 1-255 characters of [A-Za-z0-9._:-].
+   *
+   *       Accepted events are enqueued for fan-out to the user's registered
+   *       destinations. Fan-out inherits the per-destination concurrency
+   *       bound, deferral, retry/backoff, and DLQ semantics described on
+   *       POST /webhooks; ordering across destinations and across events is
+   *       not guaranteed.
    *     responses:
    *       200:
    *         description: Duplicate delivery (idempotent replay)
    *       201:
    *         description: Event accepted
+   *       400:
+   *         description: Missing/invalid secret, signature, or provider event ID.
+   *       401:
+   *         description: Signature verification failed.
+   *       409:
+   *         description: Duplicate event could not be resolved; retry the delivery.
    */
   router.post('/webhooks/ingest', asyncHandler(async (req, res, next) => {
     try {

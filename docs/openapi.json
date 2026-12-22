@@ -3,7 +3,7 @@
   "info": {
     "title": "Stellar Tags API",
     "version": "1.0.0",
-    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Asynchronous payment work (202 Accepted)\n\n- **Accepted, not completed**: endpoints that start asynchronous payment work return `202 Accepted` with a JSON body containing at least `id` and `status` (the initial status is `pending`). A `202` means the request was validated and durably accepted; it does not mean the payment work has completed.\n- **Polling**: the `Location` response header points to the status resource for the accepted work. Clients poll that URL (or subscribe to `/api/payments/events`) until the status reaches a terminal state (`succeeded`, `failed`, or `cancelled`).\n- **Idempotency**: retries of the same logical request with the same `X-Idempotency-Key` return the original `202` outcome with `X-Idempotent-Replay: true` and the same `id`; they never create duplicate work.\n- **Compatibility**: clients must treat `202` as accepted-and-pending rather than completed. Existing synchronous success responses (`200`/`201`) are unchanged; `202` is only returned for work that is processed asynchronously.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.\n\n## Webhook delivery concurrency\n\n- **Per-destination bound**: outbound webhook deliveries are bounded per destination (configured by `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION`, default 5). At most that many deliveries may be in flight to a single destination at once; other destinations are unaffected.\n- **Deferral**: when a destination is at its concurrency bound, additional deliveries are deferred rather than dropped. Deferred deliveries remain queued and are retried with backoff; they are not counted as failures and do not consume retry attempts until an attempt actually starts.\n- **Isolation**: a slow or failing destination cannot starve deliveries to other destinations. Deferral state is observable through the delivery record (`status: deferred`, `deferredAt`, `attempts`) and the `X-Webhook-Deferred` response header on synchronous test deliveries.\n- **Rollout**: the bound is enforced by the worker; existing queued deliveries are drained under the new bound without migration. Operators may raise or lower the bound via configuration without a schema change.\n\n## Email verification challenges\n\n- **Single-use**: each email verification challenge can be consumed exactly once. A successful verification atomically marks the challenge consumed; concurrent or repeated submissions of the same challenge are rejected.\n- **Replay safety**: replaying a consumed challenge returns `409 Conflict` with code `VERIFICATION_CHALLENGE_REUSED`; an expired challenge returns `410 Gone` with code `VERIFICATION_CHALLENGE_EXPIRED`. Neither response reveals whether the challenge belonged to another account.\n- **Rollout**: challenges issued before this change are treated as single-use from the moment the server is upgraded; clients must request a new challenge rather than re-submitting an old one.\n\n## Reporting query deadlines\n\n- **Deadline**: reporting queries (`/api/stats`, `/api/admin/stats`) run under a request deadline (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms). When the deadline is exceeded the query is cancelled and the request fails with `504 Gateway Timeout` and code `QUERY_TIMEOUT` (`retryable: true`).\n- **Isolation**: a timed-out reporting query never blocks payment writes or other requests; the reporting read model remains the source of truth and clients may retry or fall back to the last known watermark.\n\n## Rate limiting\n\n- **Structured state**: rate-limited responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers on every response, and a structured `429` body describing the limit, window, and retry delay. Clients should honor `Retry-After` and the `retryable` flag.\n- **Rollout**: headers are additive; clients that ignore them continue to work. The structured `429` body extends the standard error envelope with an optional `rateLimit` object.",
+    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Idempotency keys and safe payment retries\n\n- **Header**: state-changing payment and tag endpoints accept a client-generated `X-Idempotency-Key` header (8-255 characters). The key is scoped to the authenticated principal and the operation (method + path); the same key used by a different principal or against a different operation is treated as a new key.\n- **Replay**: retrying a request with the same key and an identical payload returns the original outcome (same status code and body) and sets `X-Idempotent-Replay: true`. No second side effect is performed. Replays are safe to issue after a timeout, a dropped connection, or a `5xx`/`429` response.\n- **Conflict**: reusing a key with a *different* payload is rejected with `409 Conflict` and code `IDEMPOTENCY_KEY_CONFLICT`; the original outcome is left untouched. Generate a fresh key per logical operation rather than mutating the payload under an existing key.\n- **In-flight**: a retry that arrives while the original request is still processing is rejected with `409 Conflict` and code `IDEMPOTENCY_REQUEST_IN_PROGRESS` (`retryable: true`); retry with backoff using the same key.\n- **Expiry**: keys are retained for `IDEMPOTENCY_KEY_TTL_HOURS` (default 24 hours) after the original outcome is recorded. After expiry the key may be reused and is treated as new.\n- **Retry guidance**: only retry when `error.retryable` is `true` (or on network failure). Always reuse the same `X-Idempotency-Key` for retries of the same logical operation, and never reuse a key for a different payload.\n- **Environment**: the TTL and retention store are configured per environment; the header and replay/conflict semantics are identical in local development and production.\n\n## Cursor pagination lifecycle and recovery\n\n- **Opaque cursors**: list endpoints that return `nextCursor` (for example `/api/activity`) use opaque, server-issued cursors. Clients must treat cursors as opaque strings and must not parse or construct them.\n- **Lifecycle**: pass the previous response's `nextCursor` as the `cursor` query parameter to fetch the next page. `hasMore: false` (or an absent `nextCursor`) marks the end of the result set. Cursors are stable for the lifetime of the underlying snapshot and are not invalidated by unrelated writes.\n- **Invalid or expired cursor**: a malformed, tampered, or expired cursor is rejected with `400 INVALID_INPUT` and code `INVALID_CURSOR`. Recovery is to restart pagination from the first page (omit `cursor`) and re-read forward; clients must not retry the same invalid cursor.\n- **Boundary**: `limit` is clamped to the documented maximum; a cursor pointing past the end of the result set returns an empty `data` array with `hasMore: false` rather than an error.\n- **Environment**: cursor signing/expiry is configured per environment (`CURSOR_TTL_MINUTES`); a cursor issued by one environment is not valid in another.\n\n## Webhook delivery ordering and retry semantics\n\n- **Ordering**: deliveries to a single destination are attempted in the order the events were enqueued. Ordering is best-effort across retries: a failed delivery is retried with backoff and may be delivered after a later event for the same destination. Consumers must therefore be idempotent and must not assume strict global ordering; use the event's `providerEventId` (or `id`) to de-duplicate.\n- **Retry policy**: failed deliveries (non-2xx response, timeout, or connection error) are retried with exponential backoff up to `WEBHOOK_MAX_ATTEMPTS` (default 8). `2xx` responses are treated as success and stop retries. Retries honor the per-destination concurrency bound and are deferred (not dropped) when the destination is at its bound.\n- **Dead-letter queue**: once the maximum number of attempts is exhausted, the delivery is moved to the dead-letter queue (`status: dead_letter`) and is no longer retried automatically. Operators can inspect dead-lettered deliveries and replay them explicitly; replaying re-enqueues the delivery with a fresh attempt budget.\n- **Diagnostics**: delivery records expose `status`, `attempts`, `lastAttemptAt`, `nextAttemptAt`, and a safe `lastError` summary. Signing material, destination secrets, and full payloads are never included in delivery diagnostics or error responses.\n- **Environment**: attempt limits, backoff base, and DLQ retention are configured per environment (`WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BACKOFF_BASE_MS`, `WEBHOOK_DLQ_RETENTION_DAYS`); the ordering and retry contract is the same in every environment.\n\n## Administrative permission matrix\n\nAdministrative endpoints require a bearer token whose principal holds the listed permission. Missing or invalid credentials yield `401 Unauthorized`; an authenticated principal without the required permission yields `403 Forbidden` with code `INSUFFICIENT_PERMISSION`. Permissions are not implicitly nested: `admin:configure` does not grant `admin:read` or `admin:operate` unless the role policy states so.\n\n| Endpoint | Method | Required permission | Step-up |\n| --- | --- | --- | --- |\n| `/api/admin/stats` | GET | `admin:read` | no |\n| `/api/admin/stats/refresh` | GET | `admin:read` | no |\n| `/api/admin/stats/refresh` | POST | `admin:operate` | no |\n| `/api/admin/export/jobs` | POST | `admin:operate` | no |\n| `/api/admin/export/jobs/{id}` | GET | `admin:read` (owner only) | no |\n| `/api/admin/export/jobs/{id}/cancel` | POST | `admin:operate` (owner only) | no |\n| `/api/admin/export/jobs/{id}/download` | GET | `admin:read` (owner only) | no |\n| `/api/admin/api-keys/{id}/rate-limit-policy` | GET | `admin:read` | no |\n| `/api/admin/api-keys/{id}/rate-limit-policy` | PUT | `admin:configure` | no |\n| `/api/admin/api-keys/{id}/rate-limit-policy` | DELETE | `admin:configure` | no |\n| `/api/admin/api-keys/{id}/rotate` | POST | `admin:configure` | yes |\n| `/api/admin/api-keys/{id}/revoke` | POST | `admin:configure` | no |\n| `/api/admin/step-up/challenges` | POST | `admin:operate` | no |\n| `/api/admin/step-up/challenges/{challengeId}/confirm` | POST | `admin:operate` | no |\n| `/api/admin/contracts/{contractId}/upgrade` | POST | `admin:configure` | yes |\n\nExample denial response (`403 Forbidden`) for a caller holding only `admin:read` attempting `POST /api/admin/stats/refresh`:\n\n```json\n{\n  \"success\": false,\n  \"error\": {\n    \"code\": \"INSUFFICIENT_PERMISSION\",\n    \"message\": \"The authenticated principal lacks the required permission for this operation.\",\n    \"retryable\": false\n  },\n  \"correlation_id\": \"c0ffee00-0000-4000-8000-000000000000\"\n}\n```\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.\n\n## Webhook delivery concurrency\n\n- **Per-destination bound**: outbound webhook deliveries are bounded per destination (configured by `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION`, default 5). At most that many deliveries may be in flight to a single destination at once; other destinations are unaffected.\n- **Deferral**: when a destination is at its concurrency bound, additional deliveries are deferred rather than dropped. Deferred deliveries remain queued and are retried with backoff; they are not counted as failures and do not consume retry attempts until an attempt actually starts.\n- **Isolation**: a slow or failing destination cannot starve deliveries to other destinations. Deferral state is observable through the delivery record (`status: deferred`, `deferredAt`, `attempts`) and the `X-Webhook-Deferred` response header on synchronous test deliveries.\n- **Rollout**: the bound is enforced by the worker; existing queued deliveries are drained under the new bound without migration. Operators may raise or lower the bound via configuration without a schema change.\n\n## Email verification challenges\n\n- **Single-use**: each email verification challenge can be consumed exactly once. A successful verification atomically marks the challenge consumed; concurrent or repeated submissions of the same challenge are rejected.\n- **Replay safety**: replaying a consumed challenge returns `409 Conflict` with code `VERIFICATION_CHALLENGE_REUSED`; an expired challenge returns `410 Gone` with code `VERIFICATION_CHALLENGE_EXPIRED`. Neither response reveals whether the challenge belonged to another account.\n- **Rollout**: challenges issued before this change are treated as single-use from the moment the server is upgraded; clients must request a new challenge rather than re-submitting an old one.\n\n## Reporting query deadlines\n\n- **Deadline**: reporting queries (`/api/stats`, `/api/admin/stats`) run under a request deadline (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms). When the deadline is exceeded the query is cancelled and the request fails with `504 Gateway Timeout` and code `QUERY_TIMEOUT` (`retryable: true`).\n- **Isolation**: a timed-out reporting query never blocks payment writes or other requests; the reporting read model remains the source of truth and clients may retry or fall back to the last known watermark.\n\n## Rate limiting\n\n- **Structured state**: rate-limited responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers on every response, and a structured `429` body describing the limit, window, and retry delay. Clients should honor `Retry-After` and the `retryable` flag.\n- **Rollout**: headers are additive; clients that ignore them continue to work. The structured `429` body extends the standard error envelope with an optional `rateLimit` object.",
     "license": {
       "name": "MIT"
     }
@@ -249,7 +249,7 @@
         "tags": ["Tags"],
         "summary": "Create a tag",
         "operationId": "createTag",
-        "description": "Registers a new tag (username). If the name was soft-deleted and its reservation window has not expired, registration is rejected with `409 Conflict`. Once the window expires the name is reusable. Supports idempotent submission via `X-Idempotency-Key`; replays return the original outcome with `X-Idempotent-Replay: true`.",
+        "description": "Registers a new tag (username). If the name was soft-deleted and its reservation window has not expired, registration is rejected with `409 Conflict`. Once the window expires the name is reusable. Supports idempotent submission via `X-Idempotency-Key`: retrying with the same key and identical payload returns the original outcome with `X-Idempotent-Replay: true`; reusing the key with a different payload is rejected with `409 Conflict` (`IDEMPOTENCY_KEY_CONFLICT`); a retry while the original request is still in flight is rejected with `409 Conflict` (`IDEMPOTENCY_REQUEST_IN_PROGRESS`, `retryable: true`).",
         "parameters": [
           { "$ref": "#/components/parameters/IdempotencyKeyParam" }
         ],
@@ -257,13 +257,17 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/TagInput" }
+              "schema": { "$ref": "#/components/schemas/TagInput" },
+              "example": { "username": "alice", "address": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" }
             }
           }
         },
         "responses": {
           "201": {
             "description": "Tag created",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Tag" }
@@ -350,7 +354,7 @@
         "tags": ["Tags"],
         "summary": "Update a tag",
         "operationId": "updateTag",
-        "description": "Supports idempotent submission via `X-Idempotency-Key`; replays return the original outcome with `X-Idempotent-Replay: true`.",
+        "description": "Supports idempotent submission via `X-Idempotency-Key`: retrying with the same key and identical payload returns the original outcome with `X-Idempotent-Replay: true`; reusing the key with a different payload is rejected with `409 Conflict` (`IDEMPOTENCY_KEY_CONFLICT`); a retry while the original request is still in flight is rejected with `409 Conflict` (`IDEMPOTENCY_REQUEST_IN_PROGRESS`, `retryable: true`).",
         "parameters": [
           { "$ref": "#/components/parameters/IdempotencyKeyParam" }
         ],
@@ -358,13 +362,17 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/TagInput" }
+              "schema": { "$ref": "#/components/schemas/TagInput" },
+              "example": { "username": "alice", "address": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" }
             }
           }
         },
         "responses": {
           "200": {
             "description": "Updated tag",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Tag" }
@@ -374,19 +382,25 @@
           "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
         }
       },
       "delete": {
         "tags": ["Tags"],
         "summary": "Soft-delete a tag",
         "operationId": "deleteTag",
-        "description": "Soft-deletes the tag and starts the reservation window (`SOFT_DELETE_RESERVATION_DAYS`, default 30 days) during which the name cannot be reused. The transition is transactional; concurrent deletes/restores/registrations cannot create multiple owners. Supports idempotent submission via `X-Idempotency-Key`; replays return the original outcome with `X-Idempotent-Replay: true`.",
+        "description": "Soft-deletes the tag and starts the reservation window (`SOFT_DELETE_RESERVATION_DAYS`, default 30 days) during which the name cannot be reused. The transition is transactional; concurrent deletes/restores/registrations cannot create multiple owners. Supports idempotent submission via `X-Idempotency-Key`: retrying with the same key returns the original outcome with `X-Idempotent-Replay: true`; reusing the key with a different payload is rejected with `409 Conflict` (`IDEMPOTENCY_KEY_CONFLICT`).",
         "parameters": [
           { "$ref": "#/components/parameters/IdempotencyKeyParam" }
         ],
         "responses": {
-          "204": { "description": "Tag soft-deleted" },
+          "204": {
+            "description": "Tag soft-deleted",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+            }
+          },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
@@ -402,7 +416,7 @@
         "tags": ["Tags"],
         "summary": "Restore a soft-deleted tag",
         "operationId": "restoreTag",
-        "description": "Restores a soft-deleted tag within its reservation window. Requires the original owner's authenticated identity and the `deletedAt` value observed at deletion time as restoration proof. Fails with `409 Conflict` on stale/already-restored state and `410 Gone` after the reservation window expires. Supports idempotent submission via `X-Idempotency-Key`; replays return the original outcome with `X-Idempotent-Replay: true`.",
+        "description": "Restores a soft-deleted tag within its reservation window. Requires the original owner's authenticated identity and the `deletedAt` value observed at deletion time as restoration proof. Fails with `409 Conflict` on stale/already-restored state and `410 Gone` after the reservation window expires. Supports idempotent submission via `X-Idempotency-Key`: retrying with the same key and identical payload returns the original outcome with `X-Idempotent-Replay: true`; reusing the key with a different payload is rejected with `409 Conflict` (`IDEMPOTENCY_KEY_CONFLICT`).",
         "security": [{ "bearerAuth": [] }],
         "parameters": [
           { "$ref": "#/components/parameters/IdempotencyKeyParam" }
@@ -411,13 +425,17 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/RestoreTagInput" }
+              "schema": { "$ref": "#/components/schemas/RestoreTagInput" },
+              "example": { "deletedAt": "2024-01-01T00:00:00.000Z" }
             }
           }
         },
         "responses": {
           "200": {
             "description": "Tag restored",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Tag" }
@@ -556,6 +574,7 @@
       "get": {
         "tags": ["Activity"],
         "summary": "List activity feed entries",
+        "description": "Cursor-paginated activity feed. Pass the previous response's `nextCursor` as `cursor` to fetch the next page; `hasMore: false` (or an absent `nextCursor`) marks the end of the result set. Cursors are opaque and must not be parsed or constructed by clients. A malformed, tampered, or expired cursor is rejected with `400 INVALID_INPUT` and code `INVALID_CURSOR`; recover by restarting from the first page (omit `cursor`) and re-reading forward. A cursor pointing past the end of the result set returns an empty `data` array with `hasMore: false` rather than an error. Cursor expiry is configured per environment (`CURSOR_TTL_MINUTES`); a cursor issued by one environment is not valid in another.",
         "operationId": "listActivity",
         "parameters": [
           { "$ref": "#/components/parameters/CursorParam" },
@@ -597,7 +616,7 @@
       "get": {
         "tags": ["Admin"],
         "summary": "Get admin statistics",
-        "description": "Requires the `admin:read` permission. Runs under the same reporting query deadline as `/api/stats` (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms); exceeding it yields `504 Gateway Timeout` with code `QUERY_TIMEOUT` (`retryable: true`).",
+        "description": "Requires the `admin:read` permission. Runs under the same reporting query deadline as `/api/stats` (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms); exceeding it yields `504 Gateway Timeout` with code `QUERY_TIMEOUT` (`retryable: true`). A caller without `admin:read` receives `403 Forbidden` with code `INSUFFICIENT_PERMISSION`.",
         "operationId": "getAdminStats",
         "security": [{ "bearerAuth": [] }],
         "x-required-permission": "admin:read",
@@ -620,14 +639,16 @@
       "post": {
         "tags": ["Admin"],
         "summary": "Create a background export job",
-        "description": "Creates a durable, cancellable background job that streams a large administrative export to artifact storage. The job is owned by the authenticated caller; only the owner may read, cancel, or download it. Returns `202 Accepted` with the job id and initial status.",
+        "description": "Creates a durable, cancellable background job that streams a large administrative export to artifact storage. The job is owned by the authenticated caller; only the owner may read, cancel, or download it. Returns `202 Accepted` with the job id and initial status. Requires the `admin:operate` permission; a caller without it receives `403 Forbidden` with code `INSUFFICIENT_PERMISSION`.",
         "operationId": "createExportJob",
         "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:operate",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ExportJobInput" }
+              "schema": { "$ref": "#/components/schemas/ExportJobInput" },
+              "example": { "format": "csv", "resource": "tags" }
             }
           }
         },
@@ -654,9 +675,10 @@
       "get": {
         "tags": ["Admin"],
         "summary": "Get export job status and progress",
-        "description": "Returns the current status and progress of an export job. Only the job owner may read it; other authenticated callers receive `403 Forbidden`.",
+        "description": "Returns the current status and progress of an export job. Only the job owner may read it; other authenticated callers receive `403 Forbidden`. Requires the `admin:read` permission.",
         "operationId": "getExportJob",
         "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:read",
         "responses": {
           "200": {
             "description": "Current export job status and progress",
@@ -679,9 +701,10 @@
       "post": {
         "tags": ["Admin"],
         "summary": "Cancel an export job",
-        "description": "Requests cancellation of a queued or running export job. Cancellation is cooperative: the worker stops streaming and the job transitions to `cancelled`. Cancelling an already terminal job is idempotent and returns its current state. Only the job owner may cancel it.",
+        "description": "Requests cancellation of a queued or running export job. Cancellation is cooperative: the worker stops streaming and the job transitions to `cancelled`. Cancelling an already terminal job is idempotent and returns its current state. Only the job owner may cancel it. Requires the `admin:operate` permission.",
         "operationId": "cancelExportJob",
         "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:operate",
         "responses": {
           "200": {
             "description": "Export job cancellation acknowledged; current job state returned",
@@ -705,9 +728,10 @@
       "get": {
         "tags": ["Admin"],
         "summary": "Download a completed export artifact",
-        "description": "Streams the completed export artifact from artifact storage. The response is `text/csv` or `application/x-ndjson` depending on the requested format. Only the job owner may download it. Returns `409 Conflict` if the job has not completed, and `410 Gone` once the artifact has expired.",
+        "description": "Streams the completed export artifact from artifact storage. The response is `text/csv` or `application/x-ndjson` depending on the requested format. Only the job owner may download it. Returns `409 Conflict` if the job has not completed, and `410 Gone` once the artifact has expired. Requires the `admin:read` permission.",
         "operationId": "downloadExportJob",
         "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:read",
         "responses": {
           "200": {
             "description": "Export artifact stream",
@@ -738,7 +762,7 @@
       "post": {
         "tags": ["Webhooks"],
         "summary": "Ingest a provider webhook event",
-        "description": "Ingests a webhook event delivered by a payment provider. Ingestion is idempotent by provider event ID: the provider event ID is taken from the `providerEventId` body field, or from the `X-Webhook-Event-Id` header when the body field is absent. Re-delivering an event with an already-ingested provider event ID does not create a second event or re-trigger processing; the server responds `200 OK` with the original ingestion record and sets `X-Idempotent-Replay: true`. A first-time ingestion responds `202 Accepted`. Reusing a provider event ID with a different payload digest is rejected with `409 Conflict`. The request signature is verified before any state is read or written; signature material is never echoed in responses or diagnostics. The server honors an incoming W3C `traceparent`/`tracestate` header pair and propagates the resulting trace context to downstream processing; the response carries the `traceparent` header for the accepted event.",
+        "description": "Ingests a webhook event delivered by a payment provider. Ingestion is idempotent by provider event ID: the provider event ID is taken from the `providerEventId` body field, or from the `X-Webhook-Event-Id` header when the body field is absent. Re-delivering an event with an already-ingested provider event ID does not create a second event or re-trigger processing; the server responds `200 OK` with the original ingestion record and sets `X-Idempotent-Replay: true`. A first-time ingestion responds `202 Accepted`. Reusing a provider event ID with a different payload digest is rejected with `409 Conflict`. The request signature is verified before any state is read or written; signature material is never echoed in responses or diagnostics. The server honors an incoming W3C `traceparent`/`tracestate` header pair and propagates the resulting trace context to downstream processing; the response carries the `traceparent` header for the accepted event.\n\nOutbound deliveries to a destination are attempted in enqueue order, but ordering is best-effort across retries: a failed delivery is retried with exponential backoff (up to `WEBHOOK_MAX_ATTEMPTS`, default 8) and may arrive after a later event for the same destination, so consumers must de-duplicate by provider event ID. Deliveries that exhaust their attempts move to the dead-letter queue (`status: dead_letter`) and are not retried automatically; operators may replay them explicitly with a fresh attempt budget. Delivery diagnostics expose `status`, `attempts`, `lastAttemptAt`, `nextAttemptAt`, and a safe `lastError` summary, never signing material, destination secrets, or full payloads.",
         "operationId": "ingestWebhookEvent",
         "parameters": [
           {
@@ -906,7 +930,7 @@
       "post": {
         "tags": ["Admin"],
         "summary": "Trigger a reporting read model refresh",
-        "description": "Enqueues an asynchronous refresh of the reporting read model. The refresh runs decoupled from the payment write path and records the source watermark on completion. Returns the current refresh status. Requires the `admin:operate` permission.",
+        "description": "Enqueues an asynchronous refresh of the reporting read model. The refresh runs decoupled from the payment write path and records the source watermark on completion. Returns the current refresh status. Requires the `admin:operate` permission; a caller holding only `admin:read` receives `403 Forbidden` with code `INSUFFICIENT_PERMISSION`.",
         "operationId": "refreshStats",
         "security": [{ "bearerAuth": [] }],
         "x-required-permission": "admin:operate",
@@ -1034,7 +1058,7 @@
       "post": {
         "tags": ["Admin"],
         "summary": "Rotate an API key with a bounded overlap window",
-        "description": "Issues a successor API key and schedules revocation of the predecessor at the end of a bounded overlap window (default 24 hours, capped by `API_KEY_ROTATION_MAX_OVERLAP_HOURS`). Both keys are accepted during the overlap; the predecessor is revoked immediately at the end of the window. The response contains the raw successor key material exactly once; subsequent reads of the key return only redacted metadata. Rotation is transactional and idempotent per predecessor: concurrent rotation attempts yield a single successor and losers receive `409 Conflict`. Requires the `admin:configure` permission and a confirmed step-up challenge bound to this action and payload hash.",
+        "description": "Issues a successor API key and schedules revocation of the predecessor at the end of a bounded overlap window (default 24 hours, capped by `API_KEY_ROTATION_MAX_OVERLAP_HOURS`). Both keys are accepted during the overlap; the predecessor is revoked immediately at the end of the window. The response contains the raw successor key material exactly once; subsequent reads of the key return only redacted metadata. Rotation is transactional and idempotent per predecessor: concurrent rotation attempts yield a single successor and losers receive `409 Conflict`. Requires the `admin:configure` permission and a confirmed step-up challenge bound to this action and payload hash; a caller without `admin:configure` receives `403 Forbidden` with code `INSUFFICIENT_PERMISSION`.",
         "operationId": "rotateApiKey",
         "security": [{ "bearerAuth": [] }],
         "x-required-permission": "admin:configure",
@@ -1043,7 +1067,8 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/RotateApiKeyInput" }
+              "schema": { "$ref": "#/components/schemas/RotateApiKeyInput" },
+              "example": { "overlapHours": 24, "stepUpToken": "step-up-token-placeholder" }
             }
           }
         },
@@ -1177,7 +1202,7 @@
       "post": {
         "tags": ["Admin"],
         "summary": "Upgrade a contract to a new WASM hash",
-        "description": "High-impact configuration change. Requires the `admin:configure` permission and a confirmed, single-use step-up challenge bound to the `contract.upgrade` action and the SHA-256 hash of the canonical request payload. Missing step-up yields `428 Precondition Required`; expired challenges yield `410 Gone`; reused challenges yield `409 Conflict`; mismatched action or payload hash yields `422 Unprocessable Entity`. Every attempt, successful or not, is recorded in the audit log with the actor, action, payload hash, and challenge id.",
+        "description": "High-impact configuration change. Requires the `admin:configure` permission and a confirmed, single-use step-up challenge bound to the `contract.upgrade` action and the SHA-256 hash of the canonical request payload. A caller without `admin:configure` receives `403 Forbidden` with code `INSUFFICIENT_PERMISSION`. Missing step-up yields `428 Precondition Required`; expired challenges yield `410 Gone`; reused challenges yield `409 Conflict`; mismatched action or payload hash yields `422 Unprocessable Entity`. Every attempt, successful or not, is recorded in the audit log with the actor, action, payload hash, and challenge id.",
         "operationId": "upgradeContract",
         "security": [{ "bearerAuth": [] }],
         "x-required-permission": "admin:configure",
@@ -1186,7 +1211,8 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/ContractUpgradeInput" }
+              "schema": { "$ref": "#/components/schemas/ContractUpgradeInput" },
+              "example": { "wasmHash": "0000000000000000000000000000000000000000000000000000000000000000", "stepUpToken": "step-up-token-placeholder" }
             }
           }
         },
@@ -1272,7 +1298,7 @@
       "CursorParam": {
         "name": "cursor",
         "in": "query",
-        "description": "Opaque cursor for pagination",
+        "description": "Opaque, server-issued cursor for pagination. Pass the previous response's `nextCursor` value. Clients must not parse or construct cursors. A malformed, tampered, or expired cursor is rejected with `400 INVALID_INPUT` and code `INVALID_CURSOR`; recover by omitting `cursor` to restart from the first page. Cursor expiry is configured per environment (`CURSOR_TTL_MINUTES`).",
         "schema": { "type": "string" }
       },
       "TagIdParam": {

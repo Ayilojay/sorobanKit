@@ -37,6 +37,32 @@ const ROLES = Object.freeze({
 /**
  * Role -> permission mapping. Permissions are additive: a higher role
  * inherits everything granted to lower roles.
+ *
+ * This object is the single source of truth for the administrative
+ * permission matrix. The published matrix in
+ * `docs/admin-permission-matrix.md` is generated from / kept in sync with
+ * this mapping; do not duplicate role grants elsewhere.
+ *
+ * Effective capability matrix (permission -> roles granted):
+ *
+ *   permission                  | viewer | operator | admin | super_admin
+ *   ----------------------------+--------+----------+-------+------------
+ *   admin:read                  |   yes  |   yes    |  yes  |    yes
+ *   admin:read:metrics          |   yes  |   yes    |  yes  |    yes
+ *   admin:read:audit            |   no   |   yes    |  yes  |    yes
+ *   admin:operate               |   no   |   yes    |  yes  |    yes
+ *   admin:operate:replay        |   no   |   yes    |  yes  |    yes
+ *   admin:operate:retry         |   no   |   yes    |  yes  |    yes
+ *   admin:operate:pause         |   no   |   yes    |  yes  |    yes
+ *   admin:configure             |   no   |   no     |  yes  |    yes
+ *   admin:configure:keys        |   no   |   no     |  yes  |    yes
+ *   admin:configure:policy      |   no   |   no     |  yes  |    yes
+ *   admin:configure:webhooks    |   no   |   no     |  yes  |    yes
+ *
+ * Note: `super_admin` currently has the same grants as `admin`; the role
+ * exists as a distinct identity for future escalation-only capabilities.
+ * Unauthenticated callers and unknown roles resolve to no permissions and
+ * are denied with 403 FORBIDDEN.
  */
 const ROLE_PERMISSIONS = Object.freeze({
   [ROLES.VIEWER]: Object.freeze([
@@ -145,12 +171,29 @@ function permissionsForRole(role) {
   return granted ? granted.slice() : [];
 }
 
-function forbidden(res, permission, role) {
-  const body = {
+/**
+ * Build the 403 FORBIDDEN response body.
+ *
+ * The body is intentionally minimal: it names the required permission and
+ * the caller's resolved role (or null when unauthenticated) so operators
+ * can diagnose access issues, but never echoes credentials, API keys,
+ * tokens, or other request material.
+ *
+ * @param {string} permission the permission that was required
+ * @param {string|null} role the caller's resolved role, if any
+ * @returns {object}
+ */
+function forbiddenBody(permission, role) {
+  return {
     error: 'FORBIDDEN',
     message: 'Insufficient permissions for this operation',
     requiredPermission: permission,
+    role: role || null,
   };
+}
+
+function forbidden(res, permission, role) {
+  const body = forbiddenBody(permission, role);
   if (res && typeof res.status === 'function') {
     return res.status(403).json(body);
   }
@@ -262,6 +305,26 @@ function requireAnyPermission(permissions) {
   };
 }
 
+/**
+ * Build a serializable snapshot of the permission matrix for documentation
+ * and diagnostics. Derived directly from ROLE_PERMISSIONS so it can never
+ * drift from the enforced policy.
+ *
+ * @returns {{permissions: string[], roles: string[], matrix: Object<string, Object<string, boolean>>}}
+ */
+function getPermissionMatrix() {
+  const permissions = Object.values(PERMISSIONS);
+  const roles = Object.values(ROLES);
+  const matrix = {};
+  for (const role of roles) {
+    matrix[role] = {};
+    for (const permission of permissions) {
+      matrix[role][permission] = roleHasPermission(role, permission);
+    }
+  }
+  return { permissions, roles, matrix };
+}
+
 module.exports = {
   PERMISSIONS,
   ROLES,
@@ -270,6 +333,8 @@ module.exports = {
   resolveRole,
   roleHasPermission,
   permissionsForRole,
+  getPermissionMatrix,
+  forbiddenBody,
   requirePermission,
   requireAllPermissions,
   requireAnyPermission,

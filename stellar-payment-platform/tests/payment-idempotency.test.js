@@ -168,6 +168,101 @@ describe('payment intent creation idempotency', () => {
     expect(second.headers['x-idempotent-replay']).toBeUndefined();
     expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(2);
   });
+
+  test('first request succeeds without the replay header and retry replays the stored response', async () => {
+    const app = buildApp();
+    const payload = [{ ...baseIntent }];
+
+    const first = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'contract-key-1')
+      .send(payload);
+
+    expect(first.status).toBe(201);
+    expect(first.headers['x-idempotent-replay']).toBeUndefined();
+    expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(1);
+
+    const retry = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'contract-key-1')
+      .send(payload);
+
+    expect(retry.status).toBe(201);
+    expect(retry.headers['x-idempotent-replay']).toBe('true');
+    expect(retry.body).toEqual(first.body);
+    expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(1);
+  });
+
+  test('reusing a key with a different payload returns 409 without re-running the command', async () => {
+    const app = buildApp();
+
+    const first = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'contract-key-conflict')
+      .send([{ ...baseIntent, amount: '25.00' }]);
+    expect(first.status).toBe(201);
+
+    const conflict = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'contract-key-conflict')
+      .send([{ ...baseIntent, amount: '99.00' }]);
+
+    expect(conflict.status).toBe(409);
+    expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(conflict.body)).not.toMatch(/GSOURCE|GDESTINATION|order-123/);
+  });
+
+  test('rejects missing, malformed, and overlong idempotency keys with 400', async () => {
+    const app = buildApp();
+    const payload = [{ ...baseIntent }];
+
+    const missing = await request(app).post('/payments/bulk').send(payload);
+    expect(missing.status).toBe(400);
+    expect(mockPaymentIntentCreate).not.toHaveBeenCalled();
+
+    const malformed = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'bad key with spaces!')
+      .send(payload);
+    expect(malformed.status).toBe(400);
+    expect(mockPaymentIntentCreate).not.toHaveBeenCalled();
+
+    const overlong = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'k'.repeat(256))
+      .send(payload);
+    expect(overlong.status).toBe(400);
+    expect(mockPaymentIntentCreate).not.toHaveBeenCalled();
+
+    [missing, malformed, overlong].forEach((res) => {
+      expect(JSON.stringify(res.body)).not.toMatch(/GSOURCE|GDESTINATION|order-123/);
+    });
+  });
+
+  test('transaction failure rolls back the idempotency record so a retry can succeed', async () => {
+    const app = buildApp();
+    const payload = [{ ...baseIntent }];
+
+    mockTransaction.mockImplementationOnce(() => Promise.reject(new Error('db failure')));
+
+    const failed = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'contract-key-rollback')
+      .send(payload);
+
+    expect(failed.status).toBe(500);
+    expect(idempotencyStore.has('contract-key-rollback')).toBe(false);
+    expect(JSON.stringify(failed.body)).not.toMatch(/db failure|GSOURCE|GDESTINATION/);
+
+    const retry = await request(app)
+      .post('/payments/bulk')
+      .set(IDEMPOTENCY_HEADER, 'contract-key-rollback')
+      .send(payload);
+
+    expect(retry.status).toBe(201);
+    expect(retry.headers['x-idempotent-replay']).toBeUndefined();
+    expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('bulk payment intent creation atomicity', () => {
@@ -272,6 +367,25 @@ describe('bulk payment intent creation atomicity', () => {
     expect(second.status).toBe(201);
     expect(mockTransaction).toHaveBeenCalledTimes(1);
     expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(1);
+  });
+
+  test('concurrent duplicate requests converge on a single business write and replay the original body', async () => {
+    const app = buildApp();
+    const payload = [{ ...baseIntent, external_id: 'order-converge' }];
+
+    const responses = await Promise.all([
+      request(app).post('/payments/bulk').set(IDEMPOTENCY_HEADER, 'bulk-converge-1').send(payload),
+      request(app).post('/payments/bulk').set(IDEMPOTENCY_HEADER, 'bulk-converge-1').send(payload),
+      request(app).post('/payments/bulk').set(IDEMPOTENCY_HEADER, 'bulk-converge-1').send(payload),
+    ]);
+
+    responses.forEach((res) => expect(res.status).toBe(201));
+    expect(mockPaymentIntentCreate).toHaveBeenCalledTimes(1);
+    expect(mockTransaction).toHaveBeenCalledTimes(1);
+
+    const replays = responses.filter((res) => res.headers['x-idempotent-replay'] === 'true');
+    expect(replays.length).toBe(2);
+    replays.forEach((res) => expect(res.body).toEqual(responses[0].body));
   });
 });
 

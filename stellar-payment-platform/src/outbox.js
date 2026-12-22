@@ -12,6 +12,31 @@
  *
  * A reconciliation helper reports stuck / failed events so operators can
  * inspect or replay them.
+ *
+ * Delivery ordering
+ * -----------------
+ * Ordering is best-effort and scoped per aggregate, not global:
+ *   - `claimBatch` orders due rows by `next_attempt_at ASC, id ASC`, so rows
+ *     that are due at the same instant are claimed in insertion order.
+ *   - A failed attempt pushes `next_attempt_at` into the future, which lets
+ *     later events for the same aggregate be claimed and delivered first.
+ *     Consumers MUST NOT assume that events for an aggregate arrive in
+ *     `version` order; they must tolerate gaps and out-of-order delivery and
+ *     use `(eventId, version)` for idempotency and de-duplication.
+ *   - Concurrent dispatchers are safe because claiming uses
+ *     `FOR UPDATE SKIP LOCKED`; a row is owned by exactly one dispatcher at a
+ *     time, but the relative order across dispatchers is not guaranteed.
+ *
+ * Retry semantics
+ * ---------------
+ *   - Attempts are 1-based and counted per event (`attempts` column).
+ *   - On failure the delay is `min(baseDelayMs * 2^(attempt-1), maxDelayMs)`
+ *     (see `computeBackoffDelay`), and the row returns to `pending` with
+ *     `next_attempt_at` set to now + delay.
+ *   - Once `attempts >= maxAttempts` the row is marked `failed` permanently
+ *     and is only retried via operator reconciliation/replay.
+ *   - `last_error` stores the error message only; payloads and trace context
+ *     are never written to logs or error columns.
  */
 
 const DEFAULT_MAX_ATTEMPTS = 5;
@@ -314,6 +339,11 @@ class OutboxDispatcher {
   /**
    * Claim a batch of due pending events using SELECT ... FOR UPDATE SKIP LOCKED
    * so concurrent dispatchers do not double-process rows.
+   *
+   * Rows are claimed in `next_attempt_at ASC, id ASC` order. This is a
+   * best-effort ordering hint only: a retried event is re-queued with a later
+   * `next_attempt_at` and may be overtaken by newer events for the same
+   * aggregate. Consumers must be idempotent on `(eventId, version)`.
    */
   async claimBatch(limit = this.batchSize) {
     const now = nowIso(this.clock);
@@ -338,9 +368,10 @@ class OutboxDispatcher {
    * Dispatch one event through the handler, applying bounded retries.
    * Returns { status, attempts }.
    *
-   * Idempotency: an event already in a terminal PROCESSED state is skipped
-   * without invoking the handler again, so re-claiming or replaying a
-   * processed row is a no-op.
+   * Retry policy: on handler failure the event is re-queued as `pending` with
+   * `next_attempt_at = now + computeBackoffDelay(attempts)`, until
+   * `attempts >= maxAttempts`, at which point it becomes `failed`. Only the
+   * error message is persisted/logged — never the payload or trace context.
    */
   async dispatchEvent(event) {
     if (event.status === OUTBOX_STATUS.PROCESSED) {
@@ -416,14 +447,13 @@ class OutboxDispatcher {
           WHERE id = $6`,
         [OUTBOX_STATUS.PENDING, attempts, message, nextAttemptAt, updatedAt, event.id],
       );
-      this.emitMetric(OUTBOX_METRICS.DISPATCH_RETRY, event.id, attempts);
-      this.log('warn', '[outbox] event attempt failed, retrying', {
-        eventId: event.id,
-        attempts,
-        maxAttempts: this.maxAttempts,
-        retryInMs: delay,
-        error: message,
-      });
+      if (this.logger && typeof this.logger.warn === 'function') {
+        this.logger.warn(
+          `[outbox] event ${event.id} attempt ${attempts} failed, retrying in ${delay}ms: ${message}`,
+        );
+      }
+      // Note: `message` is the handler's error message only; payloads and
+      // trace context are intentionally excluded from diagnostics.
       return { status: OUTBOX_STATUS.PENDING, attempts, error: message, retryInMs: delay };
     }
   }
@@ -464,6 +494,15 @@ class OutboxDispatcher {
 
 /**
  * Reconciliation report for stuck or failed outbox events.
+ *
+ * A row is "stuck" when it is still `pending` or `processing` and has not been
+ * updated for at least `stuckAfterMs`. Stuck rows are typically the result of a
+ * dispatcher crash between claim and completion; operators can reset them to
+ * `pending` (with `next_attempt_at = now`) to replay. `failed` rows have
+ * exhausted `maxAttempts` and require explicit replay.
+ *
+ * Returned rows include the stored payload; callers must treat the report as
+ * sensitive and avoid logging it verbatim.
  *
  * @param {object} params
  * @param {object} params.db

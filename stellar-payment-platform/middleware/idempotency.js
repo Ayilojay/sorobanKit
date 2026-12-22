@@ -6,28 +6,13 @@ const IDEMPOTENCY_HEADER = 'X-Idempotency-Key';
 const CACHE_EXPIRATION_SECONDS = 24 * 60 * 60; // 24 hours
 // Durable retention window for persisted idempotency records. Records older
 // than this are eligible for cleanup by `cleanupExpiredIdempotencyRecords`.
-// Override with IDEMPOTENCY_RECORD_RETENTION_SECONDS (positive integer seconds).
-const DEFAULT_RECORD_RETENTION_SECONDS = 24 * 60 * 60; // 24 hours
-const MAX_RECORD_RETENTION_SECONDS = 30 * 24 * 60 * 60; // 30 days
-const DEFAULT_CLEANUP_BATCH_SIZE = 500;
-const MAX_CLEANUP_BATCH_SIZE = 5000;
-
-const resolveRecordRetentionSeconds = (raw = process.env.IDEMPOTENCY_RECORD_RETENTION_SECONDS) => {
-  if (raw === undefined || raw === null || raw === '') {
-    return DEFAULT_RECORD_RETENTION_SECONDS;
-  }
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    logger.warn(
-      'Invalid IDEMPOTENCY_RECORD_RETENTION_SECONDS; falling back to default retention window'
-    );
-    return DEFAULT_RECORD_RETENTION_SECONDS;
-  }
-  return Math.min(parsed, MAX_RECORD_RETENTION_SECONDS);
-};
-
-const RECORD_RETENTION_SECONDS = resolveRecordRetentionSeconds();
-=======
+const RECORD_RETENTION_SECONDS = 24 * 60 * 60; // 24 hours
+// Maximum accepted length of a client-supplied idempotency key. Longer keys
+// are rejected with INVALID_INPUT rather than silently truncated.
+const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+// Header set on replayed responses so clients can distinguish a cached outcome
+// from a freshly executed command.
+const REPLAY_HEADER = 'X-Idempotent-Replay';
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -122,8 +107,13 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
 
     // 2. Validate the key (basic length check to prevent massive keys)
     const key = idempotencyKey.trim();
-    if (!key || key.length > 128) {
-      return next(new ApiError('INVALID_INPUT', 'Invalid or too long X-Idempotency-Key'));
+    if (!key || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+      return next(
+        new ApiError(
+          'INVALID_INPUT',
+          `Invalid or too long ${IDEMPOTENCY_HEADER} (must be 1-${MAX_IDEMPOTENCY_KEY_LENGTH} characters)`
+        )
+      );
     }
 
     // Include the method and path in the cache key so identical keys on
@@ -133,7 +123,7 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
     const fingerprint = computeRequestFingerprint(req);
 
     const replayFromCache = (cached) => {
-      res.setHeader('X-Idempotent-Replay', 'true');
+      res.setHeader(REPLAY_HEADER, 'true');
       return res.status(cached.status).json(cached.body);
     };
 
@@ -178,7 +168,7 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
             return next(
               new ApiError(
                 'CONFLICT',
-                'X-Idempotency-Key was reused with a different request payload'
+                `${IDEMPOTENCY_HEADER} was reused with a different request payload`
               )
             );
           }
@@ -190,7 +180,10 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
           }
           // Record exists but the original request is still in flight.
           return next(
-            new ApiError('CONFLICT', 'A request with this X-Idempotency-Key is already in progress')
+            new ApiError(
+              'CONFLICT',
+              `A request with this ${IDEMPOTENCY_HEADER} is already in progress`
+            )
           );
         }
       } catch (err) {
@@ -275,6 +268,9 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
 module.exports = {
   idempotencyMiddleware,
   IDEMPOTENCY_HEADER,
+  REPLAY_HEADER,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+  CACHE_EXPIRATION_SECONDS,
   computeRequestFingerprint,
   cleanupExpiredIdempotencyRecords,
   resolveRecordRetentionSeconds,
