@@ -21,6 +21,45 @@ export interface UsernameIdentity {
 }
 
 /**
+ * Asset identity used by selectors (issue #540):
+ *
+ * A ticker alone is not a unique asset identifier: the same ticker can be
+ * issued by different issuers, and the native asset has no issuer. Selectors
+ * for wallets, API data, and payment history must match on the full asset
+ * identity rather than on the ticker string alone.
+ *
+ * - `code` is the asset ticker (e.g. `XLM`, `USDC`).
+ * - `issuer` is the issuing account for non-native assets. It is `undefined`
+ *   for the native asset, which is distinguished by `native: true`.
+ * - `native` explicitly marks the network's native asset so it can never be
+ *   confused with an issued asset that happens to share the same code.
+ *
+ * This type is the single source of truth for asset identity; clients should
+ * derive selector keys from it (see `assetIdentityKey`) instead of comparing
+ * tickers directly.
+ */
+export interface AssetIdentity {
+  /** Asset ticker, e.g. `XLM` or `USDC`. */
+  code: string;
+  /** Issuing account for non-native assets; omitted for the native asset. */
+  issuer?: string;
+  /** True only for the network's native asset. */
+  native: boolean;
+}
+
+/**
+ * Stable, comparable key for an `AssetIdentity`. Selectors should key on this
+ * value rather than on `code` alone so that assets sharing a ticker but issued
+ * by different issuers (or the native asset) never collide.
+ */
+export function assetIdentityKey(asset: AssetIdentity): string {
+  if (asset.native) {
+    return `native:${asset.code}`;
+  }
+  return `${asset.code}:${asset.issuer ?? ''}`;
+}
+
+/**
  * Full destination context shown before signature (issue #557):
  *
  * Before a user signs a payment, clients must present the complete
@@ -42,8 +81,8 @@ export interface DestinationContext {
   recipient: UsernameIdentity;
   /** Amount to be authorized, as a decimal string to avoid precision loss. */
   amount: string;
-  /** Asset or currency identifier for the payment. */
-  asset: string;
+  /** Asset identity for the payment; selectors must match on identity, not ticker alone. */
+  asset: AssetIdentity;
   /** Recovery choices available to the user before signing. */
   recovery: RecoveryChoice[];
 }
@@ -60,6 +99,45 @@ export interface RecoveryChoice {
   label: string;
   /** Explanation of what selecting this choice does. */
   description: string;
+}
+
+/**
+ * Human-readable fee breakdown (issue #545):
+ *
+ * Payments can carry multiple fee components (e.g. network fee, service fee,
+ * or a fee waiver). Rather than showing a single opaque total, clients render
+ * each component as a labeled line item so users can understand how the total
+ * fee was calculated before signing.
+ *
+ * - `label` is user-facing copy describing the component (e.g. "Network fee").
+ * - `amount` is the component amount as a decimal string to avoid precision
+ *   loss, matching `DestinationContext.amount`.
+ * - `asset` is the asset or currency identifier for the component.
+ * - `note` is optional, user-safe explanatory copy (e.g. why a fee was waived).
+ *
+ * `FeeBreakdown.total` is the sum of the line items and is the single source
+ * of truth for the total fee; clients must not recompute or display a
+ * different total. When the breakdown is unavailable or invalid, clients must
+ * surface an actionable, user-safe message and must not request a signature.
+ */
+export interface FeeLineItem {
+  /** User-facing label describing the fee component. */
+  label: string;
+  /** Component amount as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset or currency identifier for the component. */
+  asset: string;
+  /** Optional, user-safe explanation for the component. */
+  note?: string;
+}
+
+export interface FeeBreakdown {
+  /** Individual fee components that make up the total. */
+  items: FeeLineItem[];
+  /** Total fee as a decimal string; sum of `items`. */
+  total: string;
+  /** Asset or currency identifier for the total. */
+  asset: string;
 }
 
 /**
@@ -108,4 +186,47 @@ export interface PaymentSummaryValidation {
   message?: string;
   /** Recovery choices relevant to the current validation state. */
   recovery: RecoveryChoice[];
+}
+
+/**
+ * Browser share action for payment receipts (issue #524):
+ *
+ * Payment receipts can be shared through the browser's Web Share API when
+ * available. The shared payload is derived from the receipt and must be
+ * scoped to the currently selected account and network so stale receipt data
+ * is never shared after an account or network change.
+ *
+ * - `title` and `text` are user-facing copy describing the receipt.
+ * - `url` is an optional link to the receipt; it must not embed credentials,
+ *   signing material, or private payloads.
+ * - `accountId` and `network` identify the scope the receipt belongs to so
+ *   clients can discard the payload if the selection changes before sharing.
+ *
+ * Sharing must never include credentials, signing material, private payloads,
+ * or sensitive account data. When the Web Share API is unavailable, clients
+ * should fall back to copying the same safe payload.
+ */
+export interface PaymentReceiptSharePayload {
+  /** User-facing title for the shared receipt. */
+  title: string;
+  /** User-facing text describing the receipt; must be free of sensitive data. */
+  text: string;
+  /** Optional link to the receipt; must not embed credentials or private payloads. */
+  url?: string;
+  /** Account the receipt belongs to; used to discard stale payloads. */
+  accountId: string;
+  /** Network the receipt belongs to; used to discard stale payloads. */
+  network: string;
+}
+
+/**
+ * Outcome of a browser share action for a payment receipt. `status`
+ * distinguishes a completed share from a user cancellation, an unsupported
+ * browser, or a failed share so clients can present actionable guidance.
+ */
+export interface PaymentReceiptShareResult {
+  /** Result status of the share action. */
+  status: 'shared' | 'cancelled' | 'unsupported' | 'error';
+  /** Actionable, user-safe message describing the outcome when not shared. */
+  message?: string;
 }

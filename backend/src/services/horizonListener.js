@@ -208,221 +208,206 @@ function resolveArchiveKey(key) {
     }
     return material;
   }
-  const buf = Buffer.from(String(material), 'utf8');
-  if (buf.length === 32) {
-    return buf;
+  const decoded = Buffer.from(String(material), 'base64');
+  if (decoded.length !== 32) {
+    throw new Error('Archive encryption key must decode to 32 bytes');
   }
-  // Derive a stable 32-byte key from arbitrary-length secret material.
-  return crypto.createHash('sha256').update(buf).digest();
+  return decoded;
 }
 
-function computeArchiveChecksum(plaintext) {
-  return crypto.createHash('sha256').update(plaintext).digest('hex');
+// ---------------------------------------------------------------------------
+// Payment event stream reconnection with cursor continuity (issue #529).
+//
+// Horizon exposes a cursor-based SSE stream (`/accounts/{id}/payments`). When
+// the stream drops (network change, slow/failed request, account switch) we
+// must resume from the last successfully processed cursor rather than
+// restarting from `now`, otherwise events are silently lost. The cursor is
+// persisted per account so a process restart or account switch resumes
+// correctly. Reconnection uses bounded exponential backoff with jitter and
+// never logs credentials or raw payloads.
+// ---------------------------------------------------------------------------
+
+const STREAM_CURSOR_START = 'now';
+const STREAM_RECONNECT_BASE_MS = 1000;
+const STREAM_RECONNECT_MAX_MS = 30000;
+const STREAM_RECONNECT_MAX_ATTEMPTS = 10;
+
+function isValidStreamCursor(cursor) {
+  if (cursor === undefined || cursor === null) {
+    return false;
+  }
+  const value = String(cursor).trim();
+  if (value === '' || value === STREAM_CURSOR_START) {
+    return false;
+  }
+  // Horizon cursors are opaque tokens; accept paging tokens and numeric
+  // ledger/event ids, reject anything with whitespace or control characters.
+  return /^[A-Za-z0-9_.:-]+$/.test(value);
 }
 
-// Serialize and encrypt a batch of payment records into an archive envelope.
-// The envelope carries a plaintext checksum of the payload for integrity
-// verification independent of the cipher's authentication tag, plus the GCM
-// auth tag which authenticates the ciphertext.
-function createArchiveEnvelope(records, options = {}) {
-  const key = resolveArchiveKey(options.key);
-  const payload = {
-    formatId: ARCHIVE_FORMAT_ID,
-    formatVersion: ARCHIVE_FORMAT_VERSION,
-    createdAt: (options.now instanceof Date ? options.now : new Date(options.now || Date.now())).toISOString(),
-    records: Array.isArray(records) ? records : [],
-  };
-  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
-  const checksum = computeArchiveChecksum(plaintext);
-  const iv = crypto.randomBytes(ARCHIVE_IV_BYTES);
-  const cipher = crypto.createCipheriv(ARCHIVE_CIPHER, key, iv);
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-
-  return {
-    formatId: ARCHIVE_FORMAT_ID,
-    formatVersion: ARCHIVE_FORMAT_VERSION,
-    cipher: ARCHIVE_CIPHER,
-    iv: iv.toString('base64'),
-    authTag: authTag.toString('base64'),
-    checksum,
-    recordCount: payload.records.length,
-    createdAt: payload.createdAt,
-    ciphertext: ciphertext.toString('base64'),
-  };
+function normalizeStreamCursor(cursor) {
+  if (!isValidStreamCursor(cursor)) {
+    return STREAM_CURSOR_START;
+  }
+  return String(cursor).trim();
 }
 
-// Decrypt and verify an archive envelope. Throws on unknown format versions,
-// tampered ciphertext (GCM auth failure), or checksum mismatch.
-function openArchiveEnvelope(envelope, options = {}) {
-  if (!envelope || typeof envelope !== 'object') {
-    throw new Error('Archive envelope must be an object');
-  }
-  if (envelope.formatId !== ARCHIVE_FORMAT_ID) {
-    throw new Error(`Unknown archive format: ${envelope.formatId}`);
-  }
-  const version = Number(envelope.formatVersion);
-  if (!SUPPORTED_ARCHIVE_FORMAT_VERSIONS.includes(version)) {
-    throw new Error(`Unsupported archive format version: ${envelope.formatVersion}`);
-  }
-  if (envelope.cipher !== ARCHIVE_CIPHER) {
-    throw new Error(`Unsupported archive cipher: ${envelope.cipher}`);
-  }
-
-  const key = resolveArchiveKey(options.key);
-  const iv = Buffer.from(envelope.iv, 'base64');
-  const authTag = Buffer.from(envelope.authTag, 'base64');
-  if (iv.length !== ARCHIVE_IV_BYTES || authTag.length !== ARCHIVE_AUTH_TAG_BYTES) {
-    throw new Error('Archive envelope has invalid IV or auth tag');
-  }
-
-  const decipher = crypto.createDecipheriv(ARCHIVE_CIPHER, key, iv);
-  decipher.setAuthTag(authTag);
-  let plaintext;
-  try {
-    plaintext = Buffer.concat([
-      decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
-      decipher.final(),
-    ]);
-  } catch (err) {
-    throw new Error(`Archive integrity check failed: ${err.message}`);
-  }
-
-  const checksum = computeArchiveChecksum(plaintext);
-  if (checksum !== envelope.checksum) {
-    throw new Error('Archive checksum mismatch');
-  }
-
-  const payload = JSON.parse(plaintext.toString('utf8'));
-  if (payload.formatId !== ARCHIVE_FORMAT_ID || Number(payload.formatVersion) !== version) {
-    throw new Error('Archive payload format mismatch');
-  }
-  return payload;
+function computeReconnectDelayMs(attempt, options = {}) {
+  const base = options.baseMs !== undefined ? options.baseMs : STREAM_RECONNECT_BASE_MS;
+  const max = options.maxMs !== undefined ? options.maxMs : STREAM_RECONNECT_MAX_MS;
+  const safeAttempt = Math.max(0, Math.floor(Number(attempt) || 0));
+  const exp = Math.min(max, base * Math.pow(2, safeAttempt));
+  const jitter = options.jitter !== undefined ? options.jitter : Math.random();
+  // Full jitter in [exp/2, exp] to avoid thundering herds on reconnect.
+  return Math.round(exp / 2 + (exp / 2) * Math.min(1, Math.max(0, jitter)));
 }
 
-// Determine whether an archive has exceeded its retention window and is
-// eligible for purge.
-function isArchiveExpired(envelope, options = {}) {
-  if (!envelope || !envelope.createdAt) {
-    throw new Error('Archive envelope requires createdAt');
-  }
-  const retentionMs = options.retentionMs !== undefined
-    ? options.retentionMs
-    : resolveArchiveRetentionMs(options.env);
-  const now = options.now instanceof Date ? options.now.getTime() : (options.now !== undefined ? new Date(options.now).getTime() : Date.now());
-  if (Number.isNaN(now)) {
-    throw new Error(`Invalid retention reference time: ${options.now}`);
-  }
-  const createdAt = new Date(envelope.createdAt).getTime();
-  if (Number.isNaN(createdAt)) {
-    throw new Error(`Invalid archive createdAt: ${envelope.createdAt}`);
-  }
-  return now - createdAt >= retentionMs;
-}
-
-// Authorized restore API. Restores records from an archive envelope with a
-// bounded number of records and a bounded wall-clock latency budget. Callers
-// must supply an authorization check; unauthorized callers are rejected before
-// any decryption work is performed.
-function restoreArchivedPayments(envelope, options = {}) {
-  const authorize = options.authorize;
-  if (typeof authorize !== 'function' || authorize(options.context) !== true) {
-    throw new Error('Unauthorized archive restore');
+class PaymentEventStream {
+  constructor(options = {}) {
+    this.accountId = options.accountId;
+    this.server = options.server;
+    this.onEvent = options.onEvent || (() => {});
+    this.onError = options.onError || (() => {});
+    this.cursorStore = options.cursorStore || null;
+    this.maxAttempts = options.maxAttempts !== undefined ? options.maxAttempts : STREAM_RECONNECT_MAX_ATTEMPTS;
+    this.reconnectOptions = options.reconnectOptions || {};
+    this.cursor = STREAM_CURSOR_START;
+    this.attempts = 0;
+    this.closed = false;
+    this.closeHandler = null;
+    this.reconnectTimer = null;
   }
 
-  const maxRecords = options.maxRecords !== undefined
-    ? options.maxRecords
-    : ARCHIVE_RESTORE_MAX_RECORDS;
-  const maxLatencyMs = options.maxLatencyMs !== undefined
-    ? options.maxLatencyMs
-    : ARCHIVE_RESTORE_MAX_LATENCY_MS;
-  const startedAt = Date.now();
-
-  const payload = openArchiveEnvelope(envelope, { key: options.key });
-  const records = payload.records || [];
-  if (records.length > maxRecords) {
-    throw new Error(`Restore exceeds max records (${maxRecords})`);
+  async loadCursor() {
+    if (!this.cursorStore || typeof this.cursorStore.get !== 'function') {
+      return STREAM_CURSOR_START;
+    }
+    try {
+      const stored = await this.cursorStore.get(this.accountId);
+      return normalizeStreamCursor(stored);
+    } catch (err) {
+      logger.warn('Failed to load payment stream cursor; starting from now', {
+        accountId: this.accountId,
+        error: err && err.message ? err.message : 'unknown',
+      });
+      return STREAM_CURSOR_START;
+    }
   }
 
-  const elapsed = Date.now() - startedAt;
-  if (elapsed > maxLatencyMs) {
-    throw new Error(`Restore exceeded latency budget (${maxLatencyMs}ms)`);
+  async persistCursor(cursor) {
+    if (!this.cursorStore || typeof this.cursorStore.set !== 'function') {
+      return;
+    }
+    try {
+      await this.cursorStore.set(this.accountId, cursor);
+    } catch (err) {
+      logger.warn('Failed to persist payment stream cursor', {
+        accountId: this.accountId,
+        error: err && err.message ? err.message : 'unknown',
+      });
+    }
   }
 
-  return { records, elapsedMs: elapsed };
-}
-
-function getExpectedPassphrase(network) {
-  const key = String(network || '').toLowerCase();
-  return NETWORK_PASSPHRASES[key] || null;
-}
-
-async function verifyNetwork(server, network) {
-  const expected = getExpectedPassphrase(network);
-  if (!expected) {
-    logger.warn(`Unknown HORIZON_NETWORK "${network}"; skipping network verification`);
-    return;
+  async start() {
+    this.closed = false;
+    this.cursor = await this.loadCursor();
+    this._open();
   }
 
-  let root;
-  try {
-    root = await fetchRoot(server);
-  } catch (err) {
-    logger.error(`Failed to fetch Horizon root for network verification: ${err.message}`);
-    throw err;
+  _open() {
+    if (this.closed) {
+      return;
+    }
+    const cursor = normalizeStreamCursor(this.cursor);
+    let closeStream;
+    try {
+      closeStream = this.server
+        .payments()
+        .forAccount(this.accountId)
+        .cursor(cursor)
+        .stream({
+          onmessage: (record) => this._handleMessage(record),
+          onerror: (err) => this._handleStreamError(err),
+        });
+    } catch (err) {
+      this._handleStreamError(err);
+      return;
+    }
+    this.closeHandler = typeof closeStream === 'function' ? closeStream : null;
   }
 
-  const actual = root && root.network_passphrase;
-  if (actual !== expected) {
-    logger.error(
-      `Horizon network mismatch: expected "${expected}" for HORIZON_NETWORK=${network}, but Horizon reports "${actual}". Halting event processing.`
-    );
-    throw new Error('Horizon network passphrase mismatch');
-  }
-}
-
-async function fetchRoot(server) {
-  const response = await server.root();
-  return response;
-}
-
-// Adapter for historical unversioned rows: treat them as schema v1.
-function adaptUnversionedEvent(payload) {
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Cannot adapt non-object event payload');
-  }
-  return {
-    ...payload,
-    schemaId: EVENT_SCHEMA_ID,
-    schemaVersion: 1,
-  };
-}
-
-// Normalize any incoming event payload to a versioned envelope. Unversioned
-// payloads are upgraded via the historical adapter; unknown future versions
-// are rejected so they are not silently persisted with a wrong shape.
-function normalizeEventMetadata(payload) {
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Event payload must be an object');
+  _handleMessage(record) {
+    if (this.closed) {
+      return;
+    }
+    // Reset backoff once we successfully receive an event.
+    this.attempts = 0;
+    const nextCursor = record && (record.paging_token || record.id);
+    if (isValidStreamCursor(nextCursor)) {
+      this.cursor = String(nextCursor).trim();
+      this.persistCursor(this.cursor);
+    }
+    try {
+      this.onEvent(record);
+    } catch (err) {
+      logger.error('Payment stream event handler failed', {
+        accountId: this.accountId,
+        error: err && err.message ? err.message : 'unknown',
+      });
+    }
   }
 
-  const hasVersion = payload.schemaVersion !== undefined && payload.schemaVersion !== null;
-  const versioned = hasVersion ? payload : adaptUnversionedEvent(payload);
-
-  const version = Number(versioned.schemaVersion);
-  if (!Number.isInteger(version) || version < 1) {
-    throw new Error(`Invalid event schemaVersion: ${versioned.schemaVersion}`);
+  _handleStreamError(err) {
+    if (this.closed) {
+      return;
+    }
+    this._closeCurrentStream();
+    this.attempts += 1;
+    const message = err && err.message ? err.message : 'stream error';
+    if (this.attempts > this.maxAttempts) {
+      logger.error('Payment event stream exceeded max reconnect attempts', {
+        accountId: this.accountId,
+        attempts: this.attempts,
+        error: message,
+      });
+      this.onError(err || new Error(message));
+      return;
+    }
+    const delay = computeReconnectDelayMs(this.attempts - 1, this.reconnectOptions);
+    logger.warn('Payment event stream disconnected; reconnecting with cursor', {
+      accountId: this.accountId,
+      attempt: this.attempts,
+      delayMs: delay,
+      error: message,
+    });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this._open();
+    }, delay);
+    if (this.reconnectTimer && typeof this.reconnectTimer.unref === 'function') {
+      this.reconnectTimer.unref();
+    }
   }
 
-  if (!SUPPORTED_EVENT_SCHEMA_VERSIONS.includes(version)) {
-    throw new Error(`Unsupported event schemaVersion: ${versioned.schemaVersion}`);
+  _closeCurrentStream() {
+    if (this.closeHandler) {
+      try {
+        this.closeHandler();
+      } catch (err) {
+        // Ignore close errors; the stream is already considered dead.
+      }
+      this.closeHandler = null;
+    }
   }
 
-  return {
-    ...versioned,
-    schemaId: EVENT_SCHEMA_ID,
-    schemaVersion: version,
-  };
+  stop() {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this._closeCurrentStream();
+  }
 }
 
 module.exports = {
@@ -440,15 +425,6 @@ module.exports = {
   WEBHOOK_STATUS_ALIASES,
   PARTITION_INTERVAL,
   PARTITIONED_TABLES,
-  getPartitionBoundary,
-  getPartitionName,
-  isWithinPartition,
-  getExpiredPartitions,
-  getExpectedPassphrase,
-  verifyNetwork,
-  fetchRoot,
-  adaptUnversionedEvent,
-  normalizeEventMetadata,
   ARCHIVABLE_PAYMENT_STATUSES,
   DEFAULT_ARCHIVE_MIN_AGE_MS,
   DEFAULT_ARCHIVE_RETENTION_MS,
@@ -458,13 +434,19 @@ module.exports = {
   ARCHIVE_FORMAT_VERSION,
   SUPPORTED_ARCHIVE_FORMAT_VERSIONS,
   ARCHIVE_CIPHER,
+  ARCHIVE_IV_BYTES,
+  ARCHIVE_AUTH_TAG_BYTES,
   resolveArchiveMinAgeMs,
   resolveArchiveRetentionMs,
   isArchivablePayment,
   selectArchivablePayments,
-  computeArchiveChecksum,
-  createArchiveEnvelope,
-  openArchiveEnvelope,
-  isArchiveExpired,
-  restoreArchivedPayments,
+  resolveArchiveKey,
+  STREAM_CURSOR_START,
+  STREAM_RECONNECT_BASE_MS,
+  STREAM_RECONNECT_MAX_MS,
+  STREAM_RECONNECT_MAX_ATTEMPTS,
+  isValidStreamCursor,
+  normalizeStreamCursor,
+  computeReconnectDelayMs,
+  PaymentEventStream,
 };

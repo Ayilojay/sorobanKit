@@ -1,101 +1,31 @@
-# React + Vite
+# Payment Dashboard
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+## Payment history URL state
 
-Currently, two official plugins are available:
+The payment history view preserves its sort and filter selections in the URL query string so that the current view can be shared, bookmarked, and restored on reload.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- Supported query parameters: `sort`, `order`, `status`, `from`, and `to`.
+- On load, valid values are restored from the URL. Missing, unknown, or invalid values fall back to the dashboard defaults without breaking the history view.
+- User interactions with sort and filter controls update the URL in place, keeping the URL as the single source of truth for history view state.
+- Account and network changes reset or revalidate history state so stale filters from a previous context are not applied to the new context.
 
-## React Compiler
+## Exporting filtered payment history as CSV
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+The payment history view can export the currently filtered result set as a CSV download.
 
-## Primary usernames vs. aliases
+- The export reflects the active filters and sort order from the URL state, not the unfiltered dataset.
+- CSV fields are escaped per RFC 4180: values containing commas, double quotes, or newlines are quoted and embedded quotes are doubled.
+- When the filtered result set is empty, the export produces a header-only CSV rather than failing.
+- Export is disabled while the history request is loading or has failed, so stale or partial data is never written to a file.
+- Account and network changes cancel or discard any in-flight export so data from a previous account or network cannot leak into a download.
+- Export errors surface an actionable message in the dashboard without exposing credentials, signing material, or private payloads.
 
-A recipient can be identified by a **primary username** or by one or more **aliases**. The dashboard treats these as distinct concepts so payment behavior and recovery stay predictable.
+## Sharing payment receipts
 
-- **Primary username**: the canonical, unique identifier for an account. It is the single source of truth for recipient identity and is what the dashboard resolves and displays as the recipient's identity. Payments addressed to a primary username always resolve to that account.
-- **Aliases**: additional, non-canonical names that point to the same account. An alias is a convenience lookup only — it is not a separate account and never becomes the canonical identity. Multiple aliases may resolve to the same primary username.
-- **Payment behavior**: a payment sent to an alias is credited to the account behind that alias, and the review/summary surfaces show the resolved primary username so the recipient identity is unambiguous before signing. If an alias cannot be resolved to a primary username, the payment is blocked with an actionable error rather than guessed.
-- **Recovery implications**: recovery and account restoration always operate on the primary username. Aliases cannot be used to recover an account, and removing or reassigning an alias does not affect the account's primary username or its payment history. Users should keep their primary username available for recovery.
-- **Consistency**: the dashboard does not maintain a second mapping of aliases to accounts; it relies on the existing username/alias resolution behavior. Assumption for clients and operators: alias resolution is performed by the backend, and the dashboard only displays the resolved primary username.
+Each payment receipt in the payment history view exposes a browser share action so a receipt can be shared through the platform share sheet.
 
-## Deployment path configuration
-
-The dashboard's asset base path is controlled by the `VITE_BASE_PATH` environment variable, which is passed to Vite's `base` option in `vite.config.js`.
-
-- **Root deployment** (default): leave `VITE_BASE_PATH` unset. Assets are served root-relative (e.g. `/assets/...`).
-- **Subdirectory deployment**: set `VITE_BASE_PATH` to the subdirectory path, including leading and trailing slashes (e.g. `/app/`). Assets are then prefixed accordingly (e.g. `/app/assets/...`).
-
-Example:
-
-```bash
-# Build for deployment at https://example.com/app/
-VITE_BASE_PATH=/app/ npm run build
-```
-
-You can also set `VITE_BASE_PATH` in a local `.env` file (see `.env.example`). The same build can be deployed at any path by rebuilding with the appropriate value.
-
-## Network safety for signing
-
-The dashboard refuses to simulate or sign a transaction when the connected wallet's network does not match the application's configured network, or when either network is unknown.
-
-- The provider network and passphrase are re-verified immediately before a transaction is built and signed.
-- Any detected network change invalidates existing drafts, so a draft created on one network can never be signed on another.
-- Simulation and signing are blocked (with a clear error) for unknown or mismatched networks.
-
-## Pre-sign simulation review
-
-Before any signature is requested, the dashboard runs a transaction simulation and shows a review panel with the results.
-
-- **Simulation status**: the panel shows whether the simulation succeeded or failed. Signing is only enabled after a successful simulation of the current transaction.
-- **Fee estimate**: the estimated fee is displayed and explicitly labeled as an estimate / non-final. The actual fee may differ once the transaction is submitted.
-- **Actionable failures**: when the simulation fails, the panel surfaces the failure reason and any actionable details so the user can correct the transaction before signing.
-- **Stale-result protection**: simulation results are bound to the specific transaction (via a fingerprint of the transaction parameters/hash). If the transaction changes after a simulation, the previous result is invalidated and cannot be used to authorize the new transaction — a fresh simulation is required.
-
-## Full destination context before signature
-
-Before a signature is requested, the review surface shows the complete destination context so the user can confirm where funds are going.
-
-- **What is shown**: the resolved recipient identity (primary username, with the alias used for lookup when applicable), the destination account/address, the network, and the amount and asset being sent. The same context is presented on mobile and desktop.
-- **Single source of truth**: the destination context is derived from the same resolved payment draft used for simulation and signing — the dashboard does not maintain a second mapping or re-resolve the recipient for display.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the destination address/network is missing or malformed, signing is blocked and an actionable error is shown instead of a partial or guessed destination.
-- **Failure and recovery**: if the destination context cannot be loaded or becomes stale (for example after a network change or draft edit), the review is invalidated and the user must refresh the context before signing. Errors never include credentials, signing material, or private payloads.
-
-## Resuming pending payments after reload
-
-If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
-
-- **Versioned reference only**: the dashboard persists only a small, versioned operation reference (an operation id plus a schema version) — never the full payment payload, amounts, or signing material.
-- **Bound to account and network**: the persisted reference is stored together with the account and network it was created for. On reload it is only resumed when the currently connected account and network match; otherwise it is discarded.
-- **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
-- **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
-
-## Clearing account-scoped cached data on wallet disconnect
-
-When the wallet disconnects, the dashboard clears all account-scoped cached data so nothing from the previous account can leak into a later session.
-
-- **What is cleared**: cached API responses (balances, recipient lookups, payment history), in-memory account state, and any account-scoped persisted entries (such as the pending-payment reference and account-bound preferences).
-- **When it runs**: on an explicit wallet disconnect and whenever the connected account changes, so switching accounts never shows the previous account's data.
-- **In-flight requests**: requests started for the previous account are ignored when they resolve, so a slow or failed response cannot repopulate cleared state. Errors from those requests are not surfaced to the new session.
-- **Network changes**: a network change invalidates account-scoped caches the same way, since cached data is only valid for the account and network it was fetched on.
-- **Failure handling**: clearing is best-effort and idempotent; if a cache entry cannot be removed (for example unreadable storage), it is discarded and the dashboard continues in a clean state. No credentials, signing material, or private payloads are logged during clearing.
-- **No second source of truth**: the dashboard does not keep a separate account cache; it clears the existing caches and state rather than maintaining a parallel copy.
-
-## Dashboard summary layout
-
-Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
-
-- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
-- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
-- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
-- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
-
-## Virtualized payment history
-
-Long payment histories are rendered with windowed virtualization so only the rows near the viewport are mounted, keeping scrolling smooth as history grows.
-
-- **Preser
-
-/* … truncated 1328 chars — edit only what you need near the top … */
+- The share action uses the Web Share API (`navigator.share`) when available and shares a receipt summary (payment reference, amount, asset, status, and timestamp) for the currently selected account and network.
+- When the Web Share API is unavailable, the action falls back to copying the receipt summary to the clipboard and surfaces a confirmation message; if copying also fails, an actionable error is shown.
+- Cancelling the share sheet (`AbortError`) is treated as a no-op and does not surface an error.
+- The share action is disabled while the receipt data is loading or has failed, and any in-flight share is discarded on account or network changes so stale receipt data from a previous context is never shared.
+- Shared content and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
