@@ -22,6 +22,9 @@ const {
   verifyProvenance,
   verifyImageSignature,
   runCanaryRollout,
+  publishDashboardAssets,
+  runDashboardSmokeChecks,
+  detectEnvironmentDrift,
 } = require('./deploy');
 
 const makeReleaseFixture = (overrides = {}) => {
@@ -881,4 +884,337 @@ test('canary rollout is safe under concurrent invocation for the same deployment
   assert.equal(first.promoted, true);
   assert.equal(second.promoted, true);
   assert.equal(first.digest, second.digest);
+});
+
+const makeDashboardFixture = (overrides = {}) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sorobankit-dashboard-'));
+  const sourceDir = path.join(directory, 'dist');
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.writeFileSync(path.join(sourceDir, 'index.html'), '<html>v2</html>');
+  fs.mkdirSync(path.join(sourceDir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(sourceDir, 'assets', 'app.js'), 'console.log("v2");');
+  const webRoot = path.join(directory, 'www');
+  fs.mkdirSync(webRoot, { recursive: true });
+  return { directory, sourceDir, webRoot, ...overrides };
+};
+
+test('dashboard publish writes assets atomically and swaps the versioned manifest', (t) => {
+  const fixture = makeDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+
+  const first = publishDashboardAssets({
+    sourceDir: fixture.sourceDir,
+    webRoot: fixture.webRoot,
+    version: '1.0.0',
+  });
+  assert.equal(first.version, '1.0.0');
+  assert.ok(fs.existsSync(path.join(fixture.webRoot, 'releases', '1.0.0', 'index.html')));
+
+  fs.writeFileSync(path.join(fixture.sourceDir, 'index.html'), '<html>v3</html>');
+  const second = publishDashboardAssets({
+    sourceDir: fixture.sourceDir,
+    webRoot: fixture.webRoot,
+    version: '1.1.0',
+  });
+  assert.equal(second.version, '1.1.0');
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(fixture.webRoot, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, '1.1.0');
+  assert.equal(manifest.assets['index.html'], 'releases/1.1.0/index.html');
+  assert.equal(
+    fs.readFileSync(path.join(fixture.webRoot, manifest.assets['index.html']), 'utf8'),
+    '<html>v3</html>'
+  );
+  assert.ok(fs.existsSync(path.join(fixture.webRoot, 'releases', '1.0.0', 'index.html')));
+});
+
+test('dashboard publish leaves the previous release intact when interrupted', (t) => {
+  const fixture = makeDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+
+  publishDashboardAssets({
+    sourceDir: fixture.sourceDir,
+    webRoot: fixture.webRoot,
+    version: '1.0.0',
+  });
+  const previousManifest = fs.readFileSync(path.join(fixture.webRoot, 'manifest.json'), 'utf8');
+
+  fs.writeFileSync(path.join(fixture.sourceDir, 'index.html'), '<html>broken</html>');
+  assert.throws(
+    () =>
+      publishDashboardAssets({
+        sourceDir: fixture.sourceDir,
+        webRoot: fixture.webRoot,
+        version: '1.1.0',
+        copyFile: (from, to) => {
+          if (from.endsWith('index.html')) {
+            throw new Error('simulated disk failure');
+          }
+          fs.copyFileSync(from, to);
+        },
+      }),
+    /simulated disk failure/
+  );
+
+  assert.equal(fs.readFileSync(path.join(fixture.webRoot, 'manifest.json'), 'utf8'), previousManifest);
+  assert.equal(
+    fs.readFileSync(path.join(fixture.webRoot, 'releases', '1.0.0', 'index.html'), 'utf8'),
+    '<html>v2</html>'
+  );
+  assert.ok(!fs.existsSync(path.join(fixture.webRoot, 'releases', '1.1.0')));
+});
+
+test('dashboard publish rejects invalid versions and missing manifests', (t) => {
+  const fixture = makeDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+
+  assert.throws(
+    () =>
+      publishDashboardAssets({
+        sourceDir: fixture.sourceDir,
+        webRoot: fixture.webRoot,
+        version: '../escape',
+      }),
+    /version/
+  );
+  assert.throws(
+    () =>
+      publishDashboardAssets({
+        sourceDir: path.join(fixture.directory, 'missing'),
+        webRoot: fixture.webRoot,
+        version: '1.0.0',
+      }),
+    /source directory/
+  );
+
+  publishDashboardAssets({
+    sourceDir: fixture.sourceDir,
+    webRoot: fixture.webRoot,
+    version: '1.0.0',
+  });
+  fs.writeFileSync(path.join(fixture.webRoot, 'manifest.json'), '{not json');
+  assert.throws(
+    () =>
+      publishDashboardAssets({
+        sourceDir: fixture.sourceDir,
+        webRoot: fixture.webRoot,
+        version: '1.1.0',
+      }),
+    /manifest/
+  );
+});
+
+test('dashboard publish rejects a manifest whose version does not match the release', (t) => {
+  const fixture = makeDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+
+  publishDashboardAssets({
+    sourceDir: fixture.sourceDir,
+    webRoot: fixture.webRoot,
+    version: '1.0.0',
+  });
+  const manifestPath = path.join(fixture.webRoot, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, version: '9.9.9' }));
+
+  assert.throws(
+    () =>
+      publishDashboardAssets({
+        sourceDir: fixture.sourceDir,
+        webRoot: fixture.webRoot,
+        version: '1.1.0',
+      }),
+    /version/
+  );
+});
+
+const makeSmokeFixture = (overrides = {}) => ({
+  deploymentId: 'deploy-dashboard-1',
+  previousDeploymentId: 'deploy-dashboard-0',
+  url: 'https://dashboard.invalid',
+  expected: { version: '1.1.0', assetCount: 2 },
+  ...overrides,
+});
+
+test('dashboard smoke checks pass when the deployment responds correctly', async () => {
+  const fixture = makeSmokeFixture();
+  const result = await runDashboardSmokeChecks({
+    ...fixture,
+    fetchManifest: async () => ({ version: '1.1.0', assets: { 'index.html': 'a', 'app.js': 'b' } }),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.deployment_id, fixture.deploymentId);
+  assert.equal(result.rolled_back, false);
+});
+
+test('dashboard smoke checks retry transient failures and succeed', async () => {
+  const fixture = makeSmokeFixture();
+  let attempts = 0;
+  const result = await runDashboardSmokeChecks({
+    ...fixture,
+    maxAttempts: 3,
+    retryDelayMs: 0,
+    fetchManifest: async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw new Error('ECONNRESET');
+      }
+      return { version: '1.1.0', assets: { 'index.html': 'a', 'app.js': 'b' } };
+    },
+  });
+  assert.equal(attempts, 3);
+  assert.equal(result.ok, true);
+  assert.equal(result.attempts, 3);
+});
+
+test('dashboard smoke checks roll back to the previous deployment on persistent failure', async () => {
+  const fixture = makeSmokeFixture();
+  const rollbacks = [];
+  await assert.rejects(
+    runDashboardSmokeChecks({
+      ...fixture,
+      maxAttempts: 2,
+      retryDelayMs: 0,
+      fetchManifest: async () => ({ version: '0.0.0', assets: {} }),
+      rollback: async (target) => {
+        rollbacks.push(target);
+      },
+    }),
+    /rollback/i
+  );
+  assert.deepEqual(rollbacks, [fixture.previousDeploymentId]);
+});
+
+test('dashboard smoke checks surface rollback failures visibly', async () => {
+  const fixture = makeSmokeFixture();
+  await assert.rejects(
+    runDashboardSmokeChecks({
+      ...fixture,
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      fetchManifest: async () => {
+        throw new Error('timeout');
+      },
+      rollback: async () => {
+        throw new Error('rollback target unavailable');
+      },
+    }),
+    /rollback target unavailable/
+  );
+});
+
+test('dashboard smoke checks reject invalid configuration', async () => {
+  const fixture = makeSmokeFixture();
+  await assert.rejects(
+    runDashboardSmokeChecks({ ...fixture, url: '', fetchManifest: async () => ({}) }),
+    /url/
+  );
+  await assert.rejects(
+    runDashboardSmokeChecks({ ...fixture, expected: null, fetchManifest: async () => ({}) }),
+    /expected/
+  );
+  await assert.rejects(
+    runDashboardSmokeChecks({
+      ...fixture,
+      maxAttempts: 0,
+      fetchManifest: async () => ({ version: '1.1.0', assets: { a: '1', b: '2' } }),
+    }),
+    /maxAttempts/
+  );
+});
+
+const makeDriftFixture = (overrides = {}) => ({
+  targets: {
+    staging: { API_URL: 'https://staging.invalid', LOG_LEVEL: 'debug', API_TOKEN: 'staging-token-value' },
+    production: { API_URL: 'https://prod.invalid', LOG_LEVEL: 'info', API_TOKEN: 'prod-token-value' },
+  },
+  ...overrides,
+});
+
+test('environment drift detection reports no drift for matching targets', () => {
+  const fixture = makeDriftFixture();
+  const result = detectEnvironmentDrift({
+    targets: {
+      staging: { ...fixture.targets.staging },
+      production: { ...fixture.targets.staging },
+    },
+  });
+  assert.equal(result.drifted, false);
+  assert.deepEqual(result.differences, []);
+});
+
+test('environment drift detection reports missing and extra keys', () => {
+  const fixture = makeDriftFixture();
+  const result = detectEnvironmentDrift(fixture);
+  assert.equal(result.drifted, true);
+  const byKey = Object.fromEntries(result.differences.map((entry) => [entry.key, entry]));
+  assert.equal(byKey.API_URL.kind, 'value');
+  assert.equal(byKey.LOG_LEVEL.kind, 'value');
+  assert.ok(byKey.API_TOKEN);
+});
+
+test('environment drift detection flags secret changes without leaking values', () => {
+  const fixture = makeDriftFixture();
+  const result = detectEnvironmentDrift(fixture);
+  const serialized = JSON.stringify(result);
+  assert.ok(!serialized.includes('staging-token-value'));
+  assert.ok(!serialized.includes('prod-token-value'));
+  const secretEntry = result.differences.find((entry) => entry.key === 'API_TOKEN');
+  assert.equal(secretEntry.kind, 'secret');
+  assert.match(secretEntry.staging, /^[0-9a-f]{64}$/);
+  assert.match(secretEntry.production, /^[0-9a-f]{64}$/);
+  assert.notEqual(secretEntry.staging, secretEntry.production);
+
+  const missing = detectEnvironmentDrift({
+    targets: {
+      staging: { API_TOKEN: 'staging-token-value' },
+      production: {},
+    },
+  });
+  assert.ok(!JSON.stringify(missing).includes('staging-token-value'));
+  assert.equal(missing.differences[0].kind, 'missing');
+});
+
+test('environment drift detection rejects invalid target input', () => {
+  assert.throws(() => detectEnvironmentDrift({ targets: {} }), /target/);
+  assert.throws(() => detectEnvironmentDrift({ targets: { staging: null } }), /target/);
+  assert.throws(
+    () => detectEnvironmentDrift({ targets: { staging: { A: 1 }, production: { A: '1' } } }),
+    /string/
+  );
+});
+
+test('environment drift detection surfaces IO failures and retries transient reads', async () => {
+  const fixture = makeDriftFixture();
+  let attempts = 0;
+  const result = await detectEnvironmentDrift({
+    targets: {
+      staging: async () => {
+        attempts += 1;
+        if (attempts < 2) {
+          throw new Error('transient read failure');
+        }
+        return fixture.targets.staging;
+      },
+      production: async () => fixture.targets.production,
+    },
+    maxAttempts: 3,
+    retryDelayMs: 0,
+  });
+  assert.equal(attempts, 2);
+  assert.equal(result.drifted, true);
+
+  await assert.rejects(
+    detectEnvironmentDrift({
+      targets: {
+        staging: async () => {
+          throw new Error('permission denied');
+        },
+        production: async () => fixture.targets.production,
+      },
+      maxAttempts: 2,
+      retryDelayMs: 0,
+    }),
+    /permission denied/
+  );
 });

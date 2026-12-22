@@ -35,6 +35,13 @@ const DEFAULT_MIGRATION_TIMEOUT_MS = 600000;
 const DEFAULT_PRISMA_COMMAND = 'npx';
 const DEFAULT_PRISMA_ARGS = ['prisma', 'migrate', 'deploy'];
 
+/**
+ * Default advisory lock key used when running against an isolated snapshot
+ * schema/database (issue #600). Kept distinct from MIGRATION_LOCK_KEY so a
+ * preflight run never contends with a real production migration lock.
+ */
+const PREFLIGHT_LOCK_KEY = 600001;
+
 function parsePositiveInt(value, fallback) {
   if (value === undefined || value === null || value === '') {
     return fallback;
@@ -68,6 +75,10 @@ function resolveConfig(overrides = {}) {
     databaseUrl: overrides.databaseUrl ?? env.DATABASE_URL,
     prismaCommand: overrides.prismaCommand ?? DEFAULT_PRISMA_COMMAND,
     prismaArgs: overrides.prismaArgs ?? DEFAULT_PRISMA_ARGS,
+    // Optional isolated schema/database used by the preflight harness
+    // (issue #600). When set, it is passed to the child process as
+    // PRISMA_SCHEMA / PGOPTIONS so migrations target the snapshot only.
+    schema: overrides.schema ?? env.MIGRATION_PREFLIGHT_SCHEMA,
     logger: overrides.logger ?? logger,
     // Injectable for tests.
     createClient: overrides.createClient,
@@ -92,13 +103,13 @@ function defaultCreateClient(databaseUrl) {
  * Run `prisma migrate deploy` as a child process.
  * Resolves with { code, stdout, stderr }; rejects on spawn error or timeout.
  */
-function defaultRunPrisma({ command, args, timeoutMs, logger: log }) {
+function defaultRunPrisma({ command, args, timeoutMs, logger: log, env: extraEnv }) {
   return new Promise((resolve, reject) => {
     let child;
     try {
       child = spawn(command, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: process.env,
+        env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
       });
     } catch (err) {
       reject(err);
@@ -280,11 +291,19 @@ async function runMigrations(overrides = {}) {
       args: config.prismaArgs,
     });
 
+    const childEnv = {};
+    if (config.schema) {
+      // Scope the migration to an isolated snapshot schema when provided.
+      childEnv.PRISMA_SCHEMA = config.schema;
+      childEnv.PGOPTIONS = `-c search_path=${config.schema}`;
+    }
+
     const result = await runPrisma({
       command: config.prismaCommand,
       args: config.prismaArgs,
       timeoutMs: config.migrationTimeoutMs,
       logger: log,
+      env: Object.keys(childEnv).length > 0 ? childEnv : undefined,
     });
 
     if (result.code !== 0) {
@@ -326,6 +345,7 @@ async function runMigrations(overrides = {}) {
 
 module.exports = {
   MIGRATION_LOCK_KEY,
+  PREFLIGHT_LOCK_KEY,
   DEFAULT_LOCK_TIMEOUT_MS,
   DEFAULT_LOCK_RETRY_INTERVAL_MS,
   DEFAULT_MIGRATION_TIMEOUT_MS,

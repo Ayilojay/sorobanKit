@@ -790,3 +790,216 @@ describe('cold-start and dependency recovery', () => {
     expect(workerStart).toHaveBeenCalledTimes(2);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Migration preflight against production-like schema snapshots (#600)
+// ---------------------------------------------------------------------------
+// Exercises the preflight harness end to end: a safe migration passes, a
+// destructive migration is blocked, snapshot load failures and invalid
+// snapshot input surface actionable diagnostics without leaking credentials,
+// and transient snapshot-read failures are retried within a bounded budget.
+// ---------------------------------------------------------------------------
+
+describe('migration preflight against schema snapshots', () => {
+  let runSnapshotPreflight;
+  let original;
+
+  beforeAll(() => {
+    ({ runSnapshotPreflight } = require('../src/migrate-check'));
+    original = {
+      policy: process.env.MIGRATION_POLICY,
+      drain: process.env.MIGRATION_DRAIN_MARKER,
+      retries: process.env.MIGRATION_PREFLIGHT_RETRIES,
+      delay: process.env.MIGRATION_PREFLIGHT_RETRY_DELAY_MS,
+    };
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    delete process.env.MIGRATION_POLICY;
+    delete process.env.MIGRATION_DRAIN_MARKER;
+    process.env.MIGRATION_PREFLIGHT_RETRIES = '2';
+    process.env.MIGRATION_PREFLIGHT_RETRY_DELAY_MS = '1';
+  });
+
+  afterEach(() => {
+    delete process.env.MIGRATION_POLICY;
+    delete process.env.MIGRATION_DRAIN_MARKER;
+    delete process.env.MIGRATION_PREFLIGHT_RETRIES;
+    delete process.env.MIGRATION_PREFLIGHT_RETRY_DELAY_MS;
+  });
+
+  afterAll(() => {
+    if (original.policy === undefined) delete process.env.MIGRATION_POLICY;
+    else process.env.MIGRATION_POLICY = original.policy;
+    if (original.drain === undefined) delete process.env.MIGRATION_DRAIN_MARKER;
+    else process.env.MIGRATION_DRAIN_MARKER = original.drain;
+    if (original.retries === undefined) delete process.env.MIGRATION_PREFLIGHT_RETRIES;
+    else process.env.MIGRATION_PREFLIGHT_RETRIES = original.retries;
+    if (original.delay === undefined) delete process.env.MIGRATION_PREFLIGHT_RETRY_DELAY_MS;
+    else process.env.MIGRATION_PREFLIGHT_RETRY_DELAY_MS = original.delay;
+  });
+
+  // A production-like snapshot: the schema as it exists in prod before the
+  // candidate migrations are applied.
+  const prodSnapshot = {
+    tables: {
+      payments: {
+        columns: {
+          id: { type: 'uuid', nullable: false },
+          amount: { type: 'bigint', nullable: false },
+          legacy_ref: { type: 'text', nullable: true },
+        },
+        indexes: ['payments_pkey'],
+      },
+    },
+  };
+
+  const safeMigrations = [
+    {
+      name: '20260201000000_add_memo_column',
+      sql: 'ALTER TABLE payments ADD COLUMN memo TEXT;',
+    },
+  ];
+
+  const destructiveMigrations = [
+    {
+      name: '20260202000000_drop_legacy_ref',
+      sql: 'ALTER TABLE payments DROP COLUMN legacy_ref;',
+    },
+  ];
+
+  it('passes a safe migration against a production-like snapshot', async () => {
+    const r = await runSnapshotPreflight({
+      snapshot: prodSnapshot,
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(true);
+    expect(r.blocked).toBe(false);
+    expect(r.incompatible).toEqual([]);
+    expect(r.attempts).toBe(1);
+  });
+
+  it('blocks a destructive migration against a production-like snapshot', async () => {
+    const r = await runSnapshotPreflight({
+      snapshot: prodSnapshot,
+      migrations: destructiveMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.blocked).toBe(true);
+    expect(r.incompatible).toHaveLength(1);
+    expect(r.incompatible[0].migration).toBe('20260202000000_drop_legacy_ref');
+    expect(r.incompatible[0].statement).toMatch(/DROP COLUMN/i);
+    expect(mockLogger.warn).toHaveBeenCalledWith(expect.stringContaining('drain'));
+  });
+
+  it('reports an actionable error when the snapshot cannot be loaded', async () => {
+    const loadSnapshot = jest.fn().mockRejectedValue(new Error('snapshot store unavailable'));
+
+    const r = await runSnapshotPreflight({
+      loadSnapshot,
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.blocked).toBe(true);
+    expect(r.status).toBe('error');
+    expect(r.error).toMatch(/snapshot/i);
+    // Retries are bounded: 1 initial attempt + MIGRATION_PREFLIGHT_RETRIES.
+    expect(loadSnapshot).toHaveBeenCalledTimes(3);
+    expect(r.attempts).toBe(3);
+  });
+
+  it('rejects invalid snapshot input without attempting to run migrations', async () => {
+    const r = await runSnapshotPreflight({
+      snapshot: { tables: 'not-an-object' },
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.blocked).toBe(true);
+    expect(r.status).toBe('invalid-input');
+    expect(r.error).toMatch(/snapshot/i);
+    expect(r.attempts).toBe(0);
+  });
+
+  it('rejects a missing snapshot entirely (boundary)', async () => {
+    const r = await runSnapshotPreflight({
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.status).toBe('invalid-input');
+    expect(r.attempts).toBe(0);
+  });
+
+  it('retries transient snapshot load failures and succeeds once available', async () => {
+    let calls = 0;
+    const loadSnapshot = jest.fn(async () => {
+      calls += 1;
+      if (calls < 3) throw new Error('ETIMEDOUT reading snapshot');
+      return prodSnapshot;
+    });
+
+    const r = await runSnapshotPreflight({
+      loadSnapshot,
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(true);
+    expect(r.blocked).toBe(false);
+    expect(r.attempts).toBe(3);
+    expect(loadSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it('honours a zero retry budget for snapshot loads', async () => {
+    process.env.MIGRATION_PREFLIGHT_RETRIES = '0';
+    const loadSnapshot = jest.fn().mockRejectedValue(new Error('snapshot store unavailable'));
+
+    const r = await runSnapshotPreflight({
+      loadSnapshot,
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(false);
+    expect(r.status).toBe('error');
+    expect(loadSnapshot).toHaveBeenCalledTimes(1);
+    expect(r.attempts).toBe(1);
+  });
+
+  it('never exposes credentials from the snapshot source in diagnostics', async () => {
+    const secretUrl = 'postgresql://preflight-user:super-secret-pw@prod-db:5432/app';
+    const loadSnapshot = jest.fn().mockRejectedValue(
+      new Error(`failed to read snapshot from ${secretUrl}`),
+    );
+
+    const r = await runSnapshotPreflight({
+      loadSnapshot,
+      migrations: safeMigrations,
+      oldVersion: '1.4.0',
+      newVersion: '1.5.0',
+    });
+
+    expect(r.ok).toBe(false);
+    const serialized = JSON.stringify(r);
+    expect(serialized).not.toContain('super-secret-pw');
+    expect(serialized).not.toContain(secretUrl);
+    expect(r.error).toMatch(/snapshot/i);
+  });
+});

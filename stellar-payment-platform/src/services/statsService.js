@@ -131,8 +131,10 @@ const getRoutingStats = async ({
   groupBy,
   interval,
   assetCode,
+  deadlineMs,
 }) => {
   const selectedInterval = interval || groupBy || 'day';
+  const effectiveDeadlineMs = resolveDeadlineMs(deadlineMs);
 
   // Snap date range to ISO week boundaries so weekly buckets near month
   // boundaries contain the full week's data rather than a partial slice.
@@ -151,19 +153,23 @@ const getRoutingStats = async ({
     where.assetCode = assetCode;
   }
 
-  const records = await prisma.payment.findMany({
-    where,
-    select: {
-      id: true,
-      createdAt: true,
-      amountUnits: true,
-      feeUnits: true,
-      assetCode: true,
-      assetPrecision: true,
-      status: true,
-    },
-    orderBy: { createdAt: 'asc' },
-  });
+  const records = await withDeadline(
+    prisma.payment.findMany({
+      where,
+      select: {
+        id: true,
+        createdAt: true,
+        amountUnits: true,
+        feeUnits: true,
+        assetCode: true,
+        assetPrecision: true,
+        status: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    }),
+    effectiveDeadlineMs,
+    { operation: 'getRoutingStats' },
+  );
 
   // All monetary values are stored as exact integer units (BigInt) alongside
   // the asset's precision. Summing integers avoids floating-point drift; the
@@ -234,37 +240,64 @@ const getRoutingStats = async ({
 };
 
 const { shouldFallbackToLocalRegistry } = require('../utils');
+const { withDeadline, isDeadlineError } = require('../utils/requestDeadline');
 
 const SERVER_START_TIME = Date.now();
 
-async function fetchAdminStats(prisma, poolGet) {
-  let totalRegisteredUsers;
-  let activeTokens;
+/**
+ * Default deadline (ms) for reporting/stats queries. Overridable per call via
+ * the `deadlineMs` option so callers can tighten or relax it per request.
+ */
+const DEFAULT_STATS_DEADLINE_MS = 10_000;
 
-  try {
-    [totalRegisteredUsers, activeTokens] = await prisma.$transaction([
-      prisma.user.count(),
-      prisma.user.count({ where: { flaggedAt: null } }),
-    ]);
-  } catch (error) {
-    if (!shouldFallbackToLocalRegistry(error)) throw error;
+/**
+ * Resolves the effective deadline for a stats query.
+ *
+ * @param {number|undefined} deadlineMs
+ * @returns {number}
+ */
+const resolveDeadlineMs = (deadlineMs) =>
+  Number.isFinite(deadlineMs) && deadlineMs > 0 ? deadlineMs : DEFAULT_STATS_DEADLINE_MS;
 
-    const totalCountRow = await poolGet(
-      'SELECT COUNT(*) AS totalCount FROM username_registry',
-    );
-    const activeCountRow = await poolGet(
-      'SELECT COUNT(*) AS activeCount FROM username_registry WHERE flagged_at IS NULL',
-    );
-    totalRegisteredUsers = Number(totalCountRow?.totalCount || 0);
-    activeTokens = Number(activeCountRow?.activeCount || 0);
-  }
+async function fetchAdminStats(prisma, poolGet, { deadlineMs } = {}) {
+  const effectiveDeadlineMs = resolveDeadlineMs(deadlineMs);
 
-  return {
-    total_registered_users: totalRegisteredUsers,
-    active_tokens: activeTokens,
-    platform_uptime_seconds: Math.floor(process.uptime()),
-    platform_uptime_started_at: new Date(SERVER_START_TIME).toISOString(),
-  };
+  // The deadline covers the whole operation, including the Prisma-to-pool
+  // fallback branch, so a slow primary query cannot consume the budget and
+  // leave the fallback unbounded.
+  return withDeadline(
+    (async () => {
+      let totalRegisteredUsers;
+      let activeTokens;
+
+      try {
+        [totalRegisteredUsers, activeTokens] = await prisma.$transaction([
+          prisma.user.count(),
+          prisma.user.count({ where: { flaggedAt: null } }),
+        ]);
+      } catch (error) {
+        if (!shouldFallbackToLocalRegistry(error)) throw error;
+
+        const totalCountRow = await poolGet(
+          'SELECT COUNT(*) AS totalCount FROM username_registry',
+        );
+        const activeCountRow = await poolGet(
+          'SELECT COUNT(*) AS activeCount FROM username_registry WHERE flagged_at IS NULL',
+        );
+        totalRegisteredUsers = Number(totalCountRow?.totalCount || 0);
+        activeTokens = Number(activeCountRow?.activeCount || 0);
+      }
+
+      return {
+        total_registered_users: totalRegisteredUsers,
+        active_tokens: activeTokens,
+        platform_uptime_seconds: Math.floor(process.uptime()),
+        platform_uptime_started_at: new Date(SERVER_START_TIME).toISOString(),
+      };
+    })(),
+    effectiveDeadlineMs,
+    { operation: 'fetchAdminStats' },
+  );
 }
 
 module.exports = {
@@ -275,4 +308,6 @@ module.exports = {
   fetchAdminStats,
   formatUnits,
   SERVER_START_TIME,
+  DEFAULT_STATS_DEADLINE_MS,
+  isDeadlineError,
 };

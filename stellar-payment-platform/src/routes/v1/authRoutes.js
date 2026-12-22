@@ -13,6 +13,43 @@ module.exports = (redisClient) => {
 
   const makeKey = (email) => `email_verification:${email.toLowerCase()}`;
 
+  // Atomically compare-and-delete the stored challenge so a code can be
+  // consumed at most once, even under concurrent confirm requests.
+  // Returns 1 when the stored value matched and was deleted, 0 otherwise.
+  const CONSUME_SCRIPT = `
+    local stored = redis.call('GET', KEYS[1])
+    if not stored then
+      return 0
+    end
+    if stored ~= ARGV[1] then
+      return 0
+    end
+    redis.call('DEL', KEYS[1])
+    return 1
+  `;
+
+  const consumeChallenge = async (key, code) => {
+    if (typeof redisClient.eval === 'function') {
+      const result = await redisClient.eval(CONSUME_SCRIPT, {
+        keys: [key],
+        arguments: [String(code)],
+      });
+      return Number(result) === 1;
+    }
+    // Fallback for clients without EVAL support: GETDEL is atomic and
+    // guarantees single-use, though a mismatched code also consumes the
+    // challenge (the caller must request a new one).
+    if (typeof redisClient.getDel === 'function') {
+      const stored = await redisClient.getDel(key);
+      return stored !== null && stored !== undefined && stored === String(code);
+    }
+    if (typeof redisClient.getdel === 'function') {
+      const stored = await redisClient.getdel(key);
+      return stored !== null && stored !== undefined && stored === String(code);
+    }
+    throw new ApiError('SERVICE_UNAVAILABLE', 'Redis client does not support atomic verification');
+  };
+
   // Redis holds the OTPs, so an unconfigured client is reported before the
   // payload is inspected.
   const requireRedis = (req, res, next) => {
@@ -83,12 +120,17 @@ router.post('/verify-email/confirm', requireRedis, requireJson, validateSchema({
         return next(new ApiError('NOT_FOUND', 'Verification code not found or expired'));
       }
 
-      if (stored !== code) {
+      if (stored !== String(code)) {
         return next(new ApiError('INVALID_INPUT', 'Invalid verification code'));
       }
 
-      // On success, remove key
-      await redisClient.del(key);
+      // Atomically consume the challenge so it cannot be replayed or used by
+      // a concurrent request. A failed consumption means another request won
+      // the race or the challenge expired in between.
+      const consumed = await consumeChallenge(key, code);
+      if (!consumed) {
+        return next(new ApiError('CONFLICT', 'Verification code has already been used or expired'));
+      }
 
       // Issue a signed RS256 JWT so the caller can authenticate subsequent requests.
       let token = null;
