@@ -109,3 +109,46 @@ export interface PaymentSummaryValidation {
   /** Recovery choices relevant to the current validation state. */
   recovery: RecoveryChoice[];
 }
+
+/**
+ * Browser share action for payment receipts (issue #524):
+ *
+ * Payment receipts can be shared through the browser's Web Share API when
+ * available. The shared payload is derived from the receipt and must be
+ * scoped to the currently selected account and network so stale receipt data
+ * is never shared after an account or network change.
+ *
+ * - `title` and `text` are user-facing copy describing the receipt.
+ * - `url` is an optional link to the receipt; it must not embed credentials,
+ *   signing material, or private payloads.
+ * - `accountId` and `network` identify the scope the receipt belongs to so
+ *   clients can discard the payload if the selection changes before sharing.
+ *
+ * Sharing must never include credentials, signing material, private payloads,
+ * or sensitive account data. When the Web Share API is unavailable, clients
+ * should fall back to copying the same safe payload.
+ */
+export interface PaymentReceiptSharePayload {
+  /** User-facing title for the shared receipt. */
+  title: string;
+  /** User-facing text describing the receipt; must be free of sensitive data. */
+  text: string;
+  /** Optional link to the receipt; must not embed credentials or private payloads. */
+  url?: string;
+  /** Account the receipt belongs to; used to discard stale payloads. */
+  accountId: string;
+  /** Network the receipt belongs to; used to discard stale payloads. */
+  network: string;
+}
+
+/**
+ * Outcome of a browser share action for a payment receipt. `status`
+ * distinguishes a completed share from a user cancellation, an unsupported
+ * browser, or a failed share so clients can present actionable guidance.
+ */
+export interface PaymentReceiptShareResult {
+  /** Result status of the share action. */
+  status: 'shared' | 'cancelled' | 'unsupported' | 'error';
+  /** Actionable, user-safe message describing the outcome when not shared. */
+  message?: string;
+}
