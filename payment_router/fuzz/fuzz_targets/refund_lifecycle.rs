@@ -164,6 +164,10 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
+
+        // After every operation the contract must remain fully funded: its token
+        // balance must cover the total outstanding refund liability.
+        assert_refunds_fully_funded(&client, &token_client, &users);
     }
 
     // Final invariant: balances are non-negative and token balance is consistent.

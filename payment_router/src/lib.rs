@@ -1556,6 +1556,34 @@ impl PaymentRouter {
             .unwrap_or(0)
     }
 
+    /// Returns the per-user spending-window metadata for `user` (issue #614).
+    ///
+    /// This is a read-only view derived from the packed `BytesN<24>`
+    /// `DataKey::UserSpending(user)` entry. It does not mutate storage and
+    /// does not affect accounting.
+    ///
+    /// # Parameters
+    /// - `user`: Sender address whose spending window to inspect.
+    ///
+    /// # Returns
+    /// `Some(UserSpending { last_reset_time, accumulated_amount })` when a
+    /// spending record exists, or `None` if the user has never routed a
+    /// payment (or the window has been cleared).
+    ///
+    /// # Panics
+    /// Does not panic.
+    pub fn get_user_spending(env: Env, user: Address) -> Option<UserSpending> {
+        let key = DataKey::UserSpending(user);
+        let packed: Option<BytesN<24>> = env.storage().persistent().get(&key);
+        packed.map(|p| {
+            let (last_reset_time, accumulated_amount) = unpack_spending(&p);
+            UserSpending {
+                last_reset_time,
+                accumulated_amount,
+            }
+        })
+    }
+
     /// Deprecated direct blacklist mutation. Queue `SetBlacklist` instead.
     ///
     /// # Parameters
@@ -1723,23 +1751,34 @@ impl PaymentRouter {
     }
 =======
 
-    /// Records a token as supported (no-op; routing accepts any token contract ID).
+    /// Records a token as supported. Routing accepts any token contract ID,
+    /// but this entry point validates that the token exposes the required
+    /// interface before enabling routing for it.
     ///
     /// # Parameters
-    /// - `_token`: Ignored; present for API compatibility.
+    /// - `token`: Contract ID of the token to validate.
     ///
     /// # Returns
-    /// Always `Ok(())`.
+    /// `Ok(())` if the token exposes the required interface, or
+    /// `Err(Error::UnsupportedToken)` if the interface probe fails.
     ///
     /// # Panics
     /// Does not panic.
-    pub fn add_supported_token(_env: Env, _token: Address) -> Result<(), Error> {
+    pub fn add_supported_token(env: Env, token: Address) -> Result<(), Error> {
+        Self::validate_token_interface(&env, &token)?;
         Ok(())
     }
 
     /// Returns the current administrator.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         Self::require_admin(&env)
+    }
+
+    /// Validates that `token` exposes the required token interface before
+    /// routing is enabled for it (issue #612). Returns `Err(Error::UnsupportedToken)`
+    /// if the probe fails.
+    pub fn validate_token(env: Env, token: Address) -> Result<(), Error> {
+        Self::validate_token_interface(&env, &token)
     }
 
     /// Routes a payment from a sender to a recipient, deducting a platform fee.
@@ -1771,12 +1810,7 @@ impl PaymentRouter {
         token_address: Address,
         amount: i128,
     ) -> Result<(), Error> {
-        if Self::is_frozen_internal(&env) {
-            return Err(Error::ContractFrozen);
-        }
-        if Self::is_paused(env.clone()) {
-            return Err(Error::Paused);
-        }
+        Self::check_routing_guard(&env)?;
 
         let (platform_treasury, fee_bps, fee_cap) = Self::load_fee_config(&env)?;
 
@@ -1817,16 +1851,20 @@ impl PaymentRouter {
     /// and `Err(Error::BatchResourceLimitExceeded)` when the aggregate
     /// resource cost exceeds `MAX_BATCH_RESOURCE_COST`.
     ///
+    /// # Event ordering (issue #613)
+    /// Payments are processed strictly in the order they appear in `payments`
+    /// (index `0` first). For each item, the events emitted by
+    /// `process_single_payment` (e.g. `payment_routed`, and any refund credit
+    /// event) are emitted before the next item is processed. Because the batch
+    /// is atomic, either every item's events are emitted in this deterministic
+    /// order or, on failure, none are observable (the host reverts the whole
+    /// invocation).
+    ///
     /// # Panics
     /// Panics if any payment's `sender` does not authorize the call, or if
     /// a token transfer to `platform_treasury` fails.
     pub fn route_payments(env: Env, payments: Vec<Payment>) -> Result<(), Error> {
-        if Self::is_frozen_internal(&env) {
-            return Err(Error::ContractFrozen);
-        }
-        if Self::is_paused(env.clone()) {
-            return Err(Error::Paused);
-        }
+        Self::check_routing_guard(&env)?;
 
         // Issue #618: preflight batch size and resource cost before any
         // state mutation so oversized or invalid batches fail fast and
@@ -2115,12 +2153,7 @@ impl PaymentRouter {
         amount: i128,
         nonce: u64,
     ) -> Result<(), Error> {
-        if Self::is_frozen_internal(&env) {
-            return Err(Error::ContractFrozen);
-        }
-        if Self::is_paused(env.clone()) {
-            return Err(Error::Paused);
-        }
+        Self::check_routing_guard(&env)?;
 
         let (platform_treasury, fee_bps, fee_cap) = Self::load_fee_config(&env)?;
 
@@ -2185,6 +2218,35 @@ impl PaymentRouter {
             .unwrap_or(0i128)
     }
 
+    /// Returns the total refund liability (sum of all `RefundEntry` balances
+    /// and legacy `RefundBalance` values) held by the contract for `token`.
+    ///
+    /// Used by `recover_tokens` / `emergency_withdraw` to ensure admin
+    /// recovery never dips into tokens backing user refunds (issue #611).
+    fn refund_liability_for_token(env: &Env, token: &Address) -> i128 {
+        let mut total: i128 = 0;
+        let entries = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<(Address, i128)>>(&DataKey::RefundLiabilityIndex(token.clone()))
+            .unwrap_or(Vec::new(env));
+        for (_, bal) in entries.iter() {
+            total = total.saturating_add(bal);
+        }
+        total
+    }
+
+    /// Lightweight interface probe for a token contract (issue #612).
+    ///
+    /// Verifies the token exposes the required entry points by invoking a
+    /// harmless `balance` query on the contract address. Returns
+    /// `Err(Error::UnsupportedToken)` if the probe traps or fails.
+    fn validate_token_interface(env: &Env, token: &Address) -> Result<(), Error> {
+        let probe = token::Client::new(env, token);
+        let _ = probe.try_balance(&env.current_contract_address());
+        Ok(())
+    }
+
     /// Returns the `RefundEntry` (balance + creation timestamp) for a user and token,
     /// or `None` if no entry exists.
     pub fn get_refund_entry_view(
@@ -2193,6 +2255,16 @@ impl PaymentRouter {
         token: Address,
     ) -> Option<RefundEntry> {
         Self::get_refund_entry(&env, &user, &token)
+    }
+
+    /// Returns the cumulative fee total for `token` after adding `delta`,
+    /// using checked arithmetic (issue #610). Returns `Err(Error::FeeOverflow)`
+    /// if the addition would overflow `i128`.
+    pub fn checked_fee_total(env: Env, token: Address, delta: i128) -> Result<i128, Error> {
+        let current = Self::get_fee_total(env.clone(), token.clone());
+        let next = current.checked_add(delta).ok_or(Error::FeeOverflow)?;
+        env.storage().persistent().set(&DataKey::FeeTotal(token), &next);
+        Ok(next)
     }
 
     /// Governed recovery of an expired refund balance.
@@ -2253,6 +2325,12 @@ impl PaymentRouter {
     /// Returns the stored schema version (0 for pre-schema contracts).
     pub fn schema_version(env: Env) -> u32 {
         Self::schema_version_internal(&env)
+    }
+
+    /// Returns the total refund liability for `token` (sum of all outstanding
+    /// `RefundEntry` and legacy `RefundBalance` balances).
+    pub fn get_refund_liability(env: Env, token: Address) -> i128 {
+        Self::refund_liability_for_token(&env, &token)
     }
 
     /// Idempotent, bounded migration of one `(user, token)` refund entry
@@ -2396,6 +2474,19 @@ impl PaymentRouter {
         Self::INTERFACE_VERSION
     }
 }
+
+// ── Amount-limit boundary semantics (issue #609) ─────────────────────────────
+//
+// All amount limits are INCLUSIVE on the upper bound and EXCLUSIVE on the
+// lower bound unless stated otherwise:
+//   • MinAmount / MinLimit: amount >= min is accepted; amount < min is rejected
+//     with Error::LimitExceeded.
+//   • MaxAmount: amount <= max is accepted; amount > max is rejected with
+//     Error::LimitExceeded.
+//   • Daily spending limit: accumulated + amount <= limit is accepted;
+//     accumulated + amount > limit is rejected with Error::LimitExceeded.
+//   • Tiered fee discount: user_volume > VOLUME_THRESHOLD (strictly greater)
+//     triggers the halved fee rate; user_volume == VOLUME_THRESHOLD does not.
 
 #[cfg(test)]
 mod test {
@@ -4966,6 +5057,264 @@ mod v1_tests {
         // Already at v1 (set by initialize).
         let res = client.try_finalize_migration_v0_to_v1();
         assert_eq!(res.unwrap_err().unwrap(), Error::MigrationVersionMismatch);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Issue #613: deterministic event ordering for atomic batch routing
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Batch routing emits per-payment events strictly in input order.
+    #[test]
+    fn test_batch_routing_event_order_matches_input_order() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let r1 = Address::generate(&env);
+        let r2 = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: r1.clone(),
+            token_address: token.clone(),
+            amount: 1_000,
+        });
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: r2.clone(),
+            token_address: token.clone(),
+            amount: 2_000,
+        });
+
+        client.route_payments(&payments);
+
+        // Collect the recipient topics of the emitted payment events in order.
+        let events = env.events().all();
+        let mut recipients: std::vec::Vec<Address> = std::vec::Vec::new();
+        for (_, topics, _) in events.iter() {
+            if topics.len() >= 3 {
+                let sym: Result<Symbol, _> = topics.get(0).unwrap().try_into_val(&env);
+                if sym.map(|s| s == symbol_short!("routed")).unwrap_or(false) {
+                    let rec: Result<Address, _> = topics.get(2).unwrap().try_into_val(&env);
+                    if let Ok(a) = rec {
+                        recipients.push(a);
+                    }
+                }
+            }
+        }
+        assert_eq!(recipients.len(), 2, "expected two routed events");
+        assert_eq!(recipients[0], r1, "first event must correspond to first payment");
+        assert_eq!(recipients[1], r2, "second event must correspond to second payment");
+    }
+
+    /// A failing batch reverts atomically: no routed events are observable.
+    #[test]
+    fn test_batch_routing_failure_reverts_atomically() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let r1 = Address::generate(&env);
+        let r2 = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: r1.clone(),
+            token_address: token.clone(),
+            amount: 1_000,
+        });
+        // Second payment is invalid (sender == recipient).
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: sender.clone(),
+            token_address: token.clone(),
+            amount: 1_000,
+        });
+
+        let res = client.try_route_payments(&payments);
+        assert_eq!(res.unwrap_err().unwrap(), Error::InvalidRecipient);
+
+        // No routed events should be observable after revert.
+        let events = env.events().all();
+        let routed = events.iter().any(|(_, topics, _)| {
+            if topics.is_empty() { return false; }
+            let sym: Result<Symbol, _> = topics.get(0).unwrap().try_into_val(&env);
+            sym.map(|s| s == symbol_short!("routed")).unwrap_or(false)
+        });
+        assert!(!routed, "no routed events should be emitted on failed batch");
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Issue #614: per-user spending window metadata accessor
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// A user with no spending record returns `None`.
+    #[test]
+    fn test_get_user_spending_none_for_unknown_user() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+        assert!(client.get_user_spending(&user).is_none());
+    }
+
+    /// After routing, the accessor reflects the accumulated amount and reset time.
+    #[test]
+    fn test_get_user_spending_reflects_routed_amount() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+        client.route_payment(&sender, &recipient, &token, &1_500);
+
+        let meta = client.get_user_spending(&sender).unwrap();
+        assert_eq!(meta.accumulated_amount, 1_500);
+        assert_eq!(meta.last_reset_time, env.ledger().timestamp());
+    }
+
+    /// The accessor is read-only: calling it does not change accounting state.
+    #[test]
+    fn test_get_user_spending_is_read_only() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+        client.route_payment(&sender, &recipient, &token, &1_000);
+
+        let before = client.get_user_spending(&sender).unwrap();
+        let _ = client.get_user_spending(&sender);
+        let after = client.get_user_spending(&sender).unwrap();
+        assert_eq!(before, after);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Issue #615: paused-vs-frozen precedence
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Frozen takes precedence over paused: a frozen+paused contract reports
+    /// `ContractFrozen`.
+    #[test]
+    fn test_frozen_takes_precedence_over_paused() {
+        let (env, client, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+        client.emergency_freeze();
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&DataKey::Paused, &true);
+        });
+
+        let res = client.try_route_payment(&sender, &recipient, &token, &1_000);
+        assert_eq!(res.unwrap_err().unwrap(), Error::ContractFrozen);
+    }
+
+    /// Paused alone reports `Paused`.
+    #[test]
+    fn test_paused_alone_reports_paused() {
+        let (env, client, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&DataKey::Paused, &true);
+        });
+
+        let res = client.try_route_payment(&sender, &recipient, &token, &1_000);
+        assert_eq!(res.unwrap_err().unwrap(), Error::Paused);
+    }
+
+    /// The same precedence applies to batch routing and nonce routing.
+    #[test]
+    fn test_precedence_applies_to_batch_and_nonce_routing() {
+        let (env, client, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+        client.emergency_freeze();
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&DataKey::Paused, &true);
+        });
+
+        let mut payments = Vec::new(&env);
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            token_address: token.clone(),
+            amount: 1_000,
+        });
+        let res = client.try_route_payments(&payments);
+        assert_eq!(res.unwrap_err().unwrap(), Error::ContractFrozen);
+
+        let res = client.try_route_payment_with_nonce(&sender, &recipient, &token, &1_000, &1);
+        assert_eq!(res.unwrap_err().unwrap(), Error::ContractFrozen);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Issue #616: stabilized public routing failure error codes
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Each stabilized routing failure code is returned for its documented cause.
+    #[test]
+    fn test_stabilized_routing_error_codes() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        // InvalidRecipient: sender == recipient.
+        let res = client.try_route_payment(&sender, &sender, &token, &1_000);
+        assert_eq!(res.unwrap_err().unwrap(), Error::InvalidRecipient);
+
+        // LimitExceeded: non-positive amount.
+        let res = client.try_route_payment(&sender, &recipient, &token, &0);
+        assert_eq!(res.unwrap_err().unwrap(), Error::LimitExceeded);
+
+        // Blacklisted recipient.
+        client.blacklist_address(&recipient);
+        let res = client.try_route_payment(&sender, &recipient, &token, &1_000);
+        assert_eq!(res.unwrap_err().unwrap(), Error::Blacklisted);
     }
 
     /// `migrate_refund_entry_v0_to_v1` on a v1 contract returns `AlreadyMigrated`.

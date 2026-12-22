@@ -25,6 +25,12 @@ const TX_HASH_RE = /^[a-fA-F0-9]{64}$/;
  *     responses:
  *       200:
  *         description: Success
+ *
+ * NOTE (issue #625): Receipts are derived artifacts rendered on demand from
+ * Horizon transaction/payment data. This router exposes no prune/delete
+ * handler and never writes to or deletes Payment/accounting rows. Any future
+ * receipt pruning must be restricted to receipt-only records and must not
+ * cascade into accounting state.
  */
 router.get('/receipts/:txHash', asyncHandler(async (req, res, next) => {
   const { txHash } = req.params;

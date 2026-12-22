@@ -22,6 +22,8 @@ const {
   runCleanup,
   scheduleCleanupJob,
   STALE_THRESHOLD_DAYS,
+  IDEMPOTENCY_RETENTION_DAYS,
+  IDEMPOTENCY_PURGE_BATCH_SIZE,
 } = require('../src/cleanup-cron');
 
 describe('runCleanup', () => {
@@ -33,6 +35,9 @@ describe('runCleanup', () => {
       },
       webhookDLQ: {
         deleteMany: jest.fn().mockResolvedValue({ count: 2 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 5 }),
       },
     };
 
@@ -49,7 +54,7 @@ describe('runCleanup', () => {
       }
     }
 
-    expect(result).toEqual({ pruned: 3, flagged: 1, dlqPruned: 2 });
+    expect(result).toEqual({ pruned: 3, flagged: 1, dlqPruned: 2, idempotencyPruned: 5 });
 
     expect(logger.info).toHaveBeenCalledWith('Purge completed', {
       table: 'User',
@@ -63,6 +68,9 @@ describe('runCleanup', () => {
     });
     expect(logger.info).toHaveBeenCalledWith('[cleanup-cron] Pruned old webhook DLQ entries', {
       count: 2,
+    });
+    expect(logger.info).toHaveBeenCalledWith('[cleanup-cron] Pruned expired idempotency records', {
+      count: 5,
     });
 
     const deleteWhere = prisma.user.deleteMany.mock.calls[0][0].where;
@@ -94,6 +102,9 @@ describe('runCleanup', () => {
       webhookDLQ: {
         deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
     };
 
     await runCleanup(prisma);
@@ -115,6 +126,9 @@ describe('runCleanup', () => {
       webhookDLQ: {
         deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
     };
 
     try {
@@ -129,6 +143,216 @@ describe('runCleanup', () => {
     const expected = new Date();
     expected.setDate(expected.getDate() - 30);
     expect(Math.abs(cutoff.getTime() - expected.getTime())).toBeLessThan(2000);
+  });
+
+  it('purges only expired idempotency records using the retention cutoff', async () => {
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 4 }),
+      },
+    };
+
+    const result = await runCleanup(prisma);
+
+    expect(result.idempotencyPruned).toBe(4);
+    expect(prisma.idempotencyRecord.deleteMany).toHaveBeenCalledTimes(1);
+
+    const where = prisma.idempotencyRecord.deleteMany.mock.calls[0][0].where;
+    expect(where.createdAt.lt).toBeInstanceOf(Date);
+    const expected = new Date();
+    expected.setDate(expected.getDate() - IDEMPOTENCY_RETENTION_DAYS);
+    expect(Math.abs(where.createdAt.lt.getTime() - expected.getTime())).toBeLessThan(2000);
+    // Only expired records are targeted; no other filter narrows the purge.
+    expect(Object.keys(where)).toEqual(['createdAt']);
+  });
+
+  it('defaults idempotency retention to 24 hours when unset', async () => {
+    const previousRetention = process.env.IDEMPOTENCY_RETENTION_HOURS;
+    delete process.env.IDEMPOTENCY_RETENTION_HOURS;
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+
+    try {
+      await runCleanup(prisma);
+    } finally {
+      if (previousRetention === undefined) {
+        delete process.env.IDEMPOTENCY_RETENTION_HOURS;
+      } else {
+        process.env.IDEMPOTENCY_RETENTION_HOURS = previousRetention;
+      }
+    }
+
+    const cutoff = prisma.idempotencyRecord.deleteMany.mock.calls[0][0].where.createdAt.lt;
+    const expected = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    expect(Math.abs(cutoff.getTime() - expected.getTime())).toBeLessThan(2000);
+  });
+
+  it('honours IDEMPOTENCY_RETENTION_HOURS when configured', async () => {
+    const previousRetention = process.env.IDEMPOTENCY_RETENTION_HOURS;
+    process.env.IDEMPOTENCY_RETENTION_HOURS = '6';
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+
+    try {
+      await runCleanup(prisma);
+    } finally {
+      if (previousRetention === undefined) {
+        delete process.env.IDEMPOTENCY_RETENTION_HOURS;
+      } else {
+        process.env.IDEMPOTENCY_RETENTION_HOURS = previousRetention;
+      }
+    }
+
+    const cutoff = prisma.idempotencyRecord.deleteMany.mock.calls[0][0].where.createdAt.lt;
+    const expected = new Date(Date.now() - 6 * 60 * 60 * 1000);
+    expect(Math.abs(cutoff.getTime() - expected.getTime())).toBeLessThan(2000);
+  });
+
+  it('falls back to the default retention for invalid IDEMPOTENCY_RETENTION_HOURS values', async () => {
+    const previousRetention = process.env.IDEMPOTENCY_RETENTION_HOURS;
+    process.env.IDEMPOTENCY_RETENTION_HOURS = 'not-a-number';
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+
+    try {
+      await runCleanup(prisma);
+    } finally {
+      if (previousRetention === undefined) {
+        delete process.env.IDEMPOTENCY_RETENTION_HOURS;
+      } else {
+        process.env.IDEMPOTENCY_RETENTION_HOURS = previousRetention;
+      }
+    }
+
+    const cutoff = prisma.idempotencyRecord.deleteMany.mock.calls[0][0].where.createdAt.lt;
+    const expected = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    expect(Math.abs(cutoff.getTime() - expected.getTime())).toBeLessThan(2000);
+  });
+
+  it('bounds each idempotency purge batch and loops until drained', async () => {
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest
+          .fn()
+          .mockResolvedValueOnce({ count: IDEMPOTENCY_PURGE_BATCH_SIZE })
+          .mockResolvedValueOnce({ count: IDEMPOTENCY_PURGE_BATCH_SIZE })
+          .mockResolvedValueOnce({ count: 2 }),
+      },
+    };
+
+    const result = await runCleanup(prisma);
+
+    expect(prisma.idempotencyRecord.deleteMany).toHaveBeenCalledTimes(3);
+    for (const call of prisma.idempotencyRecord.deleteMany.mock.calls) {
+      expect(call[0].take).toBe(IDEMPOTENCY_PURGE_BATCH_SIZE);
+    }
+    expect(result.idempotencyPruned).toBe(IDEMPOTENCY_PURGE_BATCH_SIZE * 2 + 2);
+  });
+
+  it('stops looping when a batch returns zero rows', async () => {
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+
+    const result = await runCleanup(prisma);
+
+    expect(prisma.idempotencyRecord.deleteMany).toHaveBeenCalledTimes(1);
+    expect(result.idempotencyPruned).toBe(0);
+  });
+
+  it('does not log idempotency record contents when purging', async () => {
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 7 }),
+      },
+    };
+
+    await runCleanup(prisma);
+
+    const idempotencyLogCalls = logger.info.mock.calls.filter(
+      ([message]) => message === '[cleanup-cron] Pruned expired idempotency records',
+    );
+    expect(idempotencyLogCalls.length).toBeGreaterThan(0);
+    for (const [, payload] of idempotencyLogCalls) {
+      expect(payload).toEqual({ count: expect.any(Number) });
+    }
+  });
+
+  it('propagates idempotency purge failures to the caller', async () => {
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockRejectedValue(new Error('idempotency store unavailable')),
+      },
+    };
+
+    await expect(runCleanup(prisma)).rejects.toThrow('idempotency store unavailable');
   });
 });
 
@@ -159,6 +383,9 @@ describe('scheduleCleanupJob', () => {
       webhookDLQ: {
         deleteMany: jest.fn().mockResolvedValue({ count: 4 }),
       },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 3 }),
+      },
     };
 
     scheduleCleanupJob(prisma);
@@ -166,6 +393,7 @@ describe('scheduleCleanupJob', () => {
 
     expect(prisma.user.deleteMany).toHaveBeenCalledTimes(1);
     expect(prisma.webhookDLQ.deleteMany).toHaveBeenCalledTimes(1);
+    expect(prisma.idempotencyRecord.deleteMany).toHaveBeenCalledTimes(1);
     expect(logger.info).toHaveBeenCalledWith('Purge completed', {
       table: 'User',
       operation: 'deleteMany',
@@ -180,7 +408,8 @@ describe('scheduleCleanupJob', () => {
       pruned: 2,
       flagged: 1,
       dlqPruned: 4,
-      total: 7,
+      idempotencyPruned: 3,
+      total: 10,
     });
   });
 
@@ -198,12 +427,43 @@ describe('scheduleCleanupJob', () => {
       webhookDLQ: {
         deleteMany: jest.fn(),
       },
+      idempotencyRecord: {
+        deleteMany: jest.fn(),
+      },
     };
 
     scheduleCleanupJob(prisma);
     await scheduledCallback();
 
     expect(logger.error).toHaveBeenCalledWith('[cleanup-cron] Sweep failed:', 'db down');
+  });
+
+  it('logs an error when the idempotency purge fails', async () => {
+    let scheduledCallback;
+    cron.schedule.mockImplementation((expr, cb) => {
+      scheduledCallback = cb;
+    });
+
+    const prisma = {
+      user: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
+        deleteMany: jest.fn().mockRejectedValue(new Error('idempotency store unavailable')),
+      },
+    };
+
+    scheduleCleanupJob(prisma);
+    await scheduledCallback();
+
+    expect(logger.error).toHaveBeenCalledWith(
+      '[cleanup-cron] Sweep failed:',
+      'idempotency store unavailable',
+    );
   });
 });
 
@@ -219,6 +479,9 @@ describe('cleanup job shutdown', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
       webhookDLQ: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      idempotencyRecord: {
         deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
     };
@@ -278,6 +541,7 @@ describe('cleanup job shutdown', () => {
 
     expect(prisma.user.deleteMany).not.toHaveBeenCalled();
     expect(prisma.webhookDLQ.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.idempotencyRecord.deleteMany).not.toHaveBeenCalled();
   });
 
   it('treats a second stop call as a no-op', async () => {

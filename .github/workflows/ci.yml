@@ -279,6 +279,67 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # Per-workspace test coverage artifacts (issue #589). Runs each workspace's
+  # test suite with coverage enabled and uploads a separate artifact per
+  # workspace so coverage is never merged into a single opaque bundle. Fails
+  # visibly when a workspace that declares a test script produces no coverage
+  # output. Artifacts contain only coverage reports (no env/secrets).
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - backend
+          - payment-dashboard
+          - packages/types
+          - contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Run workspace tests with coverage
+        id: test
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "${WORKSPACE}" ]; then
+            echo "Workspace directory '${WORKSPACE}' not found; skipping"
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! node -e "const p=require('./${WORKSPACE}/package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
+            echo "Workspace '${WORKSPACE}' declares no test script; skipping"
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          npm run test --workspace "${WORKSPACE}" -- --coverage
+      - name: Verify coverage output exists (fail-closed)
+        if: steps.test.outputs.has_tests == 'true'
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "${WORKSPACE}/coverage" ] || [ -z "$(ls -A "${WORKSPACE}/coverage" 2>/dev/null)" ]; then
+            echo "Expected coverage output for workspace '${WORKSPACE}' was not produced" >&2
+            exit 1
+          fi
+          echo "Coverage output present for workspace '${WORKSPACE}'"
+      - name: Upload per-workspace coverage artifact
+        if: steps.test.outputs.has_tests == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.workspace }}
+          path: ${{ matrix.workspace }}/coverage/**
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     needs: changes
     if: needs.changes.outputs.build == 'true'

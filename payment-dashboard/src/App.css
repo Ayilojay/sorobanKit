@@ -634,6 +634,32 @@
   }
 }
 
+.advanced-options {
+  margin-top: 0.75rem;
+}
+
+.advanced-options-toggle {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.advanced-options-toggle:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.advanced-options-panel {
+  margin-top: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--color-border, #D1D5DB);
+  border-radius: 8px;
+}
+
 /* Reduced-motion fallback: keep functional feedback (visibility, color, focus rings) but drop motion. */
 @media (prefers-reduced-motion: reduce) {
   .registration .hero-panel,
@@ -665,4 +691,304 @@
   .help-action-panel.is-visible {
     transform: none;
   }
+}
+
+/* Visually hidden utility: keeps content available to assistive tech without showing it. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Header account and network status summary */
+.header-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.header-status__account {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.header-status__account-label {
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 18ch;
+}
+
+.header-status__address {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 16ch;
+}
+
+.header-status__network {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.header-status__connection {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--status-neutral-border);
+  background: var(--status-neutral-bg);
+  color: var(--status-neutral-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.header-status__connection--online {
+  border-color: var(--status-success-border);
+  background: var(--status-success-bg);
+  color: var(--status-success-ink);
+}
+
+.header-status__connection--degraded {
+  border-color: var(--status-warning-border, var(--status-neutral-border));
+  background: var(--status-warning-bg, var(--status-neutral-bg));
+  color: var(--status-warning-ink, var(--status-neutral-ink));
+}
+
+.header-status__connection--offline {
+  border-color: var(--status-neutral-border);
+  background: var(--status-neutral-bg);
+  color: var(--status-neutral-ink);
+}
+
+.header-status__connection--error {
+  border-color: var(--status-error-border);
+  background: var(--status-error-bg);
+  color: var(--status-error-ink);
+}
+
+.header-status__connection-icon {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.header-status__connection--degraded .header-status__connection-icon {
+  border-radius: 2px;
+}
+
+.header-status__connection--offline .header-status__connection-icon {
+  background: transparent;
+  border: 2px solid currentColor;
+}
+
+.header-status__connection--error .header-status__connection-icon {
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+.header-status__retry {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.header-status__retry:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 4px var(--ring);
+}
+
+@media (max-width: 720px) {
+  .header-status {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px 8px;
+  }
+
+  .header-status__account-label {
+    max-width: 14ch;
+  }
+
+  .header-status__address {
+    max-width: 12ch;
+  }
+
+  .header-status__connection {
+    padding: 3px 8px;
+  }
+}
+
+/* Status pill: always pairs token color with an icon and a text label. */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--status-neutral-border);
+  background: var(--status-neutral-bg);
+  color: var(--status-neutral-ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.status-pill__icon {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.status-pill--success {
+  border-color: var(--status-success-border);
+  background: var(--status-success-bg);
+  color: var(--status-success-ink);
+}
+
+.status-pill--warning {
+  border-color: var(--status-warning-border, var(--status-neutral-border));
+  background: var(--status-warning-bg, var(--status-neutral-bg));
+  color: var(--status-warning-ink, var(--status-neutral-ink));
+}
+
+.status-pill--warning .status-pill__icon {
+  border-radius: 2px;
+}
+
+.status-pill--error {
+  border-color: var(--status-error-border);
+  background: var(--status-error-bg);
+  color: var(--status-error-ink);
+}
+
+.status-pill--error .status-pill__icon {
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+.status-pill--neutral .status-pill__icon {
+  background: transparent;
+  border: 2px solid currentColor;
+}
+
+/* Compact density modifier for dense payment tables. */
+.payment-table--compact {
+  font-size: 12px;
+}
+
+.payment-table--compact th,
+.payment-table--compact td {
+  padding: 6px 8px;
+  line-height: 1.3;
+}
+
+.payment-table--compact thead th {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+.payment-table--compact tbody tr:focus-visible,
+.payment-table--compact tbody tr:focus-within {
+  outline: 2px solid var(--nova);
+  outline-offset: -2px;
+}
+
+.payment-table--compact a:focus-visible,
+.payment-table--compact button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+/* Analytics chart text alternative and expandable data table. */
+.chart-text-alternative {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.chart-text-alternative__summary {
+  margin: 0;
+}
+
+.chart-data-toggle {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink);
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chart-data-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 4px var(--ring);
+}
+
+.chart-data-table {
+  margin-top: 10px;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.chart-data-table caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 6px;
+  color: var(--muted);
+}
+
+.chart-data-table th,
+.chart-data-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.chart-data-table th {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.chart-data-table td {
+  color: var(--muted);
 }

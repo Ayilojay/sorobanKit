@@ -171,6 +171,12 @@ export interface Client {
   get_user_volume: ({user}: {user: string}, options?: MethodOptions) => Promise<AssembledTransaction<i128>>
 
   /**
+   * Construct and simulate a get_spending_window transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
+   * Returns the per-user spending window metadata for a given sender.
+   */
+  get_spending_window: ({user}: {user: string}, options?: MethodOptions) => Promise<AssembledTransaction<SpendingWindow>>
+
+  /**
    * Construct and simulate a blacklist_address transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Adds an address to the blacklist. Admin-only.
    */
@@ -284,6 +290,7 @@ export class Client extends ContractClient {
         set_fee_config: this.txFromJSON<Result<void>>,
         transfer_admin: this.txFromJSON<Result<void>>,
         get_user_volume: this.txFromJSON<i128>,
+        get_spending_window: this.txFromJSON<SpendingWindow>,
         blacklist_address: this.txFromJSON<Result<void>>,
         emergency_withdraw: this.txFromJSON<Result<void>>,
         add_supported_token: this.txFromJSON<Result<void>>,

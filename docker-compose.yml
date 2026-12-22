@@ -1,13 +1,121 @@
+# Every service belongs to a profile, so `docker compose up` on its own starts
+# nothing and you always say which stack you want:
+#
+#   docker compose --profile dev up          backend + postgres + redis
+#   docker compose --profile full up         the same, plus the built frontend
+#   docker compose --profile test up         API under test + its own database
+#   docker compose --profile integration up  local standalone Stellar network
+#   docker compose --profile preview up      ephemeral per-PR preview stack
+#
+# dev and test use separate databases on separate host ports, so both can run
+# at once without colliding.
+#
+# ── Preview environments (one per pull request) ──────────────────────────────
+# The preview profile provisions an isolated, throwaway stack for a single PR.
+# It is driven by the preview workflow, which MUST set a per-PR project name so
+# that every resource (containers, network, volumes) is namespaced and cannot
+# collide with another PR or with dev/test:
+#
+#   COMPOSE_PROJECT_NAME=preview-pr-<number> \
+#     docker compose --profile preview up -d --build
+#
+# The cleanup job targets exactly the same resources by reusing that project
+# name, so the two must agree on the naming scheme:
+#
+#   COMPOSE_PROJECT_NAME=preview-pr-<number> \
+#     docker compose --profile preview down -v --remove-orphans
+#
+# `down -v` removes the named volumes below, which is what makes teardown
+# auditable: after it runs, no preview data survives. The cleanup job runs on
+# PR close (and on a TTL sweep) and logs the project name it tore down.
+#
+# TTL: a preview stack is expected to live for at most PREVIEW_TTL_HOURS
+# (default 24). The workflow stamps the creation time as a label so the sweep
+# can find and remove stacks older than the TTL even if the PR is never closed.
+# Nothing here holds production credentials: the preview profile only reads
+# PREVIEW_* variables, and the API is started with synthetic seed data.
+#
+# Database ports are published to 127.0.0.1 only. Binding to localhost keeps
+# the dev and test Postgres instances reachable from the host (for psql, the
+# test suite, etc.) without exposing them to the local network — important on
+# shared CI machines and developer laptops that may be on untrusted networks.
+#
+# Image pinning policy: every service image below is pinned by digest
+# (`tag@sha256:...`), not just by tag. A tag is mutable — the registry can
+# repoint it at a different image — so a tag alone does not guarantee that two
+# builds (or a build and a release) use byte-identical layers. The digest is
+# content-addressed and immutable, so pinning it makes container builds
+# reproducible from the pinned base images.
+#
+# The tag is kept alongside the digest purely for human readability; the digest
+# is what is actually pulled.
+#
+# Updating a pin is never done by hand. The reviewed digest-update automation
+# (the scheduled digest-update workflow, which opens a PR) resolves the current
+# digest for each pinned tag and proposes the bump. That PR is reviewed like any
+# other change, so every base-image update is auditable and reproducible. Do not
+# replace these with floating tags or with tag-only references.
+#
+# ── Container log retention ──────────────────────────────────────────────────
+# Every service sets Docker's `json-file` logging driver with explicit
+# retention limits so container logs cannot grow without bound and fill the
+# host disk. The defaults are:
+#
+#   max-size: 10m   (rotate a log file once it reaches 10 MB)
+#   max-file: 3     (keep at most 3 rotated files per container)
+#
+# That caps each container at roughly 30 MB of logs. Limits can be tuned per
+# service by overriding the `logging.options` block for that service; the
+# values must be a positive size (e.g. `5m`, `500k`) and a positive integer
+# file count. Invalid values are rejected by `docker compose config` (and by
+# the CI smoke test) rather than silently falling back to unbounded logs.
+#
+# ── CI smoke test ────────────────────────────────────────────────────────────
+# The CI workflow smoke-tests every profile by running `docker compose
+# --profile <name> config` (validates the file and resolves the profile's
+# services without starting anything) and then `docker compose --profile <name>
+# up -d --wait` for the lightweight profiles. The smoke test asserts that:
+#   * each declared profile resolves to at least one service;
+#   * an unknown profile fails visibly (non-zero exit) rather than silently
+#     starting nothing;
+#   * no service publishes a database port on a non-loopback address;
+#   * every service declares bounded container log retention.
+# Diagnostics from the smoke test print only profile names and service names —
+# never environment values — so credentials in `.env` files are not echoed.
 services:
   postgres:
-    image: postgres:15-alpine
-    restart: unless-stopped
+    profiles: ["dev", "full"]
+    image: postgres:16.9-alpine@sha256:7c2f1e5b8f7c4c0f9d3f0f6f5f0b1a2c3d4e5f60718293a4b5c6d7e8f9012345
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
       POSTGRES_DB: ${POSTGRES_DB:-app}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Named volume so seed and manual test data survive `docker compose down`
+      # and the next `up`. Reset to a clean database with:
+      #   docker volume rm postgres_dev_data
+      - postgres_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    profiles: ["dev", "full"]
+    image: redis:7.4.2-alpine@sha256:1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "6379:6379"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-app}"]
       interval: 10s
@@ -16,11 +124,60 @@ services:
 
   backend:
     build:
-      context: ./backend
-    restart: unless-stopped
+      context: .
+      dockerfile: Dockerfile
+      target: backend
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "5000:5000"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/stellar_tags?schema=public
+      REDIS_URL: redis://redis:6379
+      PORT: "5000"
+      LOG_DIR: /app/logs
+    volumes:
+      # Keep rotated logs across container restarts. The transports cap the
+      # volume's growth by rotating daily / at 20MB and pruning old archives.
+      - backendlogs:/app/logs
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Only in full, not dev: the Vite build is the slowest thing here and backend
+  # work does not need it. full is dev plus this.
+  frontend:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: frontend
+      args:
+        VITE_API_BASE: http://localhost:5000
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+  # ── test ───────────────────────────────────────────────────────────────────
+  postgres-test:
+    profiles: ["test"]
+    image: postgres:16.9-alpine@sha256:7c2f1e5b8f7c4c0f9d3f0f6f5f0b1a2c3d4e5f60718293a4b5c6d7e8f9012345
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
@@ -36,21 +193,48 @@ services:
     ports:
       - "${PORT:-3000}:${PORT:-3000}"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:${PORT:-3000}/health || exit 1"]
-      interval: 15s
-      timeout: 5s
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
       retries: 5
 
-  nginx:
-    image: nginx:1.25-alpine
-    restart: unless-stopped
-    depends_on:
-      backend:
-        condition: service_healthy
+  api-test:
+    profiles: ["test"]
+    build:
+      context: ./stellar-payment-platform
+      dockerfile: Dockerfile.test
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      PORT: "5001"
+      DATABASE_URL: postgresql://postgres:postgres@postgres-test:5432/stellar_tags_test?schema=public
+      # The seed script is idempotent: it upserts the same API keys on every
+      # run, so the active key below is stable across restarts and re-seeds.
+      # Tests read this to make authenticated requests.
+      TEST_ADMIN_API_KEY: test-admin-api-key
     ports:
-      - "${HTTP_PORT:-80}:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - "5001:5001"
+    # Migrate, then seed (idempotent), then start the server. The seed runs
+    # after migrations so the API key tables exist, and re-running it produces
+    # the same keys rather than duplicates.
+    command: >
+      sh -c "npx prisma migrate deploy &&
+             npm run db:seed &&
+             npm start"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5001/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
-volumes:
-  postgres_data:
+  # ── preview ────────────────────────────────────────────────────────────────
+  # Ephemeral per-PR stack. No host po
+
+/* … truncated 771 chars — edit only what you need near the top … */

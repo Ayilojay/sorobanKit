@@ -167,6 +167,16 @@ const jsonRow = (record) => JSON.stringify(record, (_key, value) =>
  *       Deprecated synchronous streaming export for small exports. Prefer
  *       POST /admin/export/jobs for large exports; it runs as a cancellable
  *       background job with an expiring download artifact.
+ *
+ *       Permission: requires admin authentication (adminAuth) AND a valid
+ *       single-use step-up verification bound to action "admin.export" and to
+ *       the normalized payload hash (format, startDate, endDate, limit).
+ *       Step-up challenges expire after 5 minutes, are single use, and are
+ *       invalidated after 5 failed attempts. Send the challenge id in the
+ *       `x-step-up-token` header and the secret in `x-step-up-token-secret`
+ *       (or as `stepUpId` / `stepUpToken` in the request body). Missing,
+ *       expired, reused, mismatched or invalid step-up credentials return
+ *       STEP_UP_REQUIRED (HTTP 4xx) with a non-sensitive `reason` detail.
  *     parameters:
  *       - in: query
  *         name: limit
@@ -182,11 +192,16 @@ const jsonRow = (record) => JSON.stringify(record, (_key, value) =>
  *           Deprecation:
  *             schema: { type: string }
  *             description: Present to signal this endpoint is deprecated.
+ *       400:
+ *         description: Invalid query input or invalid step-up verification
  *
  * /admin/export/jobs:
  *   post:
  *     tags: [v1]
- *     description: Create a cancellable background export job.
+ *     description: >
+ *       Create a cancellable background export job. Permission: requires admin
+ *       authentication (adminAuth). The job is owned by the creating admin;
+ *       no step-up verification is required for job creation.
  *     requestBody:
  *       content:
  *         application/json:
@@ -206,7 +221,11 @@ const jsonRow = (record) => JSON.stringify(record, (_key, value) =>
  * /admin/export/jobs/{id}:
  *   get:
  *     tags: [v1]
- *     description: Get export job status and progress. Only the owning admin may read it.
+ *     description: >
+ *       Get export job status and progress. Permission: requires admin
+ *       authentication (adminAuth) and ownership — only the admin who created
+ *       the job may read it. Non-owners receive 404 to avoid leaking job
+ *       existence.
  *     parameters:
  *       - in: path
  *         name: id
@@ -221,7 +240,10 @@ const jsonRow = (record) => JSON.stringify(record, (_key, value) =>
  * /admin/export/jobs/{id}/cancel:
  *   post:
  *     tags: [v1]
- *     description: Cancel a pending or running export job. Only the owner may cancel.
+ *     description: >
+ *       Cancel a pending or running export job. Permission: requires admin
+ *       authentication (adminAuth) and ownership — only the admin who created
+ *       the job may cancel it. Non-owners receive 404.
  *     parameters:
  *       - in: path
  *         name: id
@@ -236,7 +258,11 @@ const jsonRow = (record) => JSON.stringify(record, (_key, value) =>
  * /admin/export/jobs/{id}/download:
  *   get:
  *     tags: [v1]
- *     description: Download the completed export artifact. Only the owner may download.
+ *     description: >
+ *       Download the completed export artifact. Permission: requires admin
+ *       authentication (adminAuth) and ownership — only the admin who created
+ *       the job may download it. Non-owners receive 404. Artifacts are served
+ *       with Cache-Control: no-store and expire after the job retention window.
  *     parameters:
  *       - in: path
  *         name: id

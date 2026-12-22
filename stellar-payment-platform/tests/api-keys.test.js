@@ -785,6 +785,184 @@ describe('API Key Management Endpoints', () => {
     });
   });
 
+  describe('Per-API-key rate-limit policies (#643)', () => {
+    const buildKeyRecord = (overrides = {}) => ({
+      id: 'policy-key-id',
+      name: 'Policy Key',
+      ownerId: 'merchant@example.com',
+      keyHash: 'mock-hash',
+      keyPrefix: 'sk_live_pol',
+      scopes: ['read', 'write'],
+      expiresAt: null,
+      revokedAt: null,
+      revokedBy: null,
+      overlapExpiresAt: null,
+      predecessorId: null,
+      successorId: null,
+      rateLimitPerMinute: null,
+      rateLimitBurst: null,
+      createdAt: new Date(),
+      ...overrides,
+    });
+
+    it('returns safe defaults when policy fields are unset', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(buildKeyRecord());
+
+      const res = await request(app)
+        .get('/auth/api-keys/policy-key-id/rate-limit')
+        .query({ owner_id: 'merchant@example.com' });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.rate_limit_per_minute).toBeGreaterThan(0);
+      expect(res.body.data.burst).toBeGreaterThan(0);
+      expect(res.body.data.is_default).toBe(true);
+    });
+
+    it('returns the stored policy when configured', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(
+        buildKeyRecord({ rateLimitPerMinute: 120, rateLimitBurst: 20 }),
+      );
+
+      const res = await request(app)
+        .get('/auth/api-keys/policy-key-id/rate-limit')
+        .query({ owner_id: 'merchant@example.com' });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.data.rate_limit_per_minute).toBe(120);
+      expect(res.body.data.burst).toBe(20);
+      expect(res.body.data.is_default).toBe(false);
+    });
+
+    it('updates the policy for the owning key', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(buildKeyRecord());
+      mockApiKeyUpdate.mockResolvedValue(
+        buildKeyRecord({ rateLimitPerMinute: 60, rateLimitBurst: 10 }),
+      );
+
+      const res = await request(app)
+        .put('/auth/api-keys/policy-key-id/rate-limit')
+        .set('Content-Type', 'application/json')
+        .send({
+          owner_id: 'merchant@example.com',
+          rate_limit_per_minute: 60,
+          burst: 10,
+        });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.rate_limit_per_minute).toBe(60);
+      expect(res.body.data.burst).toBe(10);
+      expect(mockApiKeyUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ id: 'policy-key-id' }),
+          data: expect.objectContaining({
+            rateLimitPerMinute: 60,
+            rateLimitBurst: 10,
+          }),
+        }),
+      );
+    });
+
+    it('rejects updates from a non-owner', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(buildKeyRecord());
+
+      const res = await request(app)
+        .put('/auth/api-keys/policy-key-id/rate-limit')
+        .set('Content-Type', 'application/json')
+        .send({
+          owner_id: 'other@example.com',
+          rate_limit_per_minute: 60,
+          burst: 10,
+        });
+
+      expect([403, 404]).toContain(res.statusCode);
+      expect(res.body.success).toBe(false);
+      expect(mockApiKeyUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects reads from a non-owner', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(buildKeyRecord());
+
+      const res = await request(app)
+        .get('/auth/api-keys/policy-key-id/rate-limit')
+        .query({ owner_id: 'other@example.com' });
+
+      expect([403, 404]).toContain(res.statusCode);
+      expect(res.body.success).toBe(false);
+    });
+
+    it('returns 404 when the key does not exist', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(null);
+
+      const res = await request(app)
+        .get('/auth/api-keys/missing-id/rate-limit')
+        .query({ owner_id: 'merchant@example.com' });
+
+      expect(res.statusCode).toBe(404);
+      expect(res.body.success).toBe(false);
+    });
+
+    it('rejects out-of-range and non-integer policy values', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(buildKeyRecord());
+
+      const invalidPayloads = [
+        { rate_limit_per_minute: 0, burst: 1 },
+        { rate_limit_per_minute: -5, burst: 1 },
+        { rate_limit_per_minute: 1.5, burst: 1 },
+        { rate_limit_per_minute: '60', burst: 1 },
+        { rate_limit_per_minute: 60, burst: 0 },
+        { rate_limit_per_minute: 60, burst: -1 },
+        { rate_limit_per_minute: 60, burst: 2.5 },
+        { rate_limit_per_minute: 100000000, burst: 1 },
+      ];
+
+      for (const payload of invalidPayloads) {
+        const res = await request(app)
+          .put('/auth/api-keys/policy-key-id/rate-limit')
+          .set('Content-Type', 'application/json')
+          .send({ owner_id: 'merchant@example.com', ...payload });
+
+        expect(res.statusCode).toBe(422);
+        expect(res.body.success).toBe(false);
+      }
+
+      expect(mockApiKeyUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects an empty update payload', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(buildKeyRecord());
+
+      const res = await request(app)
+        .put('/auth/api-keys/policy-key-id/rate-limit')
+        .set('Content-Type', 'application/json')
+        .send({ owner_id: 'merchant@example.com' });
+
+      expect(res.statusCode).toBe(422);
+      expect(res.body.success).toBe(false);
+      expect(mockApiKeyUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects policy updates for a revoked key', async () => {
+      mockApiKeyFindUnique.mockResolvedValue(
+        buildKeyRecord({ revokedAt: new Date(), revokedBy: 'security@example.com' }),
+      );
+
+      const res = await request(app)
+        .put('/auth/api-keys/policy-key-id/rate-limit')
+        .set('Content-Type', 'application/json')
+        .send({
+          owner_id: 'merchant@example.com',
+          rate_limit_per_minute: 60,
+          burst: 10,
+        });
+
+      expect([409, 422]).toContain(res.statusCode);
+      expect(res.body.success).toBe(false);
+      expect(mockApiKeyUpdate).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Seeded API key (TEST_ADMIN_API_KEY)', () => {
     // Skip when the seed has not run (e.g. local runs without the test profile),
     // but fail loudly in CI where the key is required.
