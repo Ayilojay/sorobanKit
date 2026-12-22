@@ -1,23 +1,20 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 /// Default maximum number of items allowed in a single batch.
 pub const DEFAULT_MAX_BATCH_ITEMS: u32 = 100;
 
-/// Default per-user spending window length, in ledgers.
-pub const DEFAULT_SPENDING_WINDOW_LEDGERS: u32 = 17_280;
-
-/// Default per-user spending limit per window.
-pub const DEFAULT_SPENDING_LIMIT: i128 = 1_000_000;
-
-/// Topic of the per-item routing event. Emitted once per item, in request
-/// order, only after all validation has succeeded.
-pub const ROUTE_ITEM_TOPIC: soroban_sdk::Symbol = symbol_short!("route_itm");
-
-/// Topic of the batch-completion event. Emitted once per accepted batch,
-/// strictly after every per-item event.
-pub const BATCH_COMPLETE_TOPIC: soroban_sdk::Symbol = symbol_short!("batch_ok");
+/// Minimal token interface probed before a token may be enabled for routing.
+///
+/// A token is considered supported only if it exposes the standard Soroban
+/// token entry points used by the router (`decimals` and `symbol`). The probe
+/// is read-only and never mutates token or router state.
+#[soroban_sdk::contractclient(name = "TokenProbeClient")]
+pub trait TokenProbe {
+    fn decimals(env: Env) -> u32;
+    fn symbol(env: Env) -> soroban_sdk::String;
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,39 +38,15 @@ pub enum BatchError {
     BatchTooLarge = 2,
     /// A configured limit was invalid (e.g. zero where a positive value is required).
     InvalidLimit = 3,
-    /// Routing is paused. Takes precedence over `UserFrozen`.
-    RoutingPaused = 4,
-    /// The calling user is frozen. Only reported when routing is not paused.
-    UserFrozen = 5,
-    /// The user's spending window limit would be exceeded by this batch.
-    SpendingLimitExceeded = 6,
-}
-
-/// Read-only snapshot of a user's spending window. Returned by
-/// [`BatchRouter::spending_window`] without mutating accounting state.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SpendingWindow {
-    /// Length of the window in ledgers.
-    pub window_length: u32,
-    /// Maximum spend allowed per window.
-    pub limit: i128,
-    /// Spend already recorded in the current window.
-    pub current_usage: i128,
-    /// Ledger sequence at which the current window resets.
-    pub reset_at: u32,
+    /// The token does not implement the required token interface.
+    UnsupportedToken = 4,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     MaxBatchItems,
-    Paused,
-    WindowLength,
-    SpendingLimit,
-    Frozen(Address),
-    WindowStart(Address),
-    WindowUsage(Address),
+    EnabledToken(Address),
 }
 
 #[contract]
@@ -99,84 +72,27 @@ impl BatchRouter {
         Self::load_limit(&env)
     }
 
-    /// Pause or resume routing. Pausing takes precedence over per-user freeze.
-    pub fn set_paused(env: Env, paused: bool) {
-        env.storage().instance().set(&DataKey::Paused, &paused);
-    }
-
-    /// Freeze or unfreeze a specific user's routing.
-    pub fn set_frozen(env: Env, user: Address, frozen: bool) {
+    /// Enable a token for routing after validating that it implements the
+    /// required token interface.
+    ///
+    /// The token is probed with read-only `decimals` and `symbol` calls. If
+    /// either entry point is missing or traps, the call fails with
+    /// [`BatchError::UnsupportedToken`] and the enabled-token configuration is
+    /// left unchanged.
+    pub fn enable_token(env: Env, token: Address) -> Result<(), BatchError> {
+        Self::validate_token_interface(&env, &token)?;
         env.storage()
             .instance()
-            .set(&DataKey::Frozen(user), &frozen);
-    }
-
-    /// Configure the per-user spending window length (in ledgers) and limit.
-    /// A zero window length falls back to the default; a negative limit is
-    /// rejected with `InvalidLimit`.
-    pub fn set_spending_window(
-        env: Env,
-        window_length: u32,
-        limit: i128,
-    ) -> Result<(), BatchError> {
-        if limit < 0 {
-            return Err(BatchError::InvalidLimit);
-        }
-        let length = if window_length == 0 {
-            DEFAULT_SPENDING_WINDOW_LEDGERS
-        } else {
-            window_length
-        };
-        env.storage().instance().set(&DataKey::WindowLength, &length);
-        env.storage().instance().set(&DataKey::SpendingLimit, &limit);
+            .set(&DataKey::EnabledToken(token), &true);
         Ok(())
     }
 
-    /// Read-only view of a user's spending window metadata. Never mutates
-    /// accounting state: if the user has no recorded window, the current
-    /// usage is reported as zero and the reset time is computed from the
-    /// current ledger without persisting anything.
-    pub fn spending_window(env: Env, user: Address) -> SpendingWindow {
-        let window_length = Self::load_window_length(&env);
-        let limit = Self::load_spending_limit(&env);
-        let now = env.ledger().sequence();
-
-        match env
-            .storage()
+    /// Returns whether `token` has been enabled for routing.
+    pub fn is_token_enabled(env: Env, token: Address) -> bool {
+        env.storage()
             .instance()
-            .get::<_, u32>(&DataKey::WindowStart(user))
-        {
-            Some(start) => {
-                let reset_at = start.saturating_add(window_length);
-                if now >= reset_at {
-                    // Window has elapsed; usage is effectively zero.
-                    SpendingWindow {
-                        window_length,
-                        limit,
-                        current_usage: 0,
-                        reset_at: now.saturating_add(window_length),
-                    }
-                } else {
-                    let usage = env
-                        .storage()
-                        .instance()
-                        .get::<_, i128>(&DataKey::WindowUsage(user))
-                        .unwrap_or(0);
-                    SpendingWindow {
-                        window_length,
-                        limit,
-                        current_usage: usage,
-                        reset_at,
-                    }
-                }
-            }
-            None => SpendingWindow {
-                window_length,
-                limit,
-                current_usage: 0,
-                reset_at: now.saturating_add(window_length),
-            },
-        }
+            .get(&DataKey::EnabledToken(token))
+            .unwrap_or(false)
     }
 
     /// Route a batch of items. Rejects oversized or empty batches before any
@@ -309,32 +225,20 @@ impl BatchRouter {
             .unwrap_or(DEFAULT_MAX_BATCH_ITEMS)
     }
 
-    fn load_window_length(env: &Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::WindowLength)
-            .unwrap_or(DEFAULT_SPENDING_WINDOW_LEDGERS)
-    }
-
-    fn load_spending_limit(env: &Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::SpendingLimit)
-            .unwrap_or(DEFAULT_SPENDING_LIMIT)
-    }
-
-    fn is_paused(env: &Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::Paused)
-            .unwrap_or(false)
-    }
-
-    fn is_frozen(env: &Env, user: &Address) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::Frozen(user.clone()))
-            .unwrap_or(false)
+    /// Probe the token's required interface without mutating state.
+    ///
+    /// Any missing entry point or trapped invocation is reported as
+    /// [`BatchError::UnsupportedToken`] so callers get an actionable error
+    /// instead of a raw host trap.
+    fn validate_token_interface(env: &Env, token: &Address) -> Result<(), BatchError> {
+        let client = TokenProbeClient::new(env, token);
+        if client.try_decimals().is_err() {
+            return Err(BatchError::UnsupportedToken);
+        }
+        if client.try_symbol().is_err() {
+            return Err(BatchError::UnsupportedToken);
+        }
+        Ok(())
     }
 }
 
@@ -395,141 +299,99 @@ mod test {
         assert_eq!(client.max_batch_items(), 2);
     }
 
-    #[test]
-    fn emits_item_events_in_order_then_completion() {
-        let (env, client) = setup(3);
-        let items = Vec::from_array(&env, [4u32, 5, 6]);
-        assert_eq!(client.route_batch(&items), 15);
+    mod token_probe {
+        use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, String};
 
-        let events = env.events().all();
-        // Three per-item events followed by one completion event.
-        assert_eq!(events.len(), 4);
-        for (i, item) in [4u32, 5, 6].iter().enumerate() {
-            let (_, topics, data) = events.get(i as u32).unwrap();
-            assert_eq!(topics.len(), 1);
-            assert_eq!(topics.get(0).unwrap(), ROUTE_ITEM_TOPIC.into_val(&env));
-            assert_eq!(u32::from_val(&env, &data), *item);
+        #[contracttype]
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub enum ProbeKey {
+            Decimals,
+            Symbol,
         }
-        let (_, topics, data) = events.get(3).unwrap();
-        assert_eq!(topics.get(0).unwrap(), BATCH_COMPLETE_TOPIC.into_val(&env));
-        let (count, processed): (u32, u32) = FromVal::from_val(&env, &data);
-        assert_eq!(count, 3);
-        assert_eq!(processed, 15);
+
+        #[contract]
+        pub struct ConformingToken;
+
+        #[contractimpl]
+        impl ConformingToken {
+            pub fn decimals(env: Env) -> u32 {
+                env.storage()
+                    .instance()
+                    .get(&ProbeKey::Decimals)
+                    .unwrap_or(7)
+            }
+
+            pub fn symbol(env: Env) -> String {
+                env.storage()
+                    .instance()
+                    .get(&ProbeKey::Symbol)
+                    .unwrap_or_else(|| String::from_str(&env, "TKN"))
+            }
+        }
+
+        #[contract]
+        pub struct MissingSymbolToken;
+
+        #[contractimpl]
+        impl MissingSymbolToken {
+            pub fn decimals(_env: Env) -> u32 {
+                7
+            }
+        }
+
+        #[contract]
+        pub struct TrappingToken;
+
+        #[contractimpl]
+        impl TrappingToken {
+            pub fn decimals(_env: Env) -> u32 {
+                panic!("token probe trap")
+            }
+
+            pub fn symbol(env: Env) -> String {
+                String::from_str(&env, "TRAP")
+            }
+        }
+
+        pub fn register_conforming(env: &Env) -> Address {
+            env.register_contract(None, ConformingToken)
+        }
+
+        pub fn register_missing_symbol(env: &Env) -> Address {
+            env.register_contract(None, MissingSymbolToken)
+        }
+
+        pub fn register_trapping(env: &Env) -> Address {
+            env.register_contract(None, TrappingToken)
+        }
     }
 
     #[test]
-    fn emits_no_events_on_rejected_batch() {
-        let (env, client) = setup(2);
-        let items = Vec::from_array(&env, [1u32, 2, 3]);
-        let _ = client.try_route_batch(&items);
-        assert_eq!(env.events().all().len(), 0);
-    }
-
-    #[test]
-    fn spending_window_defaults_for_missing_user() {
+    fn enables_conforming_token() {
         let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        let window = client.spending_window(&user);
-        assert_eq!(window.window_length, DEFAULT_SPENDING_WINDOW_LEDGERS);
-        assert_eq!(window.limit, DEFAULT_SPENDING_LIMIT);
-        assert_eq!(window.current_usage, 0);
-        assert_eq!(
-            window.reset_at,
-            env.ledger().sequence() + DEFAULT_SPENDING_WINDOW_LEDGERS
-        );
+        let token = token_probe::register_conforming(&env);
+        assert!(!client.is_token_enabled(&token));
+        client.enable_token(&token);
+        assert!(client.is_token_enabled(&token));
     }
 
     #[test]
-    fn spending_window_view_does_not_mutate_state() {
+    fn rejects_token_missing_required_function() {
         let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        let first = client.spending_window(&user);
-        let second = client.spending_window(&user);
-        assert_eq!(first, second);
-        assert_eq!(first.current_usage, 0);
+        let token = token_probe::register_missing_symbol(&env);
+        let result = client.try_enable_token(&token);
+        assert_eq!(result, Err(Ok(BatchError::UnsupportedToken)));
+        // Configuration is unchanged after a rejected token.
+        assert!(!client.is_token_enabled(&token));
     }
 
     #[test]
-    fn spending_window_reports_usage_and_resets_at_boundary() {
+    fn rejects_token_whose_call_traps() {
         let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        client.set_spending_window(&10, &100);
-        env.ledger().set_sequence_number(5);
-
-        let items = Vec::from_array(&env, [10u32, 20]);
-        assert_eq!(client.route_batch_for(&user, &items), 30);
-
-        let window = client.spending_window(&user);
-        assert_eq!(window.current_usage, 30);
-        assert_eq!(window.reset_at, 15);
-
-        // Just before the reset boundary the usage is still visible.
-        env.ledger().set_sequence_number(14);
-        assert_eq!(client.spending_window(&user).current_usage, 30);
-
-        // At the boundary the window has elapsed and usage reads as zero.
-        env.ledger().set_sequence_number(15);
-        let reset = client.spending_window(&user);
-        assert_eq!(reset.current_usage, 0);
-        assert_eq!(reset.reset_at, 25);
-    }
-
-    #[test]
-    fn spending_window_rejects_negative_limit() {
-        let (_env, client) = setup(3);
-        let result = client.try_set_spending_window(&10, &-1);
-        assert_eq!(result, Err(Ok(BatchError::InvalidLimit)));
-    }
-
-    #[test]
-    fn spending_window_enforces_limit() {
-        let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        client.set_spending_window(&10, &25);
-        let items = Vec::from_array(&env, [10u32, 20]);
-        let result = client.try_route_batch_for(&user, &items);
-        assert_eq!(result, Err(Ok(BatchError::SpendingLimitExceeded)));
-        assert_eq!(client.spending_window(&user).current_usage, 0);
-    }
-
-    #[test]
-    fn paused_takes_precedence_over_frozen() {
-        let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        client.set_paused(&true);
-        client.set_frozen(&user, &true);
-        let items = Vec::from_array(&env, [1u32]);
-        let result = client.try_route_batch_for(&user, &items);
-        assert_eq!(result, Err(Ok(BatchError::RoutingPaused)));
-    }
-
-    #[test]
-    fn paused_only_reports_routing_paused() {
-        let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        client.set_paused(&true);
-        let items = Vec::from_array(&env, [1u32]);
-        let result = client.try_route_batch_for(&user, &items);
-        assert_eq!(result, Err(Ok(BatchError::RoutingPaused)));
-    }
-
-    #[test]
-    fn frozen_only_reports_user_frozen() {
-        let (env, client) = setup(3);
-        let user = Address::generate(&env);
-        client.set_frozen(&user, &true);
-        let items = Vec::from_array(&env, [1u32]);
-        let result = client.try_route_batch_for(&user, &items);
-        assert_eq!(result, Err(Ok(BatchError::UserFrozen)));
-    }
-
-    #[test]
-    fn error_codes_are_stable() {
-        assert_eq!(BatchError::EmptyBatch as u32, 1);
-        assert_eq!(BatchError::BatchTooLarge as u32, 2);
-        assert_eq!(BatchError::InvalidLimit as u32, 3);
-        assert_eq!(BatchError::RoutingPaused as u32, 4);
-        assert_eq!(BatchError::UserFrozen as u32, 5);
-        assert_eq!(BatchError::SpendingLimitExceeded as u32, 6);
+        let token = token_probe::register_trapping(&env);
+        let result = client.try_enable_token(&token);
+        assert_eq!(result, Err(Ok(BatchError::UnsupportedToken)));
+        // Configuration is unchanged after a trapped probe.
+        assert!(!client.is_token_enabled(&token));
     }
 }

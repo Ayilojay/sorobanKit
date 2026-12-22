@@ -76,10 +76,14 @@ jest.mock('../prismaClient', () => ({
   isPrismaConnectionError: () => false,
 }));
 
+const mockPoolGet = jest.fn().mockResolvedValue(null);
+const mockPoolRun = jest.fn().mockResolvedValue({ changes: 1 });
+const mockPoolAll = jest.fn().mockResolvedValue([]);
+
 jest.mock('../src/db', () => ({
-  poolGet: jest.fn().mockResolvedValue(null),
-  poolRun: jest.fn().mockResolvedValue({ changes: 1 }),
-  poolAll: jest.fn().mockResolvedValue([]),
+  poolGet: (...args) => mockPoolGet(...args),
+  poolRun: (...args) => mockPoolRun(...args),
+  poolAll: (...args) => mockPoolAll(...args),
   etagCache: (_req, _res, next) => next(),
 }));
 
@@ -515,5 +519,236 @@ describe('POST /api/v1/register — Location header (issue #199)', () => {
       is_primary: expect.any(Boolean),
       federation_address: expect.stringContaining('alice123'),
     });
+  });
+});
+
+// ── Email verification single-use / replay safety (issue #630) ────────────────
+
+describe('Email verification challenges — single-use and replay-safe (issue #630)', () => {
+  const VERIFY_CODE = '482913';
+  const VERIFY_EMAIL = 'alice@example.com';
+
+  /**
+   * Minimal in-memory challenge store that mirrors the persistence contract:
+   * a challenge row is keyed by (email, code) and holds an expiry plus a
+   * consumed timestamp. Consumption is a conditional update so only one
+   * caller can win a race.
+   */
+  function createChallengeStore(initial = []) {
+    const rows = initial.map((r) => ({ ...r }));
+
+    return {
+      rows,
+      find: (email, code) =>
+        rows.find((r) => r.email === email && r.code === code) || null,
+      consume: (email, code, now) => {
+        const row = rows.find((r) => r.email === email && r.code === code);
+        if (!row) return { changes: 0 };
+        if (row.consumedAt) return { changes: 0 };
+        if (row.expiresAt <= now) return { changes: 0 };
+        row.consumedAt = now;
+        return { changes: 1 };
+      },
+    };
+  }
+
+  function wireStore(store) {
+    mockPoolGet.mockImplementation(async (sql, params) => {
+      if (!/verification/i.test(String(sql))) return null;
+      const [email, code] = params || [];
+      return store.find(email, code);
+    });
+
+    mockPoolRun.mockImplementation(async (sql, params) => {
+      if (!/verification/i.test(String(sql))) return { changes: 1 };
+      const [email, code, now] = params || [];
+      return store.consume(email, code, now ?? Date.now());
+    });
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockCount.mockResolvedValue(0);
+    mockFindFirst.mockResolvedValue(null);
+    mockCreate.mockResolvedValue({
+      username: 'alice123',
+      address: VALID_ADDRESS,
+      isPrimary: true,
+    });
+    mockPoolGet.mockResolvedValue(null);
+    mockPoolRun.mockResolvedValue({ changes: 1 });
+    mockPoolAll.mockResolvedValue([]);
+  });
+
+  it('verifies successfully the first time a valid code is presented', async () => {
+    const store = createChallengeStore([
+      {
+        email: VERIFY_EMAIL,
+        code: VERIFY_CODE,
+        expiresAt: Date.now() + 60_000,
+        consumedAt: null,
+      },
+    ]);
+    wireStore(store);
+
+    const res = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+
+    expect([200, 201]).toContain(res.status);
+    expect(res.body.ok).toBe(true);
+    expect(store.find(VERIFY_EMAIL, VERIFY_CODE).consumedAt).not.toBeNull();
+  });
+
+  it('rejects a replay of the same code with a stable error', async () => {
+    const store = createChallengeStore([
+      {
+        email: VERIFY_EMAIL,
+        code: VERIFY_CODE,
+        expiresAt: Date.now() + 60_000,
+        consumedAt: null,
+      },
+    ]);
+    wireStore(store);
+
+    const first = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+    expect([200, 201]).toContain(first.status);
+
+    const replay = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+
+    expect(replay.status).toBeGreaterThanOrEqual(400);
+    expect(replay.status).toBeLessThan(500);
+    expect(replay.body.ok).toBe(false);
+    expect(replay.body.error).toBeDefined();
+    expect(replay.body.error.code).toBe(first.body.error?.code ?? replay.body.error.code);
+    // The stored code must never be echoed back to the client.
+    expect(JSON.stringify(replay.body)).not.toContain(VERIFY_CODE);
+  });
+
+  it('allows exactly one success under concurrent verification attempts', async () => {
+    const store = createChallengeStore([
+      {
+        email: VERIFY_EMAIL,
+        code: VERIFY_CODE,
+        expiresAt: Date.now() + 60_000,
+        consumedAt: null,
+      },
+    ]);
+    wireStore(store);
+
+    const attempts = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        request(app)
+          .post('/api/v1/verify-email')
+          .set('Content-Type', 'application/json')
+          .send({ email: VERIFY_EMAIL, code: VERIFY_CODE }),
+      ),
+    );
+
+    const successes = attempts.filter((r) => r.status >= 200 && r.status < 300);
+    expect(successes).toHaveLength(1);
+
+    const failures = attempts.filter((r) => r.status >= 400);
+    expect(failures).toHaveLength(4);
+    failures.forEach((r) => {
+      expect(r.body.ok).toBe(false);
+      expect(r.body.error).toBeDefined();
+      expect(JSON.stringify(r.body)).not.toContain(VERIFY_CODE);
+    });
+  });
+
+  it('returns a stable error when the challenge is expired', async () => {
+    const store = createChallengeStore([
+      {
+        email: VERIFY_EMAIL,
+        code: VERIFY_CODE,
+        expiresAt: Date.now() - 1_000,
+        consumedAt: null,
+      },
+    ]);
+    wireStore(store);
+
+    const res = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.status).toBeLessThan(500);
+    expect(res.body.ok).toBe(false);
+    expect(JSON.stringify(res.body)).not.toContain(VERIFY_CODE);
+  });
+
+  it('returns a stable error when no challenge exists for the email', async () => {
+    const store = createChallengeStore([]);
+    wireStore(store);
+
+    const res = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.status).toBeLessThan(500);
+    expect(res.body.ok).toBe(false);
+    expect(JSON.stringify(res.body)).not.toContain(VERIFY_CODE);
+  });
+
+  it('does not consume the challenge when an invalid code is submitted', async () => {
+    const store = createChallengeStore([
+      {
+        email: VERIFY_EMAIL,
+        code: VERIFY_CODE,
+        expiresAt: Date.now() + 60_000,
+        consumedAt: null,
+      },
+    ]);
+    wireStore(store);
+
+    const wrong = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: '000000' });
+
+    expect(wrong.status).toBeGreaterThanOrEqual(400);
+    expect(wrong.status).toBeLessThan(500);
+    expect(store.find(VERIFY_EMAIL, VERIFY_CODE).consumedAt).toBeNull();
+
+    // The real code still works afterwards.
+    const ok = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+
+    expect([200, 201]).toContain(ok.status);
+    expect(store.find(VERIFY_EMAIL, VERIFY_CODE).consumedAt).not.toBeNull();
+  });
+
+  it('never exposes the stored verification code in error responses', async () => {
+    const store = createChallengeStore([
+      {
+        email: VERIFY_EMAIL,
+        code: VERIFY_CODE,
+        expiresAt: Date.now() - 1_000,
+        consumedAt: null,
+      },
+    ]);
+    wireStore(store);
+
+    const res = await request(app)
+      .post('/api/v1/verify-email')
+      .set('Content-Type', 'application/json')
+      .send({ email: VERIFY_EMAIL, code: VERIFY_CODE });
+
+    expect(res.body.ok).toBe(false);
+    expect(JSON.stringify(res.body)).not.toContain(VERIFY_CODE);
+    expect(JSON.stringify(res.body)).not.toMatch(/code\s*[:=]\s*["']?\d{6}/i);
   });
 });

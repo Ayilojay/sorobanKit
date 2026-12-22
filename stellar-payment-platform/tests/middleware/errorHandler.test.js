@@ -144,6 +144,30 @@ describe('error envelope', () => {
       expect(res.status).toBe(400);
       expect(res.body.error).toMatchObject({ code: 'INVALID_INPUT', message: 'Malformed JSON payload' });
     });
+
+    test('classifies a request deadline as REQUEST_TIMEOUT and marks it retryable', async () => {
+      const app = buildApp((req, res, next) => next(new ApiError('REQUEST_TIMEOUT')));
+      const res = await request(app).get('/boom');
+
+      expect(res.status).toBe(ERROR_CODES.REQUEST_TIMEOUT);
+      expect(res.body.error.code).toBe('REQUEST_TIMEOUT');
+      expect(res.body.error.retryable).toBe(true);
+    });
+
+    test('a request deadline never leaks internal details', async () => {
+      const app = buildApp((req, res, next) => {
+        const err = new ApiError('REQUEST_TIMEOUT', undefined, {
+          cause: new Error('postgres://user:hunter2@db:5432/prod timed out'),
+        });
+        next(err);
+      });
+      const res = await request(app).get('/boom');
+
+      expect(res.status).toBe(ERROR_CODES.REQUEST_TIMEOUT);
+      expect(res.body.error.code).toBe('REQUEST_TIMEOUT');
+      expect(JSON.stringify(res.body)).not.toContain('hunter2');
+      expect(JSON.stringify(res.body)).not.toContain('postgres://');
+    });
   });
 
   describe('5xx handling', () => {
@@ -187,6 +211,14 @@ describe('error envelope', () => {
       const res = await request(app).get('/boom');
 
       expect(res.body.error.retryable).toBe(false);
+    });
+
+    test('does not attach a reference id to a request timeout', async () => {
+      const app = buildApp((req, res, next) => next(new ApiError('REQUEST_TIMEOUT')));
+      const res = await request(app).get('/boom');
+
+      expect(res.status).toBe(ERROR_CODES.REQUEST_TIMEOUT);
+      expect(res.body).not.toHaveProperty('reference_id');
     });
   });
 
@@ -325,6 +357,7 @@ describe('dashboard catalog contract', () => {
       ['CONFLICT', false],
       ['SERVICE_UNAVAILABLE', true],
       ['UPSTREAM_ERROR', true],
+      ['REQUEST_TIMEOUT', true],
     ];
 
     for (const [code, retryable] of cases) {

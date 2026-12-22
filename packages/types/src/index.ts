@@ -1,110 +1,3 @@
-import { Buffer } from "buffer";
-import { Address } from "@stellar/stellar-sdk";
-import {
-  AssembledTransaction,
-  Client as ContractClient,
-  ClientOptions as ContractClientOptions,
-  MethodOptions,
-  Result,
-  Spec as ContractSpec,
-} from "@stellar/stellar-sdk/contract";
-import type {
-  u32,
-  i32,
-  u64,
-  i64,
-  u128,
-  i128,
-  u256,
-  i256,
-  Option,
-  Timepoint,
-  Duration,
-} from "@stellar/stellar-sdk/contract";
-export * from "@stellar/stellar-sdk";
-export * as contract from "@stellar/stellar-sdk/contract";
-export * as rpc from "@stellar/stellar-sdk/rpc";
-
-if (typeof window !== "undefined") {
-  //@ts-ignore Buffer exists
-  window.Buffer = window.Buffer || Buffer;
-}
-/**
- * Known deployments of the payment_router contract. The WASM-based generator
- * cannot emit these (it has no network context), so scripts/generate-bindings.sh
- * injects them after generation.
- */
-export const networks = {
-  testnet: {
-    networkPassphrase: "Test SDF Network ; September 2015",
-    contractId: "CDNQ7OMHIFOLZHOKWQLOGDW7CF3DRMKXJC6OULNGNBWF4O4NO2NEIGER",
-  },
-} as const;
-
-
-
-
-
-/**
- * Contract-level errors returned instead of panicking, so callers get a
- * specific, stable error code to branch on rather than an opaque trap.
- */
-export const Errors = {
-  /**
-   * Caller is not authorized to perform this action (e.g. not the admin).
-   */
-  1: {message:"Unauthorized"},
-  /**
-   * Sender's token balance is lower than the requested payment amount.
-   */
-  2: {message:"InsufficientBalance"},
-  /**
-   * Requested amount is outside allowed bounds, or a spending limit was exceeded.
-   */
-  3: {message:"LimitExceeded"},
-  /**
-   * `initialize` was called on a contract that already has an admin set.
-   */
-  4: {message:"AlreadyInitialized"},
-  /**
-   * An admin-configured value (treasury, fee, admin) was read before `initialize`.
-   */
-  5: {message:"NotInitialized"},
-  6: {message:"Paused"},
-  7: {message:"InvalidFeeRate"},
-  /**
-   * Sender and recipient addresses are the same (self-routing not allowed).
-   */
-  8: {message:"InvalidRecipient"},
-  /**
-   * Recipient address is blacklisted.
-   */
-  9: {message:"Blacklisted"},
-  /**
-   * Payment amount is below the admin-configured minimum transfer amount.
-   */
-  10: {message:"AmountBelowMinimum"},
-  /**
-   * Routing failed because the sender's spending window limit would be exceeded.
-   */
-  11: {message:"SpendingLimitExceeded"},
-  /**
-   * Routing failed because the sender's token balance is insufficient.
-   */
-  12: {message:"RoutingInsufficientBalance"},
-  /**
-   * Routing failed because the recipient is not a valid destination.
-   */
-  13: {message:"RoutingInvalidRecipient"},
-  /**
-   * Routing failed because the recipient is blacklisted.
-   */
-  14: {message:"RoutingBlacklisted"},
-  /**
-   * Routing failed because the contract is paused.
-   */
-  15: {message:"RoutingPaused"}
-}
 
 export type DataKey = {tag: "Admin", values: void} | {tag: "PlatformTreasury", values: void} | {tag: "FeeBps", values: void} | {tag: "FeeCap", values: void} | {tag: "Paused", values: void} | {tag: "MaxAmount", values: void} | {tag: "MinAmount", values: void} | {tag: "UserVolume", values: readonly [string]} | {tag: "UserSpending", values: readonly [string]} | {tag: "Blacklist", values: readonly [string]};
 
@@ -123,13 +16,29 @@ export interface UserSpending {
 }
 
 /**
- * Per-user spending window metadata: the current window's accumulated spend,
- * when the window started, and when it resets.
+ * Payload emitted with the `refund_created` event.
+ *
+ * Topics: `["refund_created", sender, recipient]`
+ * Data: `RefundCreated`
  */
-export interface SpendingWindow {
-  accumulated_amount: i128;
-  window_start: u64;
-  window_end: u64;
+export interface RefundCreated {
+  amount: i128;
+  fee: i128;
+  recipient: string;
+  sender: string;
+  token_address: string;
+}
+
+/**
+ * Payload emitted with the `refund_withdrawn` event.
+ *
+ * Topics: `["refund_withdrawn", recipient]`
+ * Data: `RefundWithdrawn`
+ */
+export interface RefundWithdrawn {
+  amount: i128;
+  recipient: string;
+  token_address: string;
 }
 
 /**
@@ -228,13 +137,18 @@ export interface Client {
   /**
    * Construct and simulate a recover_tokens transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Recovers tokens accidentally sent directly to the contract address. Admin-only.
+   * Amounts accounted for as collected fees or pending refunds are protected
+   * and cannot be recovered; such a request returns `ProtectedFunds`.
    */
   recover_tokens: ({token, amount}: {token: string, amount: i128}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
   /**
    * Construct and simulate a route_payments transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
    * Routes multiple payments in a single transaction. If any payment fails,
-   * the entire batch is reverted atomically.
+   * the entire batch is reverted atomically. The batch size and estimated
+   * resource cost are preflighted before any transfer is attempted; an empty
+   * or oversized batch returns `InvalidBatchSize`, and a batch whose estimated
+   * cost exceeds the configured budget returns `ResourceCostExceeded`.
    */
   route_payments: ({payments}: {payments: Array<Payment>}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
@@ -270,7 +184,9 @@ export interface Client {
 
   /**
    * Construct and simulate a emergency_withdraw transaction. Returns an `AssembledTransaction` object which will have a `result` field containing the result of the simulation. If this transaction changes contract state, you will need to call `signAndSend()` on the returned object.
-   * Admin-only emergency withdrawal of tokens held by this contract.
+   * Admin-only emergency withdrawal of tokens held by this contract. Amounts
+   * accounted for as collected fees or pending refunds are protected and
+   * cannot be withdrawn; such a request returns `ProtectedFunds`.
    */
   emergency_withdraw: ({token, amount}: {token: string, amount: i128}, options?: MethodOptions) => Promise<AssembledTransaction<Result<void>>>
 
@@ -386,327 +302,234 @@ export class Client extends ContractClient {
 }
 
 /**
- * Returns the current protocol fee percentage in basis points.
+ * Primary username vs. alias semantics (issue #555):
  *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * - `primaryUsername` is the canonical, unique handle that identifies a
+ *   recipient for payments. It is the single source of truth for recipient
+ *   identity and is what payment routing and recovery resolve against.
+ * - `aliases` are additional, non-canonical handles that also resolve to the
+ *   same recipient. They are convenience identifiers only: they do not change
+ *   the primary username, and removing an alias never affects the primary
+ *   username or existing payment history.
+ *
+ * Clients and operators should treat `primaryUsername` as authoritative and
+ * `aliases` as supplementary. Recovery flows always target the primary
+ * username; aliases can be re-added or removed without touching it.
  */
-export async function get_fee(
-  options: ContractClientOptions,
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<i128>> {
-  return new Client(options).get_fee(methodOptions)
+export interface UsernameIdentity {
+  /** Canonical, unique handle used for payment routing and recovery. */
+  primaryUsername: string;
+  /** Supplementary handles that resolve to the same recipient. */
+  aliases: string[];
 }
 
 /**
- * Replaces this contract's WASM with a previously uploaded version. Admin-only.
+ * Asset identity used by selectors (issue #540):
  *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * A ticker alone is not a unique asset identifier: the same ticker can be
+ * issued by different issuers, and the native asset has no issuer. Selectors
+ * for wallets, API data, and payment history must match on the full asset
+ * identity rather than on the ticker string alone.
+ *
+ * - `code` is the asset ticker (e.g. `XLM`, `USDC`).
+ * - `issuer` is the issuing account for non-native assets. It is `undefined`
+ *   for the native asset, which is distinguished by `native: true`.
+ * - `native` explicitly marks the network's native asset so it can never be
+ *   confused with an issued asset that happens to share the same code.
+ *
+ * This type is the single source of truth for asset identity; clients should
+ * derive selector keys from it (see `assetIdentityKey`) instead of comparing
+ * tickers directly.
  */
-export async function upgrade(
-  options: ContractClientOptions,
-  args: {new_wasm_hash: Buffer},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).upgrade(args, methodOptions)
+export interface AssetIdentity {
+  /** Asset ticker, e.g. `XLM` or `USDC`. */
+  code: string;
+  /** Issuing account for non-native assets; omitted for the native asset. */
+  issuer?: string;
+  /** True only for the network's native asset. */
+  native: boolean;
 }
 
 /**
- * Returns the contract version.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Stable, comparable key for an `AssetIdentity`. Selectors should key on this
+ * value rather than on `code` alone so that assets sharing a ticker but issued
+ * by different issuers (or the native asset) never collide.
  */
-export async function version(
-  options: ContractClientOptions,
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<u32>> {
-  return new Client(options).version(methodOptions)
+export function assetIdentityKey(asset: AssetIdentity): string {
+  if (asset.native) {
+    return `native:${asset.code}`;
+  }
+  return `${asset.code}:${asset.issuer ?? ''}`;
 }
 
 /**
- * Returns the semantic version string of this contract matching the version
- * declared in Cargo.toml (e.g. "0.1.0"). Use this after an upgrade to
- * confirm the expected API version before any state-mutating operations.
+ * Full destination context shown before signature (issue #557):
  *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Before a user signs a payment, clients must present the complete
+ * destination context so the recipient, the financial state, and the
+ * available recovery choices are unambiguous on both mobile and desktop.
+ *
+ * - `recipient` is the resolved identity (primary username plus aliases) the
+ *   payment will be routed to. It is derived from `UsernameIdentity` and is
+ *   never a second source of truth.
+ * - `amount` and `asset` describe the financial state being authorized.
+ * - `recovery` lists the recovery choices available to the user if the
+ *   destination turns out to be wrong or unreachable.
+ *
+ * Clients should render this context in full before requesting a signature
+ * and must not request a signature when the context is incomplete or invalid.
  */
-export async function get_version(
-  options: ContractClientOptions,
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<string>> {
-  return new Client(options).get_version(methodOptions)
+export interface DestinationContext {
+  /** Resolved recipient identity for the payment. */
+  recipient: UsernameIdentity;
+  /** Amount to be authorized, as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset identity for the payment; selectors must match on identity, not ticker alone. */
+  asset: AssetIdentity;
+  /** Recovery choices available to the user before signing. */
+  recovery: RecoveryChoice[];
 }
 
 /**
- * Returns whether the contract is currently paused.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * A single recovery choice presented alongside the destination context.
+ * `id` is a stable identifier clients can use to select the choice; `label`
+ * is user-facing copy and `description` explains the outcome.
  */
-export async function is_paused(
-  options: ContractClientOptions,
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<boolean>> {
-  return new Client(options).is_paused(methodOptions)
+export interface RecoveryChoice {
+  /** Stable identifier for the recovery choice. */
+  id: string;
+  /** User-facing label for the choice. */
+  label: string;
+  /** Explanation of what selecting this choice does. */
+  description: string;
 }
 
 /**
- * Set a new admin. Gated by the current admin if one exists.
+ * Human-readable fee breakdown (issue #545):
  *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Payments can carry multiple fee components (e.g. network fee, service fee,
+ * or a fee waiver). Rather than showing a single opaque total, clients render
+ * each component as a labeled line item so users can understand how the total
+ * fee was calculated before signing.
+ *
+ * - `label` is user-facing copy describing the component (e.g. "Network fee").
+ * - `amount` is the component amount as a decimal string to avoid precision
+ *   loss, matching `DestinationContext.amount`.
+ * - `asset` is the asset or currency identifier for the component.
+ * - `note` is optional, user-safe explanatory copy (e.g. why a fee was waived).
+ *
+ * `FeeBreakdown.total` is the sum of the line items and is the single source
+ * of truth for the total fee; clients must not recompute or display a
+ * different total. When the breakdown is unavailable or invalid, clients must
+ * surface an actionable, user-safe message and must not request a signature.
  */
-export async function set_admin(
-  options: ContractClientOptions,
-  args: {new_admin: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_admin(args, methodOptions)
+export interface FeeLineItem {
+  /** User-facing label describing the fee component. */
+  label: string;
+  /** Component amount as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset or currency identifier for the component. */
+  asset: string;
+  /** Optional, user-safe explanation for the component. */
+  note?: string;
+}
+
+export interface FeeBreakdown {
+  /** Individual fee components that make up the total. */
+  items: FeeLineItem[];
+  /** Total fee as a decimal string; sum of `items`. */
+  total: string;
+  /** Asset or currency identifier for the total. */
+  asset: string;
 }
 
 /**
- * Pauses or unpauses the payment router. Admin-only.
+ * Payment summary visibility in long mobile forms (issue #558):
  *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Long payment forms on mobile can scroll the destination context out of
+ * view, leaving users without a reminder of the financial state, recipient
+ * identity, or recovery choices while they complete the form. Clients should
+ * keep a compact payment summary visible (e.g. a sticky summary region) for
+ * the duration of the form on mobile, while preserving the existing desktop
+ * layout.
+ *
+ * The summary is a presentation of `DestinationContext` and must not become a
+ * second source of truth: it renders the same `recipient`, `amount`, `asset`,
+ * and `recovery` values that are used for signing. When the context is
+ * incomplete or invalid, the summary must surface the same validation state
+ * and must not allow signing.
+ *
+ * - `sticky` indicates whether the summary should remain pinned while the
+ *   form scrolls (true on mobile, false on desktop by default).
+ * - `collapsed` indicates whether the summary is rendered in its compact
+ *   form; expanding it reveals the full destination context.
+ * - `validation` carries the current validation state so the summary can
+ *   surface invalid input and recovery guidance without duplicating rules.
  */
-export async function set_pause(
-  options: ContractClientOptions,
-  args: {paused: boolean},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_pause(args, methodOptions)
+export interface PaymentSummary {
+  /** Destination context rendered by the summary; single source of truth. */
+  context: DestinationContext;
+  /** Whether the summary stays pinned while the form scrolls. */
+  sticky: boolean;
+  /** Whether the summary is shown in its compact form. */
+  collapsed: boolean;
+  /** Current validation state of the payment form. */
+  validation: PaymentSummaryValidation;
 }
 
 /**
- * One-time setup: records the admin and the initial fee configuration
- * in instance storage. Must be called before `route_payment`.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Validation state surfaced by the payment summary. `status` distinguishes a
+ * valid form from one with invalid input or a recoverable failure so the
+ * summary can present actionable guidance without exposing sensitive data.
  */
-export async function initialize(
-  options: ContractClientOptions,
-  args: {admin: string, platform_treasury: string, fee_bps: i128, fee_cap: i128, max_amount: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).initialize(args, methodOptions)
+export interface PaymentSummaryValidation {
+  /** Overall validation status of the payment form. */
+  status: 'valid' | 'invalid' | 'error';
+  /** Actionable, user-safe message describing the current state. */
+  message?: string;
+  /** Recovery choices relevant to the current validation state. */
+  recovery: RecoveryChoice[];
 }
 
 /**
- * Alias for `set_pause`. Admin-only.
+ * Browser share action for payment receipts (issue #524):
  *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Payment receipts can be shared through the browser's Web Share API when
+ * available. The shared payload is derived from the receipt and must be
+ * scoped to the currently selected account and network so stale receipt data
+ * is never shared after an account or network change.
+ *
+ * - `title` and `text` are user-facing copy describing the receipt.
+ * - `url` is an optional link to the receipt; it must not embed credentials,
+ *   signing material, or private payloads.
+ * - `accountId` and `network` identify the scope the receipt belongs to so
+ *   clients can discard the payload if the selection changes before sharing.
+ *
+ * Sharing must never include credentials, signing material, private payloads,
+ * or sensitive account data. When the Web Share API is unavailable, clients
+ * should fall back to copying the same safe payload.
  */
-export async function set_paused(
-  options: ContractClientOptions,
-  args: {paused: boolean},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_paused(args, methodOptions)
+export interface PaymentReceiptSharePayload {
+  /** User-facing title for the shared receipt. */
+  title: string;
+  /** User-facing text describing the receipt; must be free of sensitive data. */
+  text: string;
+  /** Optional link to the receipt; must not embed credentials or private payloads. */
+  url?: string;
+  /** Account the receipt belongs to; used to discard stale payloads. */
+  accountId: string;
+  /** Network the receipt belongs to; used to discard stale payloads. */
+  network: string;
 }
 
 /**
- * Updates the fee basis points. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
+ * Outcome of a browser share action for a payment receipt. `status`
+ * distinguishes a completed share from a user cancellation, an unsupported
+ * browser, or a failed share so clients can present actionable guidance.
  */
-export async function set_fee_bps(
-  options: ContractClientOptions,
-  args: {new_fee_bps: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_fee_bps(args, methodOptions)
-}
-
-/**
- * Routes a payment from a sender to a recipient, deducting a platform fee.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function route_payment(
-  options: ContractClientOptions,
-  args: {sender: string, recipient: string, token_address: string, amount: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).route_payment(args, methodOptions)
-}
-
-/**
- * Returns whether an address is blacklisted.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function is_blacklisted(
-  options: ContractClientOptions,
-  args: {address: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<boolean>> {
-  return new Client(options).is_blacklisted(args, methodOptions)
-}
-
-/**
- * Recovers tokens accidentally sent directly to the contract address. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function recover_tokens(
-  options: ContractClientOptions,
-  args: {token: string, amount: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).recover_tokens(args, methodOptions)
-}
-
-/**
- * Routes multiple payments in a single transaction. If any payment fails,
- * the entire batch is reverted atomically.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function route_payments(
-  options: ContractClientOptions,
-  args: {payments: Array<Payment>},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).route_payments(args, methodOptions)
-}
-
-/**
- * Alias for `set_fee_config_legacy`. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function set_fee_config(
-  options: ContractClientOptions,
-  args: {fee_bps: i128, fee_cap: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_fee_config(args, methodOptions)
-}
-
-/**
- * Transfers admin rights to a new address. Requires the current admin's authorization.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function transfer_admin(
-  options: ContractClientOptions,
-  args: {new_admin: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).transfer_admin(args, methodOptions)
-}
-
-/**
- * Returns the cumulative amount a given sender has routed through the contract.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function get_user_volume(
-  options: ContractClientOptions,
-  args: {user: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<i128>> {
-  return new Client(options).get_user_volume(args, methodOptions)
-}
-
-/**
- * Returns the per-user spending window metadata for a given sender.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function get_spending_window(
-  options: ContractClientOptions,
-  args: {user: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<SpendingWindow>> {
-  return new Client(options).get_spending_window(args, methodOptions)
-}
-
-/**
- * Adds an address to the blacklist. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function blacklist_address(
-  options: ContractClientOptions,
-  args: {address: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).blacklist_address(args, methodOptions)
-}
-
-/**
- * Admin-only emergency withdrawal of tokens held by this contract.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function emergency_withdraw(
-  options: ContractClientOptions,
-  args: {token: string, amount: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).emergency_withdraw(args, methodOptions)
-}
-
-/**
- * Records a token as supported (no-op; routing accepts any token contract ID).
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function add_supported_token(
-  options: ContractClientOptions,
-  args: {_token: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).add_supported_token(args, methodOptions)
-}
-
-/**
- * Removes an address from the blacklist. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function unblacklist_address(
-  options: ContractClientOptions,
-  args: {address: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).unblacklist_address(args, methodOptions)
-}
-
-/**
- * Returns the effective fee_bps for a sender after applying any
- * volume-based tiered discount.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function get_effective_fee_bps(
-  options: ContractClientOptions,
-  args: {sender: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<i128>> {
-  return new Client(options).get_effective_fee_bps(args, methodOptions)
-}
-
-/**
- * Updates the fee basis points and fee cap. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function set_fee_config_legacy(
-  options: ContractClientOptions,
-  args: {fee_bps: i128, fee_cap: i128},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_fee_config_legacy(args, methodOptions)
-}
-
-/**
- * Updates the treasury address that receives the platform fee. Admin-only.
- *
- * Tree-shakeable named export. Pass the client options as the first argument.
- */
-export async function set_platform_treasury(
-  options: ContractClientOptions,
-  args: {new_treasury: string},
-  methodOptions?: MethodOptions
-): Promise<AssembledTransaction<Result<void>>> {
-  return new Client(options).set_platform_treasury(args, methodOptions)
+export interface PaymentReceiptShareResult {
+  /** Result status of the share action. */
+  status: 'shared' | 'cancelled' | 'unsupported' | 'error';
+  /** Actionable, user-safe message describing the outcome when not shared. */
+  message?: string;
 }

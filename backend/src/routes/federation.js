@@ -38,6 +38,53 @@ function buildChallengeMessage({ account, challengeId, nonce, expiresAt }) {
   ].join('\n');
 }
 
+/**
+ * @openapi
+ * /federation:
+ *   get:
+ *     summary: Look up a federation record by username
+ *     description: >
+ *       Resolves a Stellar federation address (e.g. `alice*example.com`) to its
+ *       federation record. Successful responses are cacheable for 300s and
+ *       include an ETag; send `If-None-Match` to receive `304 Not Modified`.
+ *       Missing or unknown usernames return `400`/`404` with `Cache-Control: no-store`.
+ *     parameters:
+ *       - in: query
+ *         name: username
+ *         required: true
+ *         schema:
+ *           type: string
+ *         description: Federation address to resolve, e.g. `alice*example.com`.
+ *     responses:
+ *       '200':
+ *         description: Federation record found.
+ *         headers:
+ *           ETag:
+ *             schema:
+ *               type: string
+ *           Cache-Control:
+ *             schema:
+ *               type: string
+ *         content:
+ *           application/json:
+ *             example:
+ *               username: alice*example.com
+ *               account: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW
+ *       '304':
+ *         description: Record unchanged since the supplied ETag.
+ *       '400':
+ *         description: Missing `username` query parameter.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: username query parameter is required
+ *       '404':
+ *         description: No federation record exists for the username.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: Federation record not found
+ */
 router.get('/', async (req, res, next) => {
   try {
     const { username } = req.query;
@@ -70,7 +117,53 @@ router.get('/', async (req, res, next) => {
   }
 });
 
-// Issue a fresh ownership challenge for the selected federation account.
+/**
+ * @openapi
+ * /federation/challenge:
+ *   post:
+ *     summary: Issue an ownership challenge for a federation account
+ *     description: >
+ *       Creates a single-use, time-limited challenge message that the account
+ *       holder signs to prove ownership. Challenges expire after 300 seconds.
+ *       Responses are never cached (`Cache-Control: no-store`).
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [username, account]
+ *             properties:
+ *               username:
+ *                 type: string
+ *                 example: alice*example.com
+ *               account:
+ *                 type: string
+ *                 example: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW
+ *     responses:
+ *       '201':
+ *         description: Challenge issued.
+ *         content:
+ *           application/json:
+ *             example:
+ *               challengeId: 3f2a9c1b7d4e6f8a0b1c2d3e4f5a6b7c
+ *               account: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW
+ *               message: "stellar-federation-ownership verification\naccount: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW\nchallenge: 3f2a9c1b7d4e6f8a0b1c2d3e4f5a6b7c\nnonce: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d\nexpires: 2024-01-01T00:05:00.000Z"
+ *               expiresAt: '2024-01-01T00:05:00.000Z'
+ *               expiresInSeconds: 300
+ *       '400':
+ *         description: Missing `username` or `account`.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: username and account are required
+ *       '404':
+ *         description: Federation record not found.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: Federation record not found
+ */
 router.post('/challenge', async (req, res, next) => {
   try {
     const { username, account } = req.body || {};
@@ -116,7 +209,71 @@ router.post('/challenge', async (req, res, next) => {
   }
 });
 
-// Submit a signed proof for a previously issued challenge.
+/**
+ * @openapi
+ * /federation/challenge/verify:
+ *   post:
+ *     summary: Verify a signed ownership challenge
+ *     description: >
+ *       Submits the signature for a previously issued challenge. Challenges are
+ *       single-use and are consumed regardless of the verification outcome, so
+ *       clients must request a new challenge to retry. Responses are never cached.
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [challengeId, account, signature]
+ *             properties:
+ *               challengeId:
+ *                 type: string
+ *                 example: 3f2a9c1b7d4e6f8a0b1c2d3e4f5a6b7c
+ *               account:
+ *                 type: string
+ *                 example: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW
+ *               signature:
+ *                 type: string
+ *                 description: Signature over the challenge message. Never log or echo this value.
+ *                 example: <base64-encoded-signature>
+ *     responses:
+ *       '200':
+ *         description: Challenge verified.
+ *         content:
+ *           application/json:
+ *             example:
+ *               verified: true
+ *               username: alice*example.com
+ *               account: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW
+ *               challengeId: 3f2a9c1b7d4e6f8a0b1c2d3e4f5a6b7c
+ *       '400':
+ *         description: Missing required fields.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: challengeId, account, and signature are required
+ *       '404':
+ *         description: Challenge not found or already used.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: Challenge not found or already used
+ *               code: challenge_not_found
+ *       '409':
+ *         description: Challenge was issued for a different account.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: Challenge was issued for a different account
+ *               code: account_mismatch
+ *       '410':
+ *         description: Challenge expired.
+ *         content:
+ *           application/json:
+ *             example:
+ *               error: Challenge expired
+ *               code: challenge_expired
+ */
 router.post('/challenge/verify', async (req, res, next) => {
   try {
     const { challengeId, account, signature } = req.body || {};
