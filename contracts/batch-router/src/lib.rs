@@ -22,12 +22,21 @@ pub struct BatchConfig {
     pub max_batch_items: u32,
 }
 
+/// Public, stable routing failure codes.
+///
+/// These discriminants are part of the contract's public interface and must
+/// never be renumbered or reused. New failures must be appended with the next
+/// unused discriminant. Diagnostics intentionally carry no user identifiers,
+/// balances, or payloads.
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum BatchError {
+    /// The submitted batch contained no items.
     EmptyBatch = 1,
+    /// The submitted batch exceeded the configured maximum item count.
     BatchTooLarge = 2,
+    /// A configured limit was invalid (e.g. zero where a positive value is required).
     InvalidLimit = 3,
     /// The token does not implement the required token interface.
     UnsupportedToken = 4,
@@ -88,6 +97,11 @@ impl BatchRouter {
 
     /// Route a batch of items. Rejects oversized or empty batches before any
     /// state mutation occurs.
+    ///
+    /// Event ordering is deterministic: one `route_itm` event per item in
+    /// request order, followed by a single `batch_ok` completion event. No
+    /// events are emitted unless every validation check passes, preserving
+    /// atomicity.
     pub fn route_batch(env: Env, items: Vec<u32>) -> Result<u32, BatchError> {
         let limit = Self::load_limit(&env);
         let count = items.len();
@@ -99,6 +113,11 @@ impl BatchRouter {
             return Err(BatchError::BatchTooLarge);
         }
 
+        // Precedence: paused routing is reported before per-user freeze.
+        if Self::is_paused(&env) {
+            return Err(BatchError::RoutingPaused);
+        }
+
         // Only after validation do we perform state changes.
         let mut processed: u32 = 0;
         for item in items.iter() {
@@ -107,6 +126,94 @@ impl BatchRouter {
         env.storage()
             .instance()
             .set(&DataKey::MaxBatchItems, &limit);
+
+        // Emit events only after all validation and state changes succeed.
+        for item in items.iter() {
+            env.events()
+                .publish((ROUTE_ITEM_TOPIC,), item);
+        }
+        env.events()
+            .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
+
+        Ok(processed)
+    }
+
+    /// Route a batch on behalf of a user, enforcing pause/freeze precedence
+    /// and the per-user spending window.
+    ///
+    /// Precedence rule: `RoutingPaused` is always checked before
+    /// `UserFrozen`; a paused router reports `RoutingPaused` even if the user
+    /// is also frozen.
+    pub fn route_batch_for(
+        env: Env,
+        user: Address,
+        items: Vec<u32>,
+    ) -> Result<u32, BatchError> {
+        let limit = Self::load_limit(&env);
+        let count = items.len();
+
+        if count == 0 {
+            return Err(BatchError::EmptyBatch);
+        }
+        if count > limit {
+            return Err(BatchError::BatchTooLarge);
+        }
+
+        // Precedence: paused routing is reported before per-user freeze.
+        if Self::is_paused(&env) {
+            return Err(BatchError::RoutingPaused);
+        }
+        if Self::is_frozen(&env, &user) {
+            return Err(BatchError::UserFrozen);
+        }
+
+        let mut processed: u32 = 0;
+        for item in items.iter() {
+            processed = processed.saturating_add(item);
+        }
+
+        let window_length = Self::load_window_length(&env);
+        let spending_limit = Self::load_spending_limit(&env);
+        let now = env.ledger().sequence();
+
+        let (start, usage) = match env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::WindowStart(user.clone()))
+        {
+            Some(start) if now < start.saturating_add(window_length) => {
+                let usage = env
+                    .storage()
+                    .instance()
+                    .get::<_, i128>(&DataKey::WindowUsage(user.clone()))
+                    .unwrap_or(0);
+                (start, usage)
+            }
+            _ => (now, 0i128),
+        };
+
+        let new_usage = usage.saturating_add(processed as i128);
+        if new_usage > spending_limit {
+            return Err(BatchError::SpendingLimitExceeded);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxBatchItems, &limit);
+        env.storage()
+            .instance()
+            .set(&DataKey::WindowStart(user.clone()), &start);
+        env.storage()
+            .instance()
+            .set(&DataKey::WindowUsage(user), &new_usage);
+
+        // Emit events only after all validation and state changes succeed.
+        for item in items.iter() {
+            env.events()
+                .publish((ROUTE_ITEM_TOPIC,), item);
+        }
+        env.events()
+            .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
 
         Ok(processed)
     }

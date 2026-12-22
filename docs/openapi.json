@@ -1737,7 +1737,7 @@
           "batchId": { "type": "string" },
           "items": {
             "type": "array",
-            "description": "Created items in the same order as the request",
+            "description": "Created items in the same order as the request. Routing events for the batch are emitted deterministically in this same order (validation, routing decision, persistence, result per item); a failed batch commits no routing events.",
             "items": { "$ref": "#/components/schemas/BulkTagCreateItemResult" }
           }
         }
