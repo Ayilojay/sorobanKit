@@ -63,6 +63,45 @@ export interface RecoveryChoice {
 }
 
 /**
+ * Human-readable fee breakdown (issue #545):
+ *
+ * Payments can carry multiple fee components (e.g. network fee, service fee,
+ * or a fee waiver). Rather than showing a single opaque total, clients render
+ * each component as a labeled line item so users can understand how the total
+ * fee was calculated before signing.
+ *
+ * - `label` is user-facing copy describing the component (e.g. "Network fee").
+ * - `amount` is the component amount as a decimal string to avoid precision
+ *   loss, matching `DestinationContext.amount`.
+ * - `asset` is the asset or currency identifier for the component.
+ * - `note` is optional, user-safe explanatory copy (e.g. why a fee was waived).
+ *
+ * `FeeBreakdown.total` is the sum of the line items and is the single source
+ * of truth for the total fee; clients must not recompute or display a
+ * different total. When the breakdown is unavailable or invalid, clients must
+ * surface an actionable, user-safe message and must not request a signature.
+ */
+export interface FeeLineItem {
+  /** User-facing label describing the fee component. */
+  label: string;
+  /** Component amount as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset or currency identifier for the component. */
+  asset: string;
+  /** Optional, user-safe explanation for the component. */
+  note?: string;
+}
+
+export interface FeeBreakdown {
+  /** Individual fee components that make up the total. */
+  items: FeeLineItem[];
+  /** Total fee as a decimal string; sum of `items`. */
+  total: string;
+  /** Asset or currency identifier for the total. */
+  asset: string;
+}
+
+/**
  * Payment summary visibility in long mobile forms (issue #558):
  *
  * Long payment forms on mobile can scroll the destination context out of
