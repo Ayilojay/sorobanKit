@@ -79,29 +79,14 @@ Payment history and dashboard state distinguish a payment that has been **submit
 - **Submitted**: the transaction has been signed and broadcast to the network, but finality has not yet been confirmed. Submitted payments are shown as in-flight and are not treated as settled.
 - **Finalized**: the network has confirmed finality for the transaction. Only finalized payments are treated as settled in balances and history totals.
 - **Single source of truth**: the state is derived from the server's payment status response; the client does not infer finality from local timing or optimistic updates. A submitted payment transitions to finalized only when the server reports finality.
-- **Account and network changes**: if the connected account or network changes while a payment is submitted, the in-flight state is not carried over to the new context. The payment remains visible in history under the account and network it was submitted on, and status lookups resume only when that account and network are active again.
-- **Slow, failed, and retried requests**: status lookups that are slow or fail leave the payment in its last known state (submitted) and surface an actionable, retryable error. Retries re-query the server status and never resubmit the transaction. Invalid or unreadable status responses are treated as an error rather than guessed as finalized.
-- **Diagnostics**: errors and diagnostics for submitted/finalized transitions never include credentials, signing material, private payloads, or sensitive account data.
+- **Account and network changes**: if the connected account or network changes while a payment is submitted, the in-flight state is not carried over to the new context. The payment remains visible in history under the account and network it was submitted on,
 
-## Dashboard summary layout
+## Read-only browsing when local storage is unavailable
 
-Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
+When browser local storage is unavailable (for example, disabled by the user, blocked by privacy settings, or failing with a quota/access error), the dashboard degrades to a **read-only browsing mode** instead of failing to load.
 
-- **Layouts**: `cards` (default) shows the summary as a grid of cards; `compact` shows a dense single-column list for small screens or quick scanning. Both layouts present the same financial state, recipient identity, and recovery choices.
-- **Selection**: the layout is chosen from the summary header control and applies immediately on mobile and desktop.
-- **Persistence**: the explicit choice is stored in `localStorage` under a versioned key and restored on reload. If the stored value is missing, unreadable, or not a known layout, the dashboard falls back to the default (`cards`) and clears the invalid entry.
-- **No sensitive data**: only the layout identifier is persisted — never balances, recipient details, or payment payloads.
-
-Validation:
-
-```bash
-npm run test -- --run src/dashboard
-npm run lint
-npm run build
-```
-
-## Sticky payment summary on long mobile forms
-
-Long payment forms keep a compact payment summary visible while
-
-/* … truncated 1962 chars — edit only what you need near the top … */
+- **Detection and fallback**: storage access is probed safely; if any read/write throws, the dashboard falls back to an in-memory store for the current session rather than crashing. No second source of truth is introduced — the in-memory store is used only as a transient replacement for the unavailable storage.
+- **What remains available**: wallets, API data, and payment history can still be browsed through the existing dashboard interfaces.
+- **What is blocked**: write and mutation actions (such as creating or submitting payments and persisting drafts) are disabled or clearly blocked with an actionable, non-sensitive message explaining that local storage is unavailable and how to re-enable it.
+- **Safety across changes**: read-only mode does not carry stale data across account or network changes, and slow or failed requests surface actionable errors without exposing credentials, signing material, private payloads, or sensitive account data.
+- **Preserved behavior**: when local storage is available, existing persistence behavior is unchanged.
