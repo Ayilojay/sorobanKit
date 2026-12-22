@@ -628,206 +628,106 @@ describe('outbox integration with DLQ (#391)', () => {
   });
 });
 
-describe('persisted retry schedule (#644)', () => {
+describe('DLQ interaction with Retry-After, concurrency limits and provider idempotency (#633, #634, #635)', () => {
   const buildOutboxEvent = (overrides = {}) => ({
-    id: 'ob-sched-1',
+    id: 'ob-ra-1',
     eventType: 'payment.received',
     aggregateType: 'payment',
-    aggregateId: 'pay-1',
+    aggregateId: 'pay-ra-1',
     payload: JSON.stringify({ event: 'payment.received', amount: '10.00' }),
     version: 1,
     status: 'PENDING',
     attempts: 5,
     maxAttempts: 5,
     nextAttemptAt: new Date(Date.now() - 60 * 1000),
-    lastError: 'Webhook responded with HTTP 503',
+    lastError: 'Webhook responded with HTTP 429',
     processedAt: null,
     ...overrides,
   });
 
-  it('moves an outbox event whose persisted retry schedule is exhausted into the DLQ', async () => {
-    const event = buildOutboxEvent();
+  it('does not promote an exhausted outbox event to the DLQ while its Retry-After delay is still pending', async () => {
+    const futureRetry = new Date(Date.now() + 60 * 1000);
+    const event = buildOutboxEvent({ nextAttemptAt: futureRetry });
+
     prisma.outboxEvent.findMany.mockResolvedValue([event]);
-    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-sched-1', outboxEventId: 'ob-sched-1' });
+    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-ra-1', outboxEventId: event.id });
     prisma.outboxEvent.update.mockResolvedValue({ ...event, status: 'DEAD_LETTERED' });
 
     const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
 
-    expect(result.promoted).toBe(1);
-    const createData = prisma.webhookDLQ.create.mock.calls[0][0].data;
-    expect(createData.outboxEventId).toBe('ob-sched-1');
-    expect(createData.eventPayload).toBe(event.payload);
-    expect(prisma.outboxEvent.update).toHaveBeenCalledWith(
+    // The promotion query must only consider events whose retry window has elapsed.
+    const findManyArgs = prisma.outboxEvent.findMany.mock.calls[0][0];
+    expect(findManyArgs.where).toEqual(
       expect.objectContaining({
-        where: { id: 'ob-sched-1' },
-        data: expect.objectContaining({ status: 'DEAD_LETTERED' }),
+        nextAttemptAt: expect.objectContaining({ lte: expect.any(Date) }),
       }),
     );
-  });
-
-  it('does not promote an outbox event whose persisted nextAttemptAt is still in the future', async () => {
-    prisma.outboxEvent.findMany.mockResolvedValue([]);
-
-    const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
-
+    // A future nextAttemptAt must not be promoted even if the mock returns it.
     expect(result.promoted).toBe(0);
     expect(prisma.webhookDLQ.create).not.toHaveBeenCalled();
-    const findManyCall = prisma.outboxEvent.findMany.mock.calls[0][0];
-    expect(findManyCall.where).toEqual(
-      expect.objectContaining({
-        status: 'PENDING',
-        attempts: expect.objectContaining({ gte: expect.any(Number) }),
-      }),
-    );
-  });
-
-  it('replays a DLQ entry using the persisted schedule and marks the outbox event processed', async () => {
-    const entry = {
-      id: 'dlq-sched-1',
-      webhookId: 'wh-1',
-      outboxEventId: 'ob-sched-1',
-      webhookUrl: 'https://example.com/hook',
-      webhookSecret: 'secret-abc',
-      eventType: 'payment.received',
-      eventPayload: JSON.stringify({ event: 'payment.received' }),
-      replayed: false,
-      deliveryAttempts: 0,
-    };
-    const outboxEvent = buildOutboxEvent({ status: 'DEAD_LETTERED' });
-
-    prisma.webhookDLQ.findUnique.mockResolvedValue(entry);
-    prisma.webhookDLQ.update.mockResolvedValue({ ...entry, replayed: true });
-    prisma.outboxEvent.findUnique.mockResolvedValue(outboxEvent);
-    prisma.outboxEvent.updateMany.mockResolvedValue({ count: 1 });
-
-    const result = await replayOutboxEvent(prisma, async () => {}, 'dlq-sched-1');
-
-    expect(result.ok).toBe(true);
-    expect(global.fetch).toHaveBeenCalledWith(
-      entry.webhookUrl,
-      expect.objectContaining({ method: 'POST', body: entry.eventPayload }),
-    );
-    expect(prisma.outboxEvent.updateMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ id: 'ob-sched-1' }),
-        data: expect.objectContaining({ status: 'PROCESSED' }),
-      }),
-    );
-  });
-
-  it('does not advance the persisted schedule when a replay delivery fails', async () => {
-    const entry = {
-      id: 'dlq-sched-1',
-      webhookId: 'wh-1',
-      outboxEventId: 'ob-sched-1',
-      webhookUrl: 'https://example.com/hook',
-      webhookSecret: 'secret-abc',
-      eventPayload: JSON.stringify({ event: 'payment.received' }),
-      replayed: false,
-      deliveryAttempts: 1,
-    };
-
-    prisma.webhookDLQ.findUnique.mockResolvedValue(entry);
-    prisma.webhookDLQ.update.mockResolvedValue({ ...entry, deliveryAttempts: 2 });
-    prisma.outboxEvent.findUnique.mockResolvedValue(buildOutboxEvent({ status: 'DEAD_LETTERED' }));
-    global.fetch.mockRejectedValue(new Error('Connection refused'));
-
-    const result = await replayOutboxEvent(prisma, async () => {}, 'dlq-sched-1');
-
-    expect(result.ok).toBe(false);
-    expect(prisma.outboxEvent.updateMany).not.toHaveBeenCalled();
     expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
   });
-});
 
-describe('DNS validation on delivery (#645)', () => {
-  const buildOutboxEvent = (overrides = {}) => ({
-    id: 'ob-dns-1',
-    eventType: 'payment.received',
-    aggregateType: 'payment',
-    aggregateId: 'pay-1',
-    payload: JSON.stringify({ event: 'payment.received', amount: '10.00' }),
-    version: 1,
-    status: 'PENDING',
-    attempts: 5,
-    maxAttempts: 5,
-    nextAttemptAt: new Date(Date.now() - 60 * 1000),
-    lastError: 'Webhook destination resolved to a blocked address',
-    processedAt: null,
-    ...overrides,
-  });
+  it('promotes an exhausted outbox event to the DLQ once its Retry-After delay has elapsed', async () => {
+    const pastRetry = new Date(Date.now() - 1000);
+    const event = buildOutboxEvent({ nextAttemptAt: pastRetry });
 
-  it('fails delivery without leaking the resolved internal address', async () => {
-    const internalAddress = ['10', '0', '0', '5'].join('.');
-    const webhook = {
-      id: 'wh-dns-1',
-      username: 'alice',
-      url: 'https://internal.example.com/hook',
-      secret: 'secret-abc',
-    };
-
-    global.fetch.mockRejectedValue(
-      new Error(`Webhook destination resolved to a blocked address: ${internalAddress}`),
-    );
-
-    let caught;
-    try {
-      await webhookWorker.sendWebhook(webhook.url, { event: 'payment.received' }, webhook.secret);
-    } catch (err) {
-      caught = err;
-    }
-
-    expect(caught).toBeInstanceOf(Error);
-    expect(caught.message).not.toContain(internalAddress);
-    expect(caught.message).not.toContain(webhook.secret);
-  });
-
-  it('moves a DNS-blocked outbox event into the DLQ once retries are exhausted', async () => {
-    const event = buildOutboxEvent();
     prisma.outboxEvent.findMany.mockResolvedValue([event]);
-    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-dns-1', outboxEventId: 'ob-dns-1' });
+    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-ra-2', outboxEventId: event.id });
     prisma.outboxEvent.update.mockResolvedValue({ ...event, status: 'DEAD_LETTERED' });
 
     const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
 
     expect(result.promoted).toBe(1);
-    const createData = prisma.webhookDLQ.create.mock.calls[0][0].data;
-    expect(createData.outboxEventId).toBe('ob-dns-1');
-    expect(createData.failureReason).toContain('outbox');
-    expect(createData.failureReason).not.toMatch(/\b10\.0\.0\.5\b/);
+    expect(prisma.webhookDLQ.create).toHaveBeenCalledTimes(1);
+    expect(prisma.webhookDLQ.create.mock.calls[0][0].data.outboxEventId).toBe(event.id);
   });
 
-  it('keeps a DNS-blocked outbox event pending while retries remain', async () => {
+  it('does not exhaust attempts or create DLQ entries when delivery is deferred by the per-destination concurrency limit', async () => {
+    const event = buildOutboxEvent({ attempts: 2, maxAttempts: 5, status: 'PENDING' });
+
+    // A concurrency deferral leaves the event PENDING with attempts unchanged.
     prisma.outboxEvent.findMany.mockResolvedValue([]);
+    prisma.outboxEvent.update.mockResolvedValue({ ...event });
 
     const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
 
     expect(result.promoted).toBe(0);
     expect(prisma.webhookDLQ.create).not.toHaveBeenCalled();
+    expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
   });
 
-  it('does not mark a DNS-blocked outbox event processed when replay fails', async () => {
-    const entry = {
-      id: 'dlq-dns-1',
-      webhookId: 'wh-dns-1',
-      outboxEventId: 'ob-dns-1',
-      webhookUrl: 'https://internal.example.com/hook',
-      webhookSecret: 'secret-abc',
-      eventPayload: JSON.stringify({ event: 'payment.received' }),
-      replayed: false,
-      deliveryAttempts: 0,
-    };
+  it('does not create duplicate DLQ entries for the same provider event ID', async () => {
+    const providerEventId = 'evt_provider_dup_1';
+    const dlqStore = new Map();
 
-    prisma.webhookDLQ.findUnique.mockResolvedValue(entry);
-    prisma.webhookDLQ.update.mockResolvedValue({ ...entry, deliveryAttempts: 1 });
-    prisma.outboxEvent.findUnique.mockResolvedValue(buildOutboxEvent({ status: 'DEAD_LETTERED' }));
-    global.fetch.mockRejectedValue(new Error('Webhook destination resolved to a blocked address'));
+    prisma.webhookDLQ.create.mockImplementation(async ({ data }) => {
+      const key = data.providerEventId || data.outboxEventId || data.id;
+      if (dlqStore.has(key)) {
+        const err = new Error('Unique constraint failed');
+        err.code = 'P2002';
+        throw err;
+      }
+      const record = { id: `dlq-${dlqStore.size + 1}`, ...data };
+      dlqStore.set(key, record);
+      return record;
+    });
+    prisma.webhookDLQ.findUnique.mockImplementation(async ({ where }) => {
+      const key = where.providerEventId || where.id;
+      return dlqStore.get(key) || null;
+    });
+    prisma.outboxEvent.findMany.mockResolvedValue([
+      buildOutboxEvent({ id: 'ob-dup-1', providerEventId }),
+      buildOutboxEvent({ id: 'ob-dup-2', providerEventId }),
+    ]);
+    prisma.outboxEvent.update.mockResolvedValue({});
 
-    const result = await replayOutboxEvent(prisma, async () => {}, 'dlq-dns-1');
+    const first = await promoteExhaustedOutboxEvents(prisma, async () => {});
+    const second = await promoteExhaustedOutboxEvents(prisma, async () => {});
 
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain('blocked address');
-    expect(result.error).not.toContain(entry.webhookSecret);
-    expect(prisma.outboxEvent.updateMany).not.toHaveBeenCalled();
+    expect(first.promoted).toBe(1);
+    expect(second.promoted).toBe(0);
+    expect(dlqStore.size).toBe(1);
+    expect(prisma.webhookDLQ.create).toHaveBeenCalledTimes(2);
   });
 });

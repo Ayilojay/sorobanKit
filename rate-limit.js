@@ -60,6 +60,40 @@ function getClientKey(req) {
   return { key: `anon:${ip}`, limit: RATE_LIMIT_ANONYMOUS, windowMs: WINDOW_MS };
 }
 
+function computeDecision(bucket, limit, now) {
+  const resetAt = bucket.start + WINDOW_MS;
+  const resetMs = Math.max(0, resetAt - now);
+  const remaining = Math.max(0, limit - bucket.count);
+  const allowed = bucket.count <= limit;
+  const reason = allowed ? 'allowed' : 'rate_limited';
+
+  return {
+    allowed,
+    limit,
+    remaining,
+    resetAt,
+    resetMs,
+    reason,
+  };
+}
+
+function applyDecisionHeaders(res, decision) {
+  const resetSeconds = Math.ceil(decision.resetAt / 1000);
+  const retryAfterSeconds = Math.max(1, Math.ceil(decision.resetMs / 1000));
+
+  res.setHeader('RateLimit-Limit', String(decision.limit));
+  res.setHeader('RateLimit-Remaining', String(decision.remaining));
+  res.setHeader('RateLimit-Reset', String(retryAfterSeconds));
+
+  res.setHeader('X-RateLimit-Limit', String(decision.limit));
+  res.setHeader('X-RateLimit-Remaining', String(decision.remaining));
+  res.setHeader('X-RateLimit-Reset', String(resetSeconds));
+
+  if (!decision.allowed) {
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+  }
+}
+
 function rateLimit(req, res, next) {
   const now = Date.now();
   const { key, limit, windowMs } = getClientKey(req);
@@ -73,16 +107,17 @@ function rateLimit(req, res, next) {
 
   bucket.count += 1;
 
-  const remaining = Math.max(0, limit - bucket.count);
-  const resetMs = bucket.start + effectiveWindowMs - now;
+  const decision = computeDecision(bucket, limit, now);
+  applyDecisionHeaders(res, decision);
 
-  res.setHeader('X-RateLimit-Limit', String(limit));
-  res.setHeader('X-RateLimit-Remaining', String(remaining));
-  res.setHeader('X-RateLimit-Reset', String(Math.ceil((bucket.start + effectiveWindowMs) / 1000)));
-
-  if (bucket.count > limit) {
-    res.setHeader('Retry-After', String(Math.max(1, Math.ceil(resetMs / 1000))));
-    return res.status(429).json({ error: 'Too Many Requests' });
+  if (!decision.allowed) {
+    return res.status(429).json({
+      error: 'Too Many Requests',
+      reason: decision.reason,
+      limit: decision.limit,
+      remaining: decision.remaining,
+      resetAt: new Date(decision.resetAt).toISOString(),
+    });
   }
 
   return next();
@@ -92,9 +127,8 @@ module.exports = rateLimit;
 module.exports.rateLimit = rateLimit;
 module.exports.getClientKey = getClientKey;
 module.exports.hashApiKey = hashApiKey;
-module.exports.resolveApiKeyPolicy = resolveApiKeyPolicy;
-module.exports.DEFAULT_API_KEY_POLICY = DEFAULT_API_KEY_POLICY;
-module.exports.apiKeyPolicies = Object.create(null);
+module.exports.computeDecision = computeDecision;
+module.exports.applyDecisionHeaders = applyDecisionHeaders;
 module.exports.RATE_LIMIT_AUTHENTICATED = RATE_LIMIT_AUTHENTICATED;
 module.exports.RATE_LIMIT_ANONYMOUS = RATE_LIMIT_ANONYMOUS;
 module.exports.WINDOW_MS = WINDOW_MS;

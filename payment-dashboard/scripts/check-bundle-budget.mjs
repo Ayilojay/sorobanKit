@@ -12,7 +12,8 @@
  *   node scripts/check-bundle-budget.mjs [options]
  *
  * Options:
- *   --manifest <path>   Path to dist/.vite/manifest.json (default: dist/.vite/manifest.json)
+ *   --manifest <path>   Path to the release manifest (default: dist/release-manifest.json,
+ *                       falling back to dist/.vite/manifest.json when absent)
  *   --dist <path>       Path to the dist directory (default: dist)
  *   --budget <path>     Path to budget config (default: scripts/bundle-budget.json)
  *   --stats <path>      Path to rollup-plugin-visualizer JSON output (default: dist/bundle-stats.json)
@@ -24,11 +25,12 @@
  * Exit codes:
  *   0  All budgets satisfied (or budget file updated in same change)
  *   1  Budget regression detected
- *   2  Configuration / IO error
+ *   2  Configuration / IO error (including manifest integrity failures)
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
@@ -40,7 +42,8 @@ const ROOT = resolve(__dirname, '..');
 export const ROUTES = ['registration', 'history', 'analytics', 'help'];
 
 const DEFAULT_OPTIONS = {
-  manifest: join(ROOT, 'dist', '.vite', 'manifest.json'),
+  manifest: join(ROOT, 'dist', 'release-manifest.json'),
+  legacyManifest: join(ROOT, 'dist', '.vite', 'manifest.json'),
   dist: join(ROOT, 'dist'),
   budget: join(ROOT, 'scripts', 'bundle-budget.json'),
   stats: join(ROOT, 'dist', 'bundle-stats.json'),
@@ -61,6 +64,8 @@ export function parseArgs(argv) {
     switch (arg) {
       case '--manifest':
         opts.manifest = resolve(ROOT, argv[++i]);
+        // An explicit manifest path disables the legacy fallback.
+        opts.legacyManifest = null;
         break;
       case '--dist':
         opts.dist = resolve(ROOT, argv[++i]);
@@ -91,6 +96,93 @@ export function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+/**
+ * Detect whether a parsed manifest is the versioned release manifest
+ * (emitted by the atomic publish step) rather than the raw Vite manifest.
+ *
+ * @param {any} manifest
+ * @returns {boolean}
+ */
+export function isReleaseManifest(manifest) {
+  return Boolean(
+    manifest &&
+      typeof manifest === 'object' &&
+      !Array.isArray(manifest) &&
+      manifest.assets &&
+      typeof manifest.assets === 'object' &&
+      !Array.isArray(manifest.assets),
+  );
+}
+
+/**
+ * Normalize a release manifest into the Vite manifest shape so the rest of
+ * the checker can treat both formats identically.
+ *
+ * @param {any} manifest
+ * @returns {Record<string, any>}
+ */
+export function normalizeManifest(manifest) {
+  if (!isReleaseManifest(manifest)) return manifest;
+  const normalized = {};
+  for (const [key, entry] of Object.entries(manifest.assets)) {
+    if (!entry || typeof entry !== 'object') continue;
+    normalized[key] = {
+      file: entry.file,
+      css: Array.isArray(entry.css) ? entry.css : [],
+      imports: Array.isArray(entry.imports) ? entry.imports : [],
+      isEntry: Boolean(entry.isEntry),
+    };
+  }
+  return normalized;
+}
+
+/**
+ * Validate that every asset listed in a release manifest exists on disk and
+ * that its recorded hash matches the built file. Returns a list of
+ * actionable problems; an empty list means the manifest is consistent.
+ *
+ * @param {any} manifest Parsed release manifest
+ * @param {string} distDir
+ * @returns {Array<{ key: string, file: string, reason: string }>}
+ */
+export function validateReleaseManifest(manifest, distDir) {
+  const problems = [];
+  if (!isReleaseManifest(manifest)) return problems;
+  for (const [key, entry] of Object.entries(manifest.assets)) {
+    if (!entry || typeof entry !== 'object') {
+      problems.push({ key, file: '(unknown)', reason: 'malformed asset entry' });
+      continue;
+    }
+    const file = entry.file;
+    if (typeof file !== 'string' || file.length === 0) {
+      problems.push({ key, file: '(missing)', reason: 'asset entry has no file path' });
+      continue;
+    }
+    const full = isAbsolute(file) ? file : join(distDir, file);
+    if (!existsSync(full)) {
+      problems.push({
+        key,
+        file,
+        reason: 'file listed in manifest is missing from dist',
+      });
+      continue;
+    }
+    if (typeof entry.hash === 'string' && entry.hash.length > 0) {
+      const actual = createHash('sha256')
+        .update(readFileSync(full))
+        .digest('hex');
+      if (actual !== entry.hash) {
+        problems.push({
+          key,
+          file,
+          reason: `hash mismatch (manifest ${entry.hash.slice(0, 12)}…, file ${actual.slice(0, 12)}…)`,
+        });
+      }
+    }
+  }
+  return problems;
 }
 
 /**
@@ -344,24 +436,55 @@ export function main(argv = process.argv.slice(2)) {
     }
   }
 
-  if (!existsSync(opts.manifest)) {
-    console.error(`error: manifest not found at ${opts.manifest}`);
-    return 2;
+  // Prefer the versioned release manifest; fall back to the Vite manifest
+  // when no release manifest was published (e.g. local dev builds).
+  let manifestPath = opts.manifest;
+  if (!existsSync(manifestPath)) {
+    if (opts.legacyManifest && existsSync(opts.legacyManifest)) {
+      manifestPath = opts.legacyManifest;
+    } else {
+      console.error(
+        `error: manifest not found at ${opts.manifest}` +
+          (opts.legacyManifest
+            ? ` (legacy fallback also missing at ${opts.legacyManifest})`
+            : ''),
+      );
+      return 2;
+    }
   }
   if (!existsSync(opts.budget)) {
     console.error(`error: budget config not found at ${opts.budget}`);
     return 2;
   }
 
-  let manifest;
+  let rawManifest;
   let budgets;
   try {
-    manifest = JSON.parse(readFileSync(opts.manifest, 'utf8'));
+    rawManifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     budgets = JSON.parse(readFileSync(opts.budget, 'utf8'));
   } catch (err) {
     console.error(`error: failed to parse config: ${err.message}`);
     return 2;
   }
+
+  const releaseManifest = isReleaseManifest(rawManifest);
+  if (releaseManifest) {
+    const problems = validateReleaseManifest(rawManifest, opts.dist);
+    if (problems.length > 0) {
+      console.error(
+        `error: release manifest at ${manifestPath} does not match built assets:`,
+      );
+      for (const p of problems) {
+        console.error(`  - ${p.key} (${p.file}): ${p.reason}`);
+      }
+      console.error(
+        'Re-run the production build/publish step so the manifest and dist assets are in sync.',
+      );
+      return 2;
+    }
+  }
+
+  const manifest = normalizeManifest(rawManifest);
 
   const routeBudgets = budgets.routes || budgets;
   const measured = {};
@@ -393,6 +516,8 @@ export function main(argv = process.argv.slice(2)) {
   const report = {
     ok: ok || budgetUpdated,
     budgetUpdated,
+    manifest: manifestPath,
+    manifestFormat: releaseManifest ? 'release' : 'vite',
     missingRoutes,
     measured: Object.fromEntries(
       Object.entries(measured).map(([route, m]) => [
@@ -429,6 +554,9 @@ export function main(argv = process.argv.slice(2)) {
 function printHumanReport(report, stats) {
   console.log('Bundle budget report');
   console.log('====================');
+  if (report.manifest) {
+    console.log(`  manifest: ${report.manifest} (${report.manifestFormat})`);
+  }
   for (const route of ROUTES) {
     const m = report.measured[route];
     if (!m) {
