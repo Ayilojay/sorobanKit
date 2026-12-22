@@ -25,6 +25,9 @@ const {
   publishDashboardAssets,
   runDashboardSmokeChecks,
   detectEnvironmentDrift,
+  verifyDashboardAssets,
+  collectWorkflowDiagnostics,
+  runCredentialRotationExercise,
 } = require('./deploy');
 
 const makeReleaseFixture = (overrides = {}) => {
@@ -1217,4 +1220,144 @@ test('environment drift detection surfaces IO failures and retries transient rea
     }),
     /permission denied/
   );
+});
+
+const makeHashedDashboardFixture = (overrides = {}) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sorobankit-dashboard-'));
+  const assets = {
+    'index.html': '<!doctype html><script src="/assets/app.abc12345.js"></script>',
+    'assets/app.abc12345.js': 'console.log("dashboard");',
+    'assets/app.abc12345.css': 'body{margin:0}',
+  };
+  for (const [relativePath, contents] of Object.entries(assets)) {
+    const target = path.join(directory, relativePath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, contents);
+  }
+  return { directory, assets, ...overrides };
+};
+
+test('dashboard asset verification accepts hashed assets and an index.html entrypoint', (t) => {
+  const fixture = makeHashedDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+
+  const result = verifyDashboardAssets({ directory: fixture.directory });
+  assert.equal(result.ok, true);
+  assert.ok(result.assets.length >= 3);
+  assert.ok(result.assets.every((asset) => /^[0-9a-f]{64}$/.test(asset.sha256)));
+  assert.ok(result.assets.some((asset) => asset.path === 'index.html'));
+});
+
+test('dashboard asset verification rejects unhashed asset filenames', (t) => {
+  const fixture = makeHashedDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(fixture.directory, 'assets', 'app.js'), 'console.log("unhashed");');
+
+  assert.throws(
+    () => verifyDashboardAssets({ directory: fixture.directory }),
+    /hashed/
+  );
+});
+
+test('dashboard asset verification rejects a missing index.html entrypoint', (t) => {
+  const fixture = makeHashedDashboardFixture();
+  t.after(() => fs.rmSync(fixture.directory, { recursive: true, force: true }));
+  fs.rmSync(path.join(fixture.directory, 'index.html'));
+
+  assert.throws(
+    () => verifyDashboardAssets({ directory: fixture.directory }),
+    /index\.html/
+  );
+});
+
+test('workflow diagnostics capture is deterministic and redacts secret values', () => {
+  const secretValue = ['ghp', 'x'.repeat(24)].join('_');
+  const tokenValue = ['tok', 'y'.repeat(16)].join('-');
+  const input = {
+    job: 'deploy-production',
+    step: 'promote',
+    exitCode: 1,
+    logs: [
+      `Authorization: Bearer ${secretValue}`,
+      `token=${tokenValue}`,
+      'uploading artifact backend.wasm',
+    ],
+    environment: {
+      NODE_ENV: 'production',
+      API_TOKEN: tokenValue,
+      GITHUB_TOKEN: secretValue,
+    },
+  };
+
+  const first = collectWorkflowDiagnostics(input);
+  const second = collectWorkflowDiagnostics(input);
+  assert.deepEqual(first, second);
+
+  const serialized = JSON.stringify(first);
+  assert.ok(!serialized.includes(secretValue));
+  assert.ok(!serialized.includes(tokenValue));
+  assert.match(serialized, /\[REDACTED\]/);
+  assert.equal(first.job, 'deploy-production');
+  assert.equal(first.exit_code, 1);
+});
+
+test('workflow diagnostics surface actionable errors without leaking credentials', () => {
+  const secretValue = ['sk', 'live', 'z'.repeat(24)].join('_');
+  const diagnostics = collectWorkflowDiagnostics({
+    job: 'deploy-production',
+    step: 'promote',
+    exitCode: 1,
+    logs: [`fatal: authentication failed using ${secretValue}`],
+    environment: { DEPLOY_KEY: secretValue },
+    error: new Error(`request failed with credential ${secretValue}`),
+  });
+
+  assert.equal(diagnostics.exit_code, 1);
+  assert.ok(diagnostics.summary.length > 0);
+  assert.ok(!JSON.stringify(diagnostics).includes(secretValue));
+  assert.match(JSON.stringify(diagnostics), /\[REDACTED\]/);
+
+  assert.throws(
+    () => collectWorkflowDiagnostics({ job: '', step: 'promote', logs: [] }),
+    /job/
+  );
+});
+
+test('credential rotation exercise refuses to run against production', async () => {
+  let rotations = 0;
+  await assert.rejects(
+    runCredentialRotationExercise({
+      environment: 'production',
+      rotate: async () => {
+        rotations += 1;
+      },
+      audit: () => {},
+    }),
+    /production/
+  );
+  assert.equal(rotations, 0);
+});
+
+test('credential rotation exercise succeeds for non-production and logs redacted outcomes', async () => {
+  const secretValue = ['rot', 'q'.repeat(20)].join('-');
+  const audit = [];
+  const result = await runCredentialRotationExercise({
+    environment: 'staging',
+    rotate: async () => ({ credential: secretValue, rotated: true }),
+    audit: (entry) => audit.push(entry),
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.environment, 'staging');
+  assert.equal(audit.length, 1);
+  assert.ok(!JSON.stringify(audit).includes(secretValue));
+  assert.match(JSON.stringify(audit), /\[REDACTED\]/);
+
+  const testnet = await runCredentialRotationExercise({
+    environment: 'testnet',
+    rotate: async () => ({ rotated: true }),
+    audit: () => {},
+  });
+  assert.equal(testnet.ok, true);
+  assert.equal(testnet.environment, 'testnet');
 });
