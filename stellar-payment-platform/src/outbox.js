@@ -45,6 +45,19 @@ const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_BATCH_SIZE = 50;
 const DEFAULT_STUCK_AFTER_MS = 5 * 60 * 1000;
 
+/**
+ * Structured metric names emitted by the dispatcher. Only event ids and
+ * attempt counts are ever attached to these metrics — never payloads,
+ * credentials or other sensitive data.
+ */
+const OUTBOX_METRICS = Object.freeze({
+  DISPATCH_ATTEMPT: 'outbox.dispatch.attempt',
+  DISPATCH_SUCCESS: 'outbox.dispatch.success',
+  DISPATCH_RETRY: 'outbox.dispatch.retry',
+  DISPATCH_FAILED: 'outbox.dispatch.failed',
+  DISPATCH_SKIPPED: 'outbox.dispatch.skipped',
+});
+
 // W3C Trace Context header names (https://www.w3.org/TR/trace-context/).
 const TRACEPARENT_HEADER = 'traceparent';
 const TRACESTATE_HEADER = 'tracestate';
@@ -77,6 +90,15 @@ function computeBackoffDelay(attempt, baseDelayMs = DEFAULT_BASE_DELAY_MS, maxDe
 function nowIso(clock) {
   const d = typeof clock === 'function' ? clock() : new Date();
   return (d instanceof Date ? d : new Date(d)).toISOString();
+}
+
+/**
+ * Normalize a configured per-event attempt bound. Invalid values fall back to
+ * the default so a misconfiguration can never disable the bound.
+ */
+function resolveMaxAttempts(value) {
+  if (Number.isInteger(value) && value >= 1) return value;
+  return DEFAULT_MAX_ATTEMPTS;
 }
 
 /**
@@ -244,13 +266,14 @@ class OutboxDispatcher {
    * @param {object} deps.db  Pool/client with `.query`.
    * @param {Function} deps.handler  async (event) => void. Must be idempotent
    *   keyed on event.id + event.version.
-   * @param {number} [deps.maxAttempts]
+   * @param {number} [deps.maxAttempts]  Per-event attempt bound (>= 1).
    * @param {number} [deps.baseDelayMs]
    * @param {number} [deps.maxDelayMs]
    * @param {number} [deps.batchSize]
    * @param {Function} [deps.clock]
    * @param {Function} [deps.sleep]  Injectable for tests.
    * @param {object} [deps.logger]
+   * @param {Function} [deps.metrics]  Optional (name, labels) => void sink.
    * @param {Function} [deps.runWithTraceContext]  Optional tracing hook:
    *   `(carrier, fn) => Promise`. When provided, the handler runs inside the
    *   restored W3C trace context so downstream spans continue the originating
@@ -266,6 +289,7 @@ class OutboxDispatcher {
     clock,
     sleep,
     logger = console,
+    metrics,
     runWithTraceContext,
   }) {
     if (!db || typeof db.query !== 'function') {
@@ -276,16 +300,40 @@ class OutboxDispatcher {
     }
     this.db = db;
     this.handler = handler;
-    this.maxAttempts = maxAttempts;
+    this.maxAttempts = resolveMaxAttempts(maxAttempts);
     this.baseDelayMs = baseDelayMs;
     this.maxDelayMs = maxDelayMs;
     this.batchSize = batchSize;
     this.clock = clock;
     this.sleep = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.logger = logger;
+    this.metrics = typeof metrics === 'function' ? metrics : null;
     this.runWithTraceContext = typeof runWithTraceContext === 'function'
       ? runWithTraceContext
       : (carrier, fn) => fn();
+  }
+
+  /**
+   * Emit a metric. Labels are restricted to the event id and attempt count so
+   * no payload or credential material can leak into telemetry.
+   */
+  emitMetric(name, eventId, attempts) {
+    if (!this.metrics) return;
+    try {
+      this.metrics(name, { eventId, attempts });
+    } catch (_) {
+      // Metrics must never break dispatch.
+    }
+  }
+
+  /**
+   * Structured log line. Only event id, attempt count and the bound are
+   * included; error messages are passed through the logger's own formatting
+   * and never include payloads.
+   */
+  log(level, message, fields) {
+    if (!this.logger || typeof this.logger[level] !== 'function') return;
+    this.logger[level](message, fields);
   }
 
   /**
@@ -326,7 +374,17 @@ class OutboxDispatcher {
    * error message is persisted/logged — never the payload or trace context.
    */
   async dispatchEvent(event) {
+    if (event.status === OUTBOX_STATUS.PROCESSED) {
+      this.emitMetric(OUTBOX_METRICS.DISPATCH_SKIPPED, event.id, event.attempts || 0);
+      this.log('info', '[outbox] skipping already processed event', {
+        eventId: event.id,
+        attempts: event.attempts || 0,
+      });
+      return { status: OUTBOX_STATUS.PROCESSED, attempts: event.attempts || 0, skipped: true };
+    }
+
     const attempts = (event.attempts || 0) + 1;
+    this.emitMetric(OUTBOX_METRICS.DISPATCH_ATTEMPT, event.id, attempts);
     const traceContext = traceContextFromRow(event);
     try {
       const handlerEvent = {
@@ -349,6 +407,11 @@ class OutboxDispatcher {
           WHERE id = $4`,
         [OUTBOX_STATUS.PROCESSED, attempts, processedAt, event.id],
       );
+      this.emitMetric(OUTBOX_METRICS.DISPATCH_SUCCESS, event.id, attempts);
+      this.log('info', '[outbox] event processed', {
+        eventId: event.id,
+        attempts,
+      });
       return { status: OUTBOX_STATUS.PROCESSED, attempts };
     } catch (err) {
       const message = err && err.message ? String(err.message) : String(err);
@@ -362,11 +425,13 @@ class OutboxDispatcher {
             WHERE id = $5`,
           [OUTBOX_STATUS.FAILED, attempts, message, updatedAt, event.id],
         );
-        if (this.logger && typeof this.logger.error === 'function') {
-          this.logger.error(
-            `[outbox] event ${event.id} failed permanently after ${attempts} attempts: ${message}`,
-          );
-        }
+        this.emitMetric(OUTBOX_METRICS.DISPATCH_FAILED, event.id, attempts);
+        this.log('error', '[outbox] event failed permanently', {
+          eventId: event.id,
+          attempts,
+          maxAttempts: this.maxAttempts,
+          error: message,
+        });
         return { status: OUTBOX_STATUS.FAILED, attempts, error: message };
       }
 
@@ -494,12 +559,14 @@ async function reconcileOutbox({
 
 module.exports = {
   OUTBOX_STATUS,
+  OUTBOX_METRICS,
   DEFAULT_MAX_ATTEMPTS,
   DEFAULT_BASE_DELAY_MS,
   DEFAULT_MAX_DELAY_MS,
   DEFAULT_BATCH_SIZE,
   DEFAULT_STUCK_AFTER_MS,
   computeBackoffDelay,
+  resolveMaxAttempts,
   parseTraceparent,
   normalizeTracestate,
   extractTraceContext,

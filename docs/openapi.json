@@ -473,6 +473,63 @@
         }
       }
     },
+    "/api/payments": {
+      "post": {
+        "tags": ["Payments"],
+        "summary": "Submit an asynchronous payment",
+        "operationId": "createPayment",
+        "description": "Validates and durably accepts a payment for asynchronous processing. Returns `202 Accepted` with the accepted work `id` and initial `status` (`pending`), plus a `Location` header pointing to the status resource. A `202` means accepted-and-pending, not completed: clients poll the `Location` URL or subscribe to `/api/payments/events` until the status is terminal. Supports idempotent submission via `X-Idempotency-Key`; replays return the original `202` outcome with `X-Idempotent-Replay: true` and the same `id`.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/IdempotencyKeyParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PaymentInput" }
+            }
+          }
+        },
+        "responses": {
+          "202": { "$ref": "#/components/responses/PaymentAccepted" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" }
+        }
+      }
+    },
+    "/api/payments/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/PaymentIdParam" }
+      ],
+      "get": {
+        "tags": ["Payments"],
+        "summary": "Get asynchronous payment status",
+        "operationId": "getPayment",
+        "description": "Returns the current status of an accepted asynchronous payment. Only the payment owner may read it; other authenticated callers receive `403 Forbidden`. Poll this resource (the URL returned in the `Location` header of the `202` response) until `status` is terminal (`succeeded`, `failed`, or `cancelled`).",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "Current payment status",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/PrivateNoStoreCacheControlHeader" },
+              "Vary": { "$ref": "#/components/headers/VaryHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentStatus" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/payments/events": {
       "get": {
         "tags": ["Payments"],
@@ -1205,6 +1262,10 @@
         "description": "Response varies on these request headers",
         "schema": { "type": "string", "example": "Accept, Accept-Encoding" }
       },
+      "LocationHeader": {
+        "description": "URL of the status resource for accepted asynchronous work. Clients poll this URL until the work reaches a terminal status.",
+        "schema": { "type": "string", "format": "uri-reference" }
+      },
       "IdempotentReplayHeader": {
         "description": "Set to `true` when the response replays the outcome of a previously processed request (for example a duplicate webhook delivery or a replayed idempotency key).",
         "schema": { "type": "boolean" }
@@ -1245,6 +1306,13 @@
         "in": "path",
         "required": true,
         "description": "Tag identifier",
+        "schema": { "type": "string" }
+      },
+      "PaymentIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Identifier of an accepted asynchronous payment",
         "schema": { "type": "string" }
       },
       "AddressParam": {
@@ -1393,6 +1461,18 @@
         },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "PaymentAccepted": {
+        "description": "Payment work accepted for asynchronous processing. A `202` means accepted-and-pending, not completed: poll the `Location` URL or subscribe to `/api/payments/events` until the status is terminal.",
+        "headers": {
+          "Location": { "$ref": "#/components/headers/LocationHeader" },
+          "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/PaymentAccepted" }
+          }
         }
       }
     },
@@ -1780,6 +1860,54 @@
       "PaymentEventStream": {
         "type": "string",
         "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`)."
+      },
+      "PaymentInput": {
+        "type": "object",
+        "required": ["amount", "asset"],
+        "properties": {
+          "amount": { "type": "string", "description": "Payment amount as a decimal string" },
+          "asset": { "type": "string", "description": "Asset code or contract address" },
+          "destination": { "type": "string", "description": "Destination Stellar address" },
+          "memo": { "type": "string" }
+        }
+      },
+      "PaymentAccepted": {
+        "type": "object",
+        "description": "Body of a `202 Accepted` response for asynchronous payment work. `status` is the initial status (`pending`); the work is not complete.",
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "string", "description": "Identifier of the accepted payment work; use it with the `Location` URL" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "processing", "succeeded", "failed", "cancelled"],
+            "description": "Initial status of accepted work is `pending`"
+          },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "PaymentStatus": {
+        "type": "object",
+        "description": "Current status of an accepted asynchronous payment.",
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "processing", "succeeded", "failed", "cancelled"],
+            "description": "Terminal statuses are `succeeded`, `failed`, and `cancelled`"
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "completedAt": { "type": "string", "format": "date-time" },
+          "error": {
+            "type": "object",
+            "description": "Safe failure summary when status is `failed`",
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
       },
       "RefundCreatedEvent": {
         "type": "object",

@@ -27,17 +27,50 @@ const computeRequestFingerprint = (req) => {
 
 /**
  * Delete persisted idempotency records whose retention window has elapsed.
- * Intended to be invoked from a scheduled job.
+ * Intended to be invoked from a scheduled job. Deletes in bounded batches so a
+ * large backlog cannot hold a long transaction or exhaust memory.
  *
  * @param {object} prismaClient Prisma client (or wrapper exposing `idempotencyRecord`)
  * @param {Date} [now]
+ * @param {{ batchSize?: number, maxBatches?: number }} [options]
  * @returns {Promise<number>} number of deleted records
  */
-const cleanupExpiredIdempotencyRecords = async (prismaClient, now = new Date()) => {
-  const result = await prismaClient.idempotencyRecord.deleteMany({
-    where: { expiresAt: { lt: now } },
-  });
-  return result.count;
+const cleanupExpiredIdempotencyRecords = async (
+  prismaClient,
+  now = new Date(),
+  options = {}
+) => {
+  const requestedBatch = Number(options.batchSize);
+  const batchSize =
+    Number.isInteger(requestedBatch) && requestedBatch > 0
+      ? Math.min(requestedBatch, MAX_CLEANUP_BATCH_SIZE)
+      : DEFAULT_CLEANUP_BATCH_SIZE;
+  const requestedMaxBatches = Number(options.maxBatches);
+  const maxBatches =
+    Number.isInteger(requestedMaxBatches) && requestedMaxBatches > 0
+      ? requestedMaxBatches
+      : Infinity;
+
+  let totalDeleted = 0;
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const expired = await prismaClient.idempotencyRecord.findMany({
+      where: { expiresAt: { lt: now } },
+      select: { id: true },
+      take: batchSize,
+    });
+    if (!expired.length) {
+      break;
+    }
+    const ids = expired.map((record) => record.id);
+    const result = await prismaClient.idempotencyRecord.deleteMany({
+      where: { id: { in: ids }, expiresAt: { lt: now } },
+    });
+    totalDeleted += result.count;
+    if (expired.length < batchSize) {
+      break;
+    }
+  }
+  return totalDeleted;
 };
 
 // Methods that create or mutate server-side state and therefore benefit from
@@ -124,7 +157,13 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
         const existing = await prismaClient.idempotencyRecord.findUnique({
           where: { keyHash },
         });
-        if (existing) {
+        // Records past their retention window are treated as absent so the key
+        // can be reused; cleanup will remove them on its next run.
+        const isExpired =
+          existing &&
+          existing.expiresAt &&
+          new Date(existing.expiresAt).getTime() <= Date.now();
+        if (existing && !isExpired) {
           if (existing.requestFingerprint !== fingerprint) {
             return next(
               new ApiError(
@@ -195,19 +234,18 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
         // loser of the race observes the winner's stored outcome.
         if (prismaClient) {
           const expiresAt = new Date(Date.now() + RECORD_RETENTION_SECONDS * 1000);
+          const recordData = {
+            keyHash,
+            requestFingerprint: fingerprint,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            responseBody: body,
+            expiresAt,
+          };
           prismaClient.idempotencyRecord
-            .create({
-              data: {
-                keyHash,
-                requestFingerprint: fingerprint,
-                method: req.method,
-                path: req.path,
-                status: res.statusCode,
-                responseBody: body,
-                expiresAt,
-              },
-            })
-            .catch((err) => {
+            .create({ data: recordData })
+            .catch(async (err) => {
               // P2002 = unique constraint violation; a concurrent request
               // already persisted this key, which is the expected outcome.
               if (err && err.code === 'P2002') {
@@ -235,5 +273,10 @@ module.exports = {
   CACHE_EXPIRATION_SECONDS,
   computeRequestFingerprint,
   cleanupExpiredIdempotencyRecords,
+  resolveRecordRetentionSeconds,
   RECORD_RETENTION_SECONDS,
+  DEFAULT_RECORD_RETENTION_SECONDS,
+  MAX_RECORD_RETENTION_SECONDS,
+  DEFAULT_CLEANUP_BATCH_SIZE,
+  MAX_CLEANUP_BATCH_SIZE,
 };
