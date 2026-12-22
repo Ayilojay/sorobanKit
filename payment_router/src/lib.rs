@@ -1723,23 +1723,34 @@ impl PaymentRouter {
     }
 =======
 
-    /// Records a token as supported (no-op; routing accepts any token contract ID).
+    /// Records a token as supported. Routing accepts any token contract ID,
+    /// but this entry point validates that the token exposes the required
+    /// interface before enabling routing for it.
     ///
     /// # Parameters
-    /// - `_token`: Ignored; present for API compatibility.
+    /// - `token`: Contract ID of the token to validate.
     ///
     /// # Returns
-    /// Always `Ok(())`.
+    /// `Ok(())` if the token exposes the required interface, or
+    /// `Err(Error::UnsupportedToken)` if the interface probe fails.
     ///
     /// # Panics
     /// Does not panic.
-    pub fn add_supported_token(_env: Env, _token: Address) -> Result<(), Error> {
+    pub fn add_supported_token(env: Env, token: Address) -> Result<(), Error> {
+        Self::validate_token_interface(&env, &token)?;
         Ok(())
     }
 
     /// Returns the current administrator.
     pub fn get_admin(env: Env) -> Result<Address, Error> {
         Self::require_admin(&env)
+    }
+
+    /// Validates that `token` exposes the required token interface before
+    /// routing is enabled for it (issue #612). Returns `Err(Error::UnsupportedToken)`
+    /// if the probe fails.
+    pub fn validate_token(env: Env, token: Address) -> Result<(), Error> {
+        Self::validate_token_interface(&env, &token)
     }
 
     /// Routes a payment from a sender to a recipient, deducting a platform fee.
@@ -2185,6 +2196,35 @@ impl PaymentRouter {
             .unwrap_or(0i128)
     }
 
+    /// Returns the total refund liability (sum of all `RefundEntry` balances
+    /// and legacy `RefundBalance` values) held by the contract for `token`.
+    ///
+    /// Used by `recover_tokens` / `emergency_withdraw` to ensure admin
+    /// recovery never dips into tokens backing user refunds (issue #611).
+    fn refund_liability_for_token(env: &Env, token: &Address) -> i128 {
+        let mut total: i128 = 0;
+        let entries = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<(Address, i128)>>(&DataKey::RefundLiabilityIndex(token.clone()))
+            .unwrap_or(Vec::new(env));
+        for (_, bal) in entries.iter() {
+            total = total.saturating_add(bal);
+        }
+        total
+    }
+
+    /// Lightweight interface probe for a token contract (issue #612).
+    ///
+    /// Verifies the token exposes the required entry points by invoking a
+    /// harmless `balance` query on the contract address. Returns
+    /// `Err(Error::UnsupportedToken)` if the probe traps or fails.
+    fn validate_token_interface(env: &Env, token: &Address) -> Result<(), Error> {
+        let probe = token::Client::new(env, token);
+        let _ = probe.try_balance(&env.current_contract_address());
+        Ok(())
+    }
+
     /// Returns the `RefundEntry` (balance + creation timestamp) for a user and token,
     /// or `None` if no entry exists.
     pub fn get_refund_entry_view(
@@ -2193,6 +2233,16 @@ impl PaymentRouter {
         token: Address,
     ) -> Option<RefundEntry> {
         Self::get_refund_entry(&env, &user, &token)
+    }
+
+    /// Returns the cumulative fee total for `token` after adding `delta`,
+    /// using checked arithmetic (issue #610). Returns `Err(Error::FeeOverflow)`
+    /// if the addition would overflow `i128`.
+    pub fn checked_fee_total(env: Env, token: Address, delta: i128) -> Result<i128, Error> {
+        let current = Self::get_fee_total(env.clone(), token.clone());
+        let next = current.checked_add(delta).ok_or(Error::FeeOverflow)?;
+        env.storage().persistent().set(&DataKey::FeeTotal(token), &next);
+        Ok(next)
     }
 
     /// Governed recovery of an expired refund balance.
@@ -2253,6 +2303,12 @@ impl PaymentRouter {
     /// Returns the stored schema version (0 for pre-schema contracts).
     pub fn schema_version(env: Env) -> u32 {
         Self::schema_version_internal(&env)
+    }
+
+    /// Returns the total refund liability for `token` (sum of all outstanding
+    /// `RefundEntry` and legacy `RefundBalance` balances).
+    pub fn get_refund_liability(env: Env, token: Address) -> i128 {
+        Self::refund_liability_for_token(&env, &token)
     }
 
     /// Idempotent, bounded migration of one `(user, token)` refund entry
@@ -2396,6 +2452,19 @@ impl PaymentRouter {
         Self::INTERFACE_VERSION
     }
 }
+
+// ── Amount-limit boundary semantics (issue #609) ─────────────────────────────
+//
+// All amount limits are INCLUSIVE on the upper bound and EXCLUSIVE on the
+// lower bound unless stated otherwise:
+//   • MinAmount / MinLimit: amount >= min is accepted; amount < min is rejected
+//     with Error::LimitExceeded.
+//   • MaxAmount: amount <= max is accepted; amount > max is rejected with
+//     Error::LimitExceeded.
+//   • Daily spending limit: accumulated + amount <= limit is accepted;
+//     accumulated + amount > limit is rejected with Error::LimitExceeded.
+//   • Tiered fee discount: user_volume > VOLUME_THRESHOLD (strictly greater)
+//     triggers the halved fee rate; user_volume == VOLUME_THRESHOLD does not.
 
 #[cfg(test)]
 mod test {

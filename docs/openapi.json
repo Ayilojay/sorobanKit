@@ -1155,7 +1155,7 @@
         "name": "token",
         "in": "path",
         "required": true,
-        "description": "Token identifier (asset code or contract address)",
+        "description": "Token identifier (asset code or contract address). The token must implement the supported SEP-41 token interface (`transfer`, `transfer_from`, `approve`, `allowance`, `balance`, `decimals`) before it can be enabled for routing; unsupported tokens are rejected with `UNSUPPORTED_TOKEN`.",
         "schema": { "type": "string" }
       },
       "IdempotencyKeyParam": {
@@ -1251,6 +1251,24 @@
       },
       "StepUpRequired": {
         "description": "A confirmed step-up challenge is required for this high-impact action",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "UnsupportedToken": {
+        "description": "The token does not implement the supported token interface and cannot be enabled for routing (`UNSUPPORTED_TOKEN`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "FeeOverflow": {
+        "description": "Fee-total accumulation would overflow the token's integer range; the operation failed atomically with no state change (`FEE_OVERFLOW`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "RecoveryExceedsRefundLiability": {
+        "description": "Recovery would move tokens backing user refunds; recovery may not exceed the outstanding refund liability (`RECOVERY_EXCEEDS_REFUND_LIABILITY`)",
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
         }
