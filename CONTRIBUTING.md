@@ -47,6 +47,26 @@ Some behavior depends on the environment (for example, local development, stagin
 - Keep contract shapes consistent across environments where possible; if they must differ, call it out explicitly.
 - Do not rely on environment-specific defaults that silently change validation or error behavior.
 
+## Local test setup by workspace
+
+The canonical guide for reproducible local test setup is
+[`docs/local-test-setup.md`](docs/local-test-setup.md). It documents, per
+workspace, the exact commands to run tests, the environment variables each
+workspace expects, and any environment-specific behavior (such as services that
+are required locally but stubbed or unavailable in CI).
+
+This section intentionally keeps only the one-command bootstrap summary above.
+Do not duplicate per-workspace commands or environment variables here; update
+`docs/local-test-setup.md` instead so there is a single source of truth.
+
+For the per-workspace test commands and required environment variables, follow
+[`docs/local-test-setup.md`](docs/local-test-setup.md) rather than copying
+commands into this file.
+
+## Security and operations references
+
+## CI hardening policies
+
 ## Pull request checklist
 
 - [ ] The change is limited to the issue scope and preserves unrelated behavior.

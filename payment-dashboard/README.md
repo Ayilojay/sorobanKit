@@ -1,5 +1,13 @@
 # Payment Dashboard
 
+The payment dashboard is a React + Vite single-page application for connecting a wallet, reviewing and simulating payments, and tracking payment history. It is built with Vite and linted with ESLint.
+
+For reproducible local test setup and the full list of test commands for this workspace, see [docs/local-test-setup.md](docs/local-test-setup.md).
+
+## Browser and wallet compatibility
+
+Supported browsers and wallets are documented in the canonical compatibility matrix at [docs/browser-wallet-compatibility.md](docs/browser-wallet-compatibility.md). That document is the single source of truth for compatibility; this README does not duplicate its contents.
+
 ## Payment history URL state
 
 The payment history view preserves its sort and filter selections in the URL query string so that the current view can be shared, bookmarked, and restored on reload.

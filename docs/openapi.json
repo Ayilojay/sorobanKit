@@ -1280,7 +1280,7 @@
         "name": "X-API-Version",
         "in": "header",
         "required": false,
-        "description": "Pinned published contract version (semver). Defaults to the current contract version when omitted. Unsupported versions are rejected with 400 INVALID_INPUT.",
+        "description": "Pinned published contract version (semver). Defaults to the current contract version when omitted. Unsupported versions are rejected with 400 INVALID_INPUT. The same versioning and deprecation rules apply to webhook deliveries; see `docs/webhook-events-and-versioning.md` for the canonical webhook event versioning rules.",
         "schema": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" }
       },
       "PageParam": {
@@ -1478,7 +1478,7 @@
     },
     "headers": {
       "ApiVersion": {
-        "description": "The contract version used to serve the response.",
+        "description": "The contract version used to serve the response. Webhook deliveries use the same contract versioning; see `docs/webhook-events-and-versioning.md` for the canonical webhook event versioning and deprecation rules.",
         "schema": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" }
       },
       "Deprecation": {
@@ -1891,7 +1891,7 @@
       },
       "PaymentEventStream": {
         "type": "string",
-        "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`)."
+        "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`). Webhook deliveries of the same events follow the canonical schemas and versioning rules in `docs/webhook-events-and-versioning.md`; this schema intentionally does not duplicate those payload definitions."
       },
       "PaymentInput": {
         "type": "object",
