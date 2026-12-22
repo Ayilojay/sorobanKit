@@ -1,8 +1,8 @@
 {
-  "name": "stellar-defi-backend",
+  "name": "handsoff",
   "version": "1.0.0",
-  "description": "Backend API for Stellar DeFi application",
-  "main": "src/index.js",
+  "private": true,
+  "description": "Handsoff workspace",
   "scripts": {
     "start": "npm --prefix stellar-payment-platform start",
     "lint": "eslint .",
@@ -47,12 +47,6 @@
     "supertest": "^7.0.0"
   },
   "engines": {
-    "node": ">=18.0.0"
-  },
-  "jest": {
-    "testEnvironment": "node",
-    "testMatch": ["**/tests/**/*.test.js"],
-    "collectCoverageFrom": ["src/**/*.js", "!src/index.js"],
-    "setupFilesAfterEach": ["<rootDir>/tests/setup.js"]
+    "node": ">=18"
   }
 }
