@@ -21,6 +21,7 @@
 // ---------------------------------------------------------------------------
 
 const { execFile } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -1264,7 +1265,423 @@ function runLintCli(argv) {
   return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Production-like snapshot preflight harness (issue #600)
+// ---------------------------------------------------------------------------
+// Exercises the migration preflight against production-like schema snapshots
+// instead of hand-written fixtures. A snapshot is derived from the ordered
+// `prisma/migrations` history (each migration folder's `migration.sql`), so the
+// harness sees the same schema shape production has after `migrate deploy`.
+//
+// The harness is deliberately read-only with respect to the real database: it
+// never connects to DATABASE_URL. Instead it builds an isolated, throwaway
+// in-memory schema model per snapshot, runs the existing compatibility
+// preflight + SQL lint against it, and asserts safety invariants:
+//   - no destructive drops without explicit approval,
+//   - bounded lock / statement timeouts in the candidate SQL,
+//   - required indexes are present after the candidate is applied.
+//
+// Diagnostics never include connection strings, credentials or row data: only
+// migration names, object names and rule identifiers.
+// ---------------------------------------------------------------------------
+
+/** Default lock/statement timeout ceiling (milliseconds) for candidate SQL. */
+const DEFAULT_MAX_LOCK_TIMEOUT_MS = 5_000;
+
+/**
+ * Parses a `SET [LOCAL] lock_timeout = '<n><unit>'` / `statement_timeout`
+ * value into milliseconds. Returns null when the value is not recognised.
+ * @param {string} raw
+ * @returns {number|null}
+ */
+function parseTimeoutMs(raw) {
+  const match = /^\s*(\d+)\s*(ms|s|min)?\s*$/i.exec(String(raw || ''));
+  if (!match) return null;
+  const value = parseInt(match[1], 10);
+  const unit = (match[2] || 'ms').toLowerCase();
+  if (unit === 's') return value * 1000;
+  if (unit === 'min') return value * 60_000;
+  return value;
+}
+
+/**
+ * Extracts the effective lock/statement timeout settings from a SQL script.
+ * Only the last assignment of each setting wins, mirroring Postgres semantics.
+ * @param {string} sql
+ * @returns {{ lockTimeoutMs: number|null, statementTimeoutMs: number|null }}
+ */
+function extractTimeoutSettings(sql) {
+  const cleaned = stripSqlNoise(sql || '');
+  let lockTimeoutMs = null;
+  let statementTimeoutMs = null;
+
+  const re = /\bset\s+(?:local\s+|session\s+)?(lock_timeout|statement_timeout)\s*(?:=|to)\s*'?([0-9]+\s*(?:ms|s|min)?)'?/gi;
+  let match;
+  while ((match = re.exec(cleaned)) !== null) {
+    const key = match[1].toLowerCase();
+    const ms = parseTimeoutMs(match[2]);
+    if (ms === null) continue;
+    if (key === 'lock_timeout') lockTimeoutMs = ms;
+    else statementTimeoutMs = ms;
+  }
+  return { lockTimeoutMs, statementTimeoutMs };
+}
+
+/**
+ * Lists migration folders in apply order (lexicographic by folder name, which
+ * is how Prisma orders timestamped migrations).
+ * @param {string} [migrationsDir]
+ * @returns {string[]}
+ */
+function listMigrationNames(migrationsDir = MIGRATIONS_DIR) {
+  let entries;
+  try {
+    entries = fs.readdirSync(migrationsDir, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw err;
+  }
+  return entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/**
+ * Builds a production-like schema snapshot from the migration history.
+ *
+ * Each migration's `migration.sql` is replayed against an in-memory schema
+ * model (tables -> columns) so the resulting snapshot reflects what production
+ * looks like after `prisma migrate deploy`. This is a best-effort structural
+ * replay: it understands CREATE/DROP TABLE, ADD/DROP/RENAME COLUMN and
+ * ALTER TABLE ... RENAME TO, which is enough to drive the compatibility
+ * preflight. Unrecognised statements are ignored rather than guessed at.
+ *
+ * @param {{ migrationsDir?: string, upTo?: string }} [options]
+ *   `upTo` limits the replay to migrations whose name is <= `upTo` (inclusive),
+ *   so a snapshot can be taken at any point in history.
+ * @returns {{ tables: Record<string, string[]>, applied: string[] }}
+ */
+function buildSnapshotFromMigrations({ migrationsDir = MIGRATIONS_DIR, upTo } = {}) {
+  const names = listMigrationNames(migrationsDir).filter((name) => !upTo || name <= upTo);
+  const tables = new Map();
+  const applied = [];
+
+  const ensureTable = (table) => {
+    if (!tables.has(table)) tables.set(table, new Set());
+    return tables.get(table);
+  };
+
+  for (const name of names) {
+    const sqlPath = path.join(migrationsDir, name, 'migration.sql');
+    let sql;
+    try {
+      sql = fs.readFileSync(sqlPath, 'utf8');
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw new Error(`Could not read migration "${name}": ${err.message}`);
+    }
+
+    for (const statement of parseMigrationStatements(sql)) {
+      const text = statement.replace(/\s+/g, ' ').trim();
+
+      const createTable = /^create\s+table\s+(?:if\s+not\s+exists\s+)?["`]?(\w+)["`]?\s*\(([\s\S]*)\)/i.exec(text);
+      if (createTable) {
+        const table = createTable[1];
+        const cols = ensureTable(table);
+        for (const part of createTable[2].split(',')) {
+          const colMatch = /^\s*["`]?(\w+)["`]?\s+\w+/.exec(part);
+          if (!colMatch) continue;
+          const colName = colMatch[1];
+          if (/^(primary|unique|constraint|foreign|check|index)$/i.test(colName)) continue;
+          cols.add(colName);
+        }
+        continue;
+      }
+
+      const dropTable = /^drop\s+table\s+(?:if\s+exists\s+)?["`]?(\w+)["`]?/i.exec(text);
+      if (dropTable) {
+        tables.delete(dropTable[1]);
+        continue;
+      }
+
+      const renameTable = /^alter\s+table\s+["`]?(\w+)["`]?\s+rename\s+to\s+["`]?(\w+)["`]?/i.exec(text);
+      if (renameTable) {
+        const cols = tables.get(renameTable[1]);
+        if (cols) {
+          tables.delete(renameTable[1]);
+          tables.set(renameTable[2], cols);
+        }
+        continue;
+      }
+
+      const alterTable = /^alter\s+table\s+(?:if\s+exists\s+)?["`]?(\w+)["`]?/i.exec(text);
+      if (alterTable) {
+        const cols = ensureTable(alterTable[1]);
+        const addCol = /\badd\s+column\s+(?:if\s+not\s+exists\s+)?["`]?(\w+)["`]?/i.exec(text);
+        if (addCol) cols.add(addCol[1]);
+        const dropCol = /\bdrop\s+column\s+(?:if\s+exists\s+)?["`]?(\w+)["`]?/i.exec(text);
+        if (dropCol) cols.delete(dropCol[1]);
+        const renameCol = /\brename\s+column\s+["`]?(\w+)["`]?\s+to\s+["`]?(\w+)["`]?/i.exec(text);
+        if (renameCol && cols.has(renameCol[1])) {
+          cols.delete(renameCol[1]);
+          cols.add(renameCol[2]);
+        }
+      }
+    }
+
+    applied.push(name);
+  }
+
+  const snapshot = {};
+  for (const [table, cols] of tables) {
+    snapshot[table] = Array.from(cols);
+  }
+  return { tables: snapshot, applied };
+}
+
+/**
+ * Extracts index definitions (`CREATE [UNIQUE] INDEX ... ON table (cols)`)
+ * from a SQL script so the harness can assert required indexes exist.
+ * @param {string} sql
+ * @returns {Array<{ name: string, table: string, columns: string[] }>}
+ */
+function extractIndexes(sql) {
+  const indexes = [];
+  const cleaned = stripSqlNoise(sql || '');
+  const re = /\bcreate\s+(?:unique\s+)?index\s+(?:if\s+not\s+exists\s+)?["`]?(\w+)["`]?\s+on\s+["`]?(\w+)["`]?\s*\(([^)]*)\)/gi;
+  let match;
+  while ((match = re.exec(cleaned)) !== null) {
+    const columns = match[3]
+      .split(',')
+      .map((part) => part.trim().replace(/["`]/g, '').split(/\s+/)[0])
+      .filter(Boolean);
+    indexes.push({ name: match[1], table: match[2], columns });
+  }
+  return indexes;
+}
+
+/**
+ * Runs the production-like snapshot preflight harness.
+ *
+ * @param {object} [params]
+ * @param {string} [params.sql] Candidate migration SQL. When omitted, the
+ *   latest migration folder's `migration.sql` is used.
+ * @param {string} [params.migrationsDir] Migration history directory.
+ * @param {string} [params.candidateName] Name of the candidate migration
+ *   (used to derive the "old" snapshot as everything before it).
+ * @param {boolean} [params.allowDestructive] Explicit approval for destructive
+ *   drops (contract phase).
+ * @param {string[]} [params.requiredIndexes] Index names that must exist after
+ *   the candidate is applied.
+ * @param {number} [params.maxLockTimeoutMs] Ceiling for lock/statement timeouts.
+ * @param {object} [params.env] Environment for the replica-drain check.
+ * @param {string} [params.markerPath] Drain marker path override.
+ * @param {Function} [params.existsSync] fs.existsSync override (for tests).
+ * @returns {{
+ *   ok: boolean,
+ *   snapshot: { tables: Record<string, string[]>, applied: string[] },
+ *   candidate: string | null,
+ *   compatibility: ReturnType<typeof runCompatibilityPreflight>,
+ *   lint: ReturnType<typeof lintMigrationSql>,
+ *   timeouts: { lockTimeoutMs: number|null, statementTimeoutMs: number|null },
+ *   violations: Array<{ rule: string, message: string }>,
+ *   report: string,
+ * }}
+ */
+function runSnapshotPreflight(params = {}) {
+  const migrationsDir = params.migrationsDir || MIGRATIONS_DIR;
+  const maxLockTimeoutMs =
+    typeof params.maxLockTimeoutMs === 'number' ? params.maxLockTimeoutMs : DEFAULT_MAX_LOCK_TIMEOUT_MS;
+  const allowDestructive = Boolean(params.allowDestructive);
+
+  const names = listMigrationNames(migrationsDir);
+  const candidateName = params.candidateName || (names.length ? names[names.length - 1] : null);
+
+  let sql = params.sql;
+  if (sql === undefined) {
+    if (!candidateName) {
+      throw new Error('No candidate migration found to preflight.');
+    }
+    const candidatePath = path.join(migrationsDir, candidateName, 'migration.sql');
+    sql = fs.readFileSync(candidatePath, 'utf8');
+  }
+
+  // "Old" snapshot = everything applied before the candidate.
+  const oldSnapshot = candidateName
+    ? buildSnapshotFromMigrations({ migrationsDir, upTo: candidateName }).tables
+    : {};
+  // "New" snapshot = old snapshot with the candidate replayed on top.
+  const newSnapshot = buildSnapshotFromMigrations({ migrationsDir }).tables;
+
+  const compatibility = runCompatibilityPreflight({
+    sql,
+    oldSchema: oldSnapshot,
+    newSchema: newSnapshot,
+    env: params.env,
+    markerPath: params.markerPath,
+    existsSync: params.existsSync,
+  });
+
+  const lint = lintMigrationSql(sql, { allowDestructive });
+  const timeouts = extractTimeoutSettings(sql);
+  const violations = [];
+
+  // Invariant 1: destructive drops require explicit approval.
+  if (compatibility.destructive && !allowDestructive) {
+    violations.push({
+      rule: 'destructive-without-approval',
+      message:
+        `Candidate contains destructive statement(s) (${compatibility.destructiveKinds.join(', ')}); ` +
+        'pass allowDestructive / --allow-destructive only after old replicas are drained.',
+    });
+  }
+
+  // Invariant 2: bounded lock / statement timeouts.
+  if (timeouts.lockTimeoutMs !== null && timeouts.lockTimeoutMs > maxLockTimeoutMs) {
+    violations.push({
+      rule: 'lock-timeout-too-high',
+      message: `lock_timeout ${timeouts.lockTimeoutMs}ms exceeds the ${maxLockTimeoutMs}ms ceiling.`,
+    });
+  }
+  if (timeouts.statementTimeoutMs !== null && timeouts.statementTimeoutMs > maxLockTimeoutMs) {
+    violations.push({
+      rule: 'statement-timeout-too-high',
+      message: `statement_timeout ${timeouts.statementTimeoutMs}ms exceeds the ${maxLockTimeoutMs}ms ceiling.`,
+    });
+  }
+
+  // Invariant 3: required indexes exist after the candidate is applied.
+  const presentIndexes = new Set(extractIndexes(sql).map((idx) => idx.name));
+  for (const required of params.requiredIndexes || []) {
+    if (!presentIndexes.has(required)) {
+      violations.push({
+        rule: 'missing-required-index',
+        message: `Required index "${required}" is not created by the candidate migration.`,
+      });
+    }
+  }
+
+  const ok = compatibility.ok && lint.ok && violations.length === 0;
+
+  const reportLines = [
+    '[migrate-preflight] Production-like snapshot preflight',
+    `  candidate: ${candidateName || '(inline sql)'}`,
+    `  snapshot migrations applied: ${oldSnapshot && Object.keys(oldSnapshot).length ? 'yes' : 'no'}`,
+    `  compatibility: ${compatibility.compatible ? 'ok' : 'incompatible'}`,
+    `  lint: ${lint.ok ? 'ok' : `${lint.findings.length} finding(s)`}`,
+    `  result: ${ok ? 'PASS' : 'BLOCKED'}`,
+  ];
+  if (compatibility.reasons.length > 0) {
+    reportLines.push('  compatibility reasons:');
+    for (const reason of compatibility.reasons) reportLines.push(`    - ${reason}`);
+  }
+  if (lint.findings.length > 0) {
+    reportLines.push('  lint findings:');
+    for (const finding of lint.findings) {
+      reportLines.push(`    - [${finding.rule}] ${finding.message}`);
+    }
+  }
+  if (violations.length > 0) {
+    reportLines.push('  safety violations:');
+    for (const violation of violations) {
+      reportLines.push(`    - [${violation.rule}] ${violation.message}`);
+    }
+  }
+
+  return {
+    ok,
+    snapshot: { tables: oldSnapshot, applied: names },
+    candidate: candidateName,
+    compatibility,
+    lint,
+    timeouts,
+    violations,
+    report: reportLines.join('\n'),
+  };
+}
+
+/**
+ * CLI entry point for the snapshot preflight harness.
+ *
+ * Usage:
+ *   node src/migrate-check.js --preflight-snapshot [--migrations-dir <dir>]
+ *     [--candidate <name>] [--allow-destructive] [--require-index <name>]...
+ *     [--max-lock-timeout-ms <ms>]
+ *
+ * Exits 0 when safe, 1 when unsafe conditions are found, 2 on usage errors.
+ * @param {string[]} argv
+ * @returns {number} process exit code
+ */
+function runSnapshotPreflightCli(argv) {
+  const args = argv.slice();
+  const flagValue = (flag) => {
+    const idx = args.indexOf(flag);
+    if (idx === -1) return undefined;
+    const value = args[idx + 1];
+    if (!value || value.startsWith('--')) return undefined;
+    return value;
+  };
+
+  const migrationsDir = flagValue('--migrations-dir') || MIGRATIONS_DIR;
+  const candidateName = flagValue('--candidate');
+  const allowDestructive = args.includes('--allow-destructive');
+  const maxLockTimeoutRaw = flagValue('--max-lock-timeout-ms');
+  const maxLockTimeoutMs = maxLockTimeoutRaw ? parseInt(maxLockTimeoutRaw, 10) : undefined;
+
+  const requiredIndexes = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--require-index' && args[i + 1] && !args[i + 1].startsWith('--')) {
+      requiredIndexes.push(args[i + 1]);
+      i += 1;
+    }
+  }
+
+  let result;
+  try {
+    result = runSnapshotPreflight({
+      migrationsDir,
+      candidateName,
+      allowDestructive,
+      requiredIndexes,
+      maxLockTimeoutMs: Number.isFinite(maxLockTimeoutMs) ? maxLockTimeoutMs : undefined,
+    });
+  } catch (err) {
+    process.stderr.write(`[migrate-preflight] Snapshot load error: ${err.message}\n`);
+    return 1;
+  }
+
+  if (result.ok) {
+    process.stdout.write(`${result.report}\n`);
+    return 0;
+  }
+
+  process.stderr.write(`${result.report}\n`);
+  return 1;
+}
+
 module.exports = {
+======>>>REPLACE
+
+<<<<<<< SEARCH
+  REPLICA_DRAIN_ENV,
+  REPLICA_DRAIN_MARKER,
+  DESTRUCTIVE_PATTERNS,
+};
+=======
+  REPLICA_DRAIN_ENV,
+  REPLICA_DRAIN_MARKER,
+  DESTRUCTIVE_PATTERNS,
+  // Production-like snapshot preflight harness (issue #600)
+  parseTimeoutMs,
+  extractTimeoutSettings,
+  listMigrationNames,
+  buildSnapshotFromMigrations,
+  extractIndexes,
+  runSnapshotPreflight,
+  runSnapshotPreflightCli,
+  DEFAULT_MAX_LOCK_TIMEOUT_MS,
+};
   checkMigrations,
   enforceMigrationPolicy,
   currentPolicy,

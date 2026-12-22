@@ -28,11 +28,51 @@ import sys
 from pathlib import Path
 
 
+def _extract_python_cases(path: Path, source: str):
+    """Return test case records for Python ``def test_*`` functions."""
+    cases = []
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("def test_"):
+            name = stripped[len("def "):].split("(", 1)[0]
+            cases.append({"file": str(path), "name": name})
+    return cases
+
+
+def _extract_rust_cases(path: Path, source: str):
+    """Return test case records for Rust test functions.
+
+    Recognizes both ``fn test_*`` functions and functions annotated with a
+    ``#[test]`` (or ``#[tokio::test]`` / ``#[async_std::test]``) attribute.
+    """
+    cases = []
+    pending_test_attr = False
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#["):
+            attr = stripped[2:].split("]", 1)[0].strip()
+            if attr == "test" or attr.endswith("::test"):
+                pending_test_attr = True
+            continue
+        if stripped.startswith("fn "):
+            name = stripped[len("fn "):].split("(", 1)[0].split("<", 1)[0].strip()
+            if name.startswith("test_") or pending_test_attr:
+                cases.append({"file": str(path), "name": name})
+            pending_test_attr = False
+            continue
+        if stripped and not stripped.startswith("//"):
+            # Any other non-attribute, non-comment line resets the pending
+            # attribute so it cannot leak onto an unrelated function.
+            pending_test_attr = False
+    return cases
+
+
 def extract_test_cases(root: Path):
     """Collect test case definitions found under ``root``.
 
     Scans Python files for functions whose names start with ``test_`` and
-    returns a list of ``{"file": ..., "name": ...}`` records.
+    Rust files for ``fn test_*`` functions or ``#[test]``-annotated
+    functions, returning a list of ``{"file": ..., "name": ...}`` records.
     """
     cases = []
     for path in sorted(root.rglob("*.py")):
@@ -42,11 +82,13 @@ def extract_test_cases(root: Path):
             source = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for line in source.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("def test_"):
-                name = stripped[len("def "):].split("(", 1)[0]
-                cases.append({"file": str(path), "name": name})
+        cases.extend(_extract_python_cases(path, source))
+    for path in sorted(root.rglob("*.rs")):
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        cases.extend(_extract_rust_cases(path, source))
     return cases
 
 
