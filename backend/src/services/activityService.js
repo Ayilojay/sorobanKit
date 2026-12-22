@@ -238,128 +238,166 @@ function buildDropPartitionSql(date, options = {}) {
   }
 
   const partitionName = formatPartitionName(start, parent);
-  return `DROP TABLE IF EXISTS ${partitionName};`;
+  return (
+    `ALTER TABLE ${parent} DETACH PARTITION ${partitionName}; ` +
+    `DROP TABLE IF EXISTS ${partitionName};`
+  );
 }
 
 /**
- * Persist a single activity log entry.
- * @param {ActivityEvent} event
- * @returns {Promise<Object>}
+ * Payment event stream cursor helpers.
+ *
+ * Payment event streams are consumed by the dashboard over a long-lived
+ * connection. When the connection drops (network change, deploy, slow
+ * consumer) the client reconnects and resumes from the last cursor it saw so
+ * no payment events are skipped or duplicated. Cursors are opaque, signed
+ * tokens so clients cannot forge or tamper with their position, and they
+ * encode the account scope so a cursor from one account can never be replayed
+ * against another.
  */
-async function log(event) {
-  return prisma.activityLog.create({
-    data: {
-      userId: event.userId,
-      action: event.action,
-      entityType: event.entityType,
-      entityId: event.entityId,
-      metadata: prepareMetadataForWrite(event.metadata),
-    },
-  });
-}
+
+const STREAM_CURSOR_VERSION = 1;
+const STREAM_CURSOR_SECRET =
+  process.env.PAYMENT_STREAM_CURSOR_SECRET ||
+  process.env.ACTIVITY_STREAM_CURSOR_SECRET ||
+  'dev-payment-stream-cursor-secret';
 
 /**
- * Persist multiple activity log entries in a single Prisma call.
- * @param {ActivityEvent[]} events
- * @returns {Promise<{ count: number }>}
+ * Encode a payment event stream cursor for a given account and position.
+ * The cursor is base64url(JSON payload) + '.' + base64url(HMAC-SHA256).
+ *
+ * @param {{ accountId: string, sequence: number, issuedAt?: number }} position
+ * @returns {string}
  */
-async function logMany(events) {
-  if (!Array.isArray(events) || events.length === 0) {
-  return { count: 0 };
+function encodePaymentStreamCursor(position) {
+  if (!position || typeof position !== 'object') {
+    throw new TypeError('cursor position must be an object');
+  }
+  const { accountId, sequence } = position;
+  if (typeof accountId !== 'string' || accountId.length === 0) {
+    throw new TypeError('cursor accountId must be a non-empty string');
+  }
+  if (!Number.isInteger(sequence) || sequence < 0) {
+    throw new RangeError('cursor sequence must be a non-negative integer');
   }
 
-  return prisma.activityLog.createMany({
-    data: events.map((event) => ({
-      userId: event.userId,
-      action: event.action,
-      entityType: event.entityType,
-      entityId: event.entityId,
-      metadata: prepareMetadataForWrite(event.metadata),
-    })),
-    skipDuplicates: false,
-  });
+  const payload = {
+    v: STREAM_CURSOR_VERSION,
+    a: accountId,
+    s: sequence,
+    t: Number.isInteger(position.issuedAt) ? position.issuedAt : Date.now(),
+  };
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', STREAM_CURSOR_SECRET)
+    .update(body)
+    .digest('base64url');
+  return `${body}.${signature}`;
 }
 
 /**
- * Fetch a page of activity logs for a user.
+ * Decode and verify a payment event stream cursor. Returns the decoded
+ * position, or throws a typed error describing why the cursor is invalid so
+ * callers can decide whether to resume or fall back to a fresh stream.
  *
- * Supports two pagination strategies:
- * - Cursor-based (preferred for large, time-ordered tables): pass `cursor`
- *   (the last seen `id`) to fetch the next page after that ID. This avoids
- *   the large `skip` scans that make deep offset pagination slow.
- * - Offset-based (backward compatible): used when no `cursor` is provided.
- *
- * @param {string} userId
- * @param {Object} [options]
- * @param {number} [options.page=1]
- * @param {number} [options.limit=20]
- * @param {string} [options.cursor] last seen activity log id
- * @returns {Promise<{ data: Object[], total: number, page: number, limit: number, totalPages: number, nextCursor: string|null }>}
+ * @param {string} cursor
+ * @param {{ accountId?: string }} [options]
+ * @returns {{ accountId: string, sequence: number, issuedAt: number }}
  */
-async function listByUser(userId, options = {}) {
-  const page = Math.max(1, Number.parseInt(options.page, 10) || 1);
-  const limit = Math.max(1, Number.parseInt(options.limit, 10) || 20);
-  const cursor = options.cursor || null;
-
-  const where = { userId };
-
-  if (cursor) {
-    // Cursor-based pagination: fetch the page after the given id.
-    const rows = await prisma.activityLog.findMany({
-      where,
-      orderBy: { id: 'desc' },
-      take: limit + 1,
-      cursor: { id: cursor },
-      skip: 1,
-    });
-
-    const hasMore = rows.length > limit;
-    const data = hasMore ? rows.slice(0, limit) : rows;
-    const nextCursor = hasMore ? data[data.length - 1].id : null;
-
-    const total = await prisma.activityLog.count({ where });
-
-    return {
-      data: data.map((row) => ({ ...row, metadata: prepareMetadataForRead(row.metadata) })),
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit),
-      nextCursor,
-    };
+function decodePaymentStreamCursor(cursor, options = {}) {
+  if (typeof cursor !== 'string' || cursor.length === 0) {
+    throw new TypeError('cursor must be a non-empty string');
+  }
+  const parts = cursor.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new RangeError('cursor is malformed');
+  }
+  const [body, signature] = parts;
+  const expected = crypto
+    .createHmac('sha256', STREAM_CURSOR_SECRET)
+    .update(body)
+    .digest('base64url');
+  const sigBuf = Buffer.from(signature, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    throw new RangeError('cursor signature is invalid');
   }
 
-  // Offset-based pagination: retained for clients without a cursor.
-  const [data, total] = await Promise.all([
-    prisma.activityLog.findMany({
-      where,
-      orderBy: { id: 'desc' },
-      skip: (page - 1) * limit,
-      take: limit,
-    }),
-    prisma.activityLog.count({ where }),
-  ]);
-
-  const nextCursor = data.length === limit ? data[data.length - 1].id : null;
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+  } catch (err) {
+    throw new RangeError('cursor payload is not valid JSON');
+  }
+  if (!payload || typeof payload !== 'object') {
+    throw new RangeError('cursor payload is malformed');
+  }
+  if (payload.v !== STREAM_CURSOR_VERSION) {
+    throw new RangeError(`unsupported cursor version ${payload.v}`);
+  }
+  if (typeof payload.a !== 'string' || payload.a.length === 0) {
+    throw new RangeError('cursor accountId is missing');
+  }
+  if (!Number.isInteger(payload.s) || payload.s < 0) {
+    throw new RangeError('cursor sequence is invalid');
+  }
+  if (options.accountId !== undefined && payload.a !== options.accountId) {
+    throw new RangeError('cursor does not belong to the requested account');
+  }
 
   return {
-    data: data.map((row) => ({ ...row, metadata: prepareMetadataForRead(row.metadata) })),
-    total,
-    page,
-    limit,
-    totalPages: Math.ceil(total / limit),
-    nextCursor,
+    accountId: payload.a,
+    sequence: payload.s,
+    issuedAt: Number.isInteger(payload.t) ? payload.t : 0,
   };
 }
 
 /**
- * Default retention window (in days) for completed timelock and accounting
- * records. Records younger than this are kept for audit purposes.
+ * Resolve the starting sequence for a (re)connecting payment event stream.
+ *
+ * - No cursor: start from the beginning (sequence 0).
+ * - Valid cursor for the same account: resume from the next sequence so the
+ *   last delivered event is not duplicated.
+ * - Invalid, tampered, or cross-account cursor: fall back to a fresh stream
+ *   from sequence 0 and report `resumed: false` so the caller can surface a
+ *   diagnostic without leaking cursor contents.
+ *
+ * @param {{ cursor?: string|null, accountId: string }} params
+ * @returns {{ sequence: number, resumed: boolean, reason?: string }}
  */
-const DEFAULT_RETENTION_DAYS = 90;
+function resolvePaymentStreamStart(params) {
+  const { cursor, accountId } = params || {};
+  if (typeof accountId !== 'string' || accountId.length === 0) {
+    throw new TypeError('accountId must be a non-empty string');
+  }
+  if (cursor === undefined || cursor === null || cursor === '') {
+    return { sequence: 0, resumed: false };
+  }
+  try {
+    const decoded = decodePaymentStreamCursor(cursor, { accountId });
+    return { sequence: decoded.sequence + 1, resumed: true };
+  } catch (err) {
+    // Never echo the cursor or signature in diagnostics.
+    return {
+      sequence: 0,
+      resumed: false,
+      reason: err instanceof RangeError ? err.message : 'cursor could not be decoded',
+    };
+  }
+}
 
-/**
- * Default maximum number of records removed in a single cleanup run. Cleanup
- * is always bounded so a single invocation 
-
-/* … truncated 4474 chars — edit only what you need near the top … */
+module.exports = {
+  CURRENT_METADATA_VERSION,
+  METADATA_VERSION_KEY,
+  validateMetadata,
+  upgradeMetadata,
+  prepareMetadataForWrite,
+  prepareMetadataForRead,
+  getMonthlyPartitionBounds,
+  formatPartitionName,
+  buildCreatePartitionSql,
+  buildDropPartitionSql,
+  encodePaymentStreamCursor,
+  decodePaymentStreamCursor,
+  resolvePaymentStreamStart,
+};
