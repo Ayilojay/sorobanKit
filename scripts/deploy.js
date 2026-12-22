@@ -89,6 +89,706 @@ const CANARY_DEFAULT_POLICY = {
 const CANARY_LOCK_STALE_MS = 30 * 60 * 1000;
 const CANARY_LOCK_MAX_ATTEMPTS = 3;
 const CANARY_LOCK_RETRY_MS = 100;
+
+// ── Dashboard Release Pipeline (Issue #597) ──────────────────────────────────
+
+const DEFAULT_DASHBOARD_DIST_DIR = path.join(DEFAULT_DASHBOARD_DIR, 'dist');
+const DEFAULT_DASHBOARD_RELEASES_DIR = path.join(ROOT_DIR, 'deploy', 'dashboard-releases');
+const DASHBOARD_RELEASE_MANIFEST_NAME = 'manifest.json';
+const DASHBOARD_RELEASE_POINTER_NAME = 'current.json';
+const DASHBOARD_RELEASE_SCHEMA_VERSION = 1;
+const DASHBOARD_BUILD_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const DASHBOARD_SMOKE_DEFAULT_TIMEOUT_MS = 5000;
+const DASHBOARD_SMOKE_DEFAULT_ATTEMPTS = 3;
+const DASHBOARD_SMOKE_DEFAULT_RETRY_DELAY_MS = 250;
+const DASHBOARD_SMOKE_DEFAULT_ROUTES = ['/', '/index.html'];
+const DASHBOARD_SMOKE_DEFAULT_ASSET_LIMIT = 5;
+const DASHBOARD_SMOKE_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+const fsyncDirectory = (directory) => {
+  let handle;
+  try {
+    handle = fs.openSync(directory, 'r');
+    fs.fsyncSync(handle);
+  } catch {
+    // Directory fsync is not supported on every platform/filesystem; the
+    // rename itself is still atomic, so this is best-effort durability.
+  } finally {
+    if (handle !== undefined) {
+      try {
+        fs.closeSync(handle);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+};
+
+const writeFileDurable = (filePath, contents) => {
+  const handle = fs.openSync(filePath, 'w');
+  try {
+    fs.writeSync(handle, contents);
+    fs.fsyncSync(handle);
+  } finally {
+    fs.closeSync(handle);
+  }
+};
+
+const writeJsonFileDurable = (filePath, value, description) => {
+  const directory = path.dirname(filePath);
+  const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.mkdirSync(directory, { recursive: true });
+    writeFileDurable(temporaryPath, `${JSON.stringify(value, null, 2)}\n`);
+    fs.renameSync(temporaryPath, filePath);
+    fsyncDirectory(directory);
+  } catch (error) {
+    if (fs.existsSync(temporaryPath)) {
+      try {
+        fs.unlinkSync(temporaryPath);
+      } catch {
+        /* ignore */
+      }
+    }
+    throw new Error(`Could not persist ${description} ${filePath}: ${error.message}`);
+  }
+};
+
+const listFilesRecursive = (directory, baseDirectory = directory) => {
+  const entries = fs.readdirSync(directory, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const absolutePath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...listFilesRecursive(absolutePath, baseDirectory));
+    } else if (entry.isFile()) {
+      files.push(path.relative(baseDirectory, absolutePath).split(path.sep).join('/'));
+    }
+  }
+  return files.sort();
+};
+
+const resolveDashboardBuildId = (options = {}) => {
+  const buildId = options.buildId || process.env.GITHUB_RUN_ID || `build-${Date.now()}`;
+  if (!DASHBOARD_BUILD_ID_PATTERN.test(String(buildId))) {
+    throw new Error(`Invalid dashboard build ID "${buildId}".`);
+  }
+  return String(buildId);
+};
+
+/**
+ * Copies the dashboard build output into a content-hashed, versioned release
+ * directory and writes an immutable manifest describing every asset.
+ *
+ * @param {object} options
+ * @returns {object} The staged release descriptor.
+ */
+const stageDashboardRelease = (options = {}) => {
+  const distDir = path.resolve(options.distDir || DEFAULT_DASHBOARD_DIST_DIR);
+  const releasesDir = path.resolve(options.releasesDir || DEFAULT_DASHBOARD_RELEASES_DIR);
+  if (!fs.existsSync(distDir) || !fs.statSync(distDir).isDirectory()) {
+    throw new Error(`Dashboard build output directory not found: ${distDir}`);
+  }
+  const files = listFilesRecursive(distDir);
+  if (files.length === 0) {
+    throw new Error(`Dashboard build output directory is empty: ${distDir}`);
+  }
+  const version = options.version || readPackageVersion(path.resolve(options.dashboardDir || DEFAULT_DASHBOARD_DIR));
+  if (typeof version !== 'string' || version.length === 0) {
+    throw new Error('Dashboard release requires a non-empty version.');
+  }
+  const buildId = resolveDashboardBuildId(options);
+
+  const assets = {};
+  const hash = crypto.createHash('sha256');
+  for (const relativePath of files) {
+    const sourcePath = path.join(distDir, relativePath);
+    const digest = computeFileSha256(sourcePath);
+    assets[relativePath] = digest;
+    hash.update(relativePath);
+    hash.update('\0');
+    hash.update(digest);
+    hash.update('\n');
+  }
+  const contentHash = hash.digest('hex');
+  const releaseId = `${version}-${contentHash.slice(0, 12)}`;
+  const releaseDir = path.join(releasesDir, releaseId);
+
+  if (fs.existsSync(releaseDir)) {
+    // Identical content already staged: verify it matches before reusing.
+    const existingManifestPath = path.join(releaseDir, DASHBOARD_RELEASE_MANIFEST_NAME);
+    if (!fs.existsSync(existingManifestPath)) {
+      throw new Error(`Staged release directory ${releaseDir} exists without a manifest.`);
+    }
+    const existing = readJsonFile(existingManifestPath, 'dashboard release manifest');
+    if (existing.content_hash !== contentHash) {
+      throw new Error(
+        `Staged release directory ${releaseDir} has conflicting content; refusing to overwrite.`
+      );
+    }
+    return {
+      release_id: releaseId,
+      release_dir: releaseDir,
+      manifest_path: existingManifestPath,
+      manifest: existing,
+      reused: true,
+    };
+  }
+
+  const stagingDir = `${releaseDir}.staging-${process.pid}`;
+  if (fs.existsSync(stagingDir)) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+  fs.mkdirSync(stagingDir, { recursive: true });
+  try {
+    for (const relativePath of files) {
+      const destination = path.join(stagingDir, relativePath);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.copyFileSync(path.join(distDir, relativePath), destination);
+      const handle = fs.openSync(destination, 'r');
+      try {
+        fs.fsyncSync(handle);
+      } finally {
+        fs.closeSync(handle);
+      }
+    }
+    const manifest = {
+      schema_version: DASHBOARD_RELEASE_SCHEMA_VERSION,
+      release_id: releaseId,
+      version,
+      build_id: buildId,
+      content_hash: contentHash,
+      assets,
+      created_at: new Date().toISOString(),
+    };
+    const manifestPath = path.join(stagingDir, DASHBOARD_RELEASE_MANIFEST_NAME);
+    writeFileDurable(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    fsyncDirectory(stagingDir);
+    fs.renameSync(stagingDir, releaseDir);
+    fsyncDirectory(releasesDir);
+    return {
+      release_id: releaseId,
+      release_dir: releaseDir,
+      manifest_path: path.join(releaseDir, DASHBOARD_RELEASE_MANIFEST_NAME),
+      manifest,
+      reused: false,
+    };
+  } catch (error) {
+    if (fs.existsSync(stagingDir)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+    throw new Error(`Could not stage dashboard release ${releaseId}: ${error.message}`);
+  }
+};
+
+/**
+ * Validates a dashboard release manifest and verifies every listed asset on
+ * disk still matches its recorded SHA-256.
+ *
+ * @param {string} manifestPath
+ * @param {object} [options]
+ * @returns {object} The validated manifest.
+ */
+const validateDashboardReleaseManifest = (manifestPath, options = {}) => {
+  const absoluteManifestPath = path.resolve(manifestPath);
+  const manifest = readJsonFile(absoluteManifestPath, 'dashboard release manifest');
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('Dashboard release manifest must be an object.');
+  }
+  if (manifest.schema_version !== DASHBOARD_RELEASE_SCHEMA_VERSION) {
+    throw new Error(
+      `Dashboard release manifest must have schema_version ${DASHBOARD_RELEASE_SCHEMA_VERSION}.`
+    );
+  }
+  if (typeof manifest.release_id !== 'string' || manifest.release_id.length === 0) {
+    throw new Error('Dashboard release manifest must record a release_id.');
+  }
+  if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
+    throw new Error('Dashboard release manifest must record a version.');
+  }
+  if (typeof manifest.build_id !== 'string' || !DASHBOARD_BUILD_ID_PATTERN.test(manifest.build_id)) {
+    throw new Error('Dashboard release manifest must record a valid build_id.');
+  }
+  if (typeof manifest.content_hash !== 'string' || !/^[a-f0-9]{64}$/.test(manifest.content_hash)) {
+    throw new Error('Dashboard release manifest must record a 64-character content_hash.');
+  }
+  if (!manifest.assets || typeof manifest.assets !== 'object' || Array.isArray(manifest.assets)) {
+    throw new Error('Dashboard release manifest must record an assets map.');
+  }
+  const assetEntries = Object.entries(manifest.assets);
+  if (assetEntries.length === 0) {
+    throw new Error('Dashboard release manifest must list at least one asset.');
+  }
+  for (const [relativePath, digest] of assetEntries) {
+    if (
+      typeof relativePath !== 'string' ||
+      relativePath.length === 0 ||
+      path.isAbsolute(relativePath) ||
+      relativePath.split('/').includes('..')
+    ) {
+      throw new Error(`Dashboard release manifest has an unsafe asset path "${relativePath}".`);
+    }
+    if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) {
+      throw new Error(`Dashboard release manifest asset "${relativePath}" has an invalid sha256.`);
+    }
+  }
+
+  const releaseDir = options.releaseDir
+    ? path.resolve(options.releaseDir)
+    : path.dirname(absoluteManifestPath);
+  if (options.verifyFiles !== false) {
+    for (const [relativePath, digest] of assetEntries) {
+      const assetPath = path.join(releaseDir, relativePath);
+      if (!fs.existsSync(assetPath)) {
+        throw new Error(`Dashboard release asset "${relativePath}" is missing from ${releaseDir}.`);
+      }
+      const actual = computeFileSha256(assetPath);
+      if (!hashesEqual(actual, digest)) {
+        throw new Error(
+          `Dashboard release asset "${relativePath}" does not match its manifest digest.`
+        );
+      }
+    }
+  }
+  return manifest;
+};
+
+const readDashboardReleasePointer = (pointerPath) => {
+  const absolutePointerPath = path.resolve(pointerPath);
+  if (!fs.existsSync(absolutePointerPath)) {
+    return null;
+  }
+  const pointer = readJsonFile(absolutePointerPath, 'dashboard release pointer');
+  if (!pointer || typeof pointer !== 'object' || Array.isArray(pointer)) {
+    throw new Error(`Dashboard release pointer ${absolutePointerPath} must be an object.`);
+  }
+  if (typeof pointer.release_id !== 'string' || pointer.release_id.length === 0) {
+    throw new Error(`Dashboard release pointer ${absolutePointerPath} has no release_id.`);
+  }
+  if (typeof pointer.manifest_path !== 'string' || pointer.manifest_path.length === 0) {
+    throw new Error(`Dashboard release pointer ${absolutePointerPath} has no manifest_path.`);
+  }
+  return pointer;
+};
+
+/**
+ * Atomically swaps the release pointer to the staged release, retaining the
+ * previous release directory for rollback.
+ *
+ * @param {object} options
+ * @returns {object} The new pointer record.
+ */
+const activateDashboardRelease = (options = {}) => {
+  const releasesDir = path.resolve(options.releasesDir || DEFAULT_DASHBOARD_RELEASES_DIR);
+  const pointerPath = path.resolve(
+    options.pointerPath || path.join(releasesDir, DASHBOARD_RELEASE_POINTER_NAME)
+  );
+  const releaseDir = path.resolve(options.releaseDir || '');
+  if (!options.releaseDir || !fs.existsSync(releaseDir)) {
+    throw new Error(`Cannot activate missing dashboard release directory: ${options.releaseDir}`);
+  }
+  const manifestPath = path.join(releaseDir, DASHBOARD_RELEASE_MANIFEST_NAME);
+  const manifest = validateDashboardReleaseManifest(manifestPath, { releaseDir });
+
+  const previous = readDashboardReleasePointer(pointerPath);
+  if (previous && previous.release_id === manifest.release_id) {
+    return { ...previous, unchanged: true };
+  }
+
+  const pointer = {
+    schema_version: DASHBOARD_RELEASE_SCHEMA_VERSION,
+    release_id: manifest.release_id,
+    version: manifest.version,
+    build_id: manifest.build_id,
+    content_hash: manifest.content_hash,
+    manifest_path: manifestPath,
+    release_dir: releaseDir,
+    activated_at: new Date().toISOString(),
+    previous: previous
+      ? {
+          release_id: previous.release_id,
+          manifest_path: previous.manifest_path,
+          release_dir: previous.release_dir || path.dirname(previous.manifest_path),
+        }
+      : null,
+  };
+  writeJsonFileDurable(pointerPath, pointer, 'dashboard release pointer');
+  return pointer;
+};
+
+/**
+ * Restores the release pointer to the previously active release and verifies
+ * the restored release is intact.
+ *
+ * @param {object} options
+ * @returns {object} The restored pointer record.
+ */
+const rollbackDashboardRelease = (options = {}) => {
+  const releasesDir = path.resolve(options.releasesDir || DEFAULT_DASHBOARD_RELEASES_DIR);
+  const pointerPath = path.resolve(
+    options.pointerPath || path.join(releasesDir, DASHBOARD_RELEASE_POINTER_NAME)
+  );
+  const current = readDashboardReleasePointer(pointerPath);
+  if (!current) {
+    throw new Error(`No dashboard release pointer at ${pointerPath}; nothing to roll back.`);
+  }
+  const previous = current.previous;
+  if (!previous || !previous.manifest_path) {
+    throw new Error(
+      `Dashboard release ${current.release_id} has no previous release recorded; cannot roll back.`
+    );
+  }
+  const previousManifestPath = path.resolve(previous.manifest_path);
+  if (!fs.existsSync(previousManifestPath)) {
+    throw new Error(
+      `Previous dashboard release manifest is missing: ${previousManifestPath}.`
+    );
+  }
+  const previousReleaseDir = previous.release_dir
+    ? path.resolve(previous.release_dir)
+    : path.dirname(previousManifestPath);
+  const manifest = validateDashboardReleaseManifest(previousManifestPath, {
+    releaseDir: previousReleaseDir,
+  });
+
+  const pointer = {
+    schema_version: DASHBOARD_RELEASE_SCHEMA_VERSION,
+    release_id: manifest.release_id,
+    version: manifest.version,
+    build_id: manifest.build_id,
+    content_hash: manifest.content_hash,
+    manifest_path: previousManifestPath,
+    release_dir: previousReleaseDir,
+    activated_at: new Date().toISOString(),
+    rolled_back_from: current.release_id,
+    previous: null,
+  };
+  writeJsonFileDurable(pointerPath, pointer, 'dashboard release pointer');
+  return pointer;
+};
+
+const fetchWithTimeout = async (url, timeoutMs, fetchImpl) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const sanitizeDiagnostic = (value) => {
+  const text = String(value === undefined || value === null ? '' : value);
+  return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, '$1[redacted]@')
+    .replace(/((?:secret|token|password|passphrase|key)\s*[=:]\s*)\S+/gi, '$1[redacted]')
+    .slice(0, 300);
+};
+
+/**
+ * Probes the active dashboard release: the release pointer, manifest, key
+ * routes, and a sample of hashed assets. Retries transient failures with a
+ * bounded attempt count and per-request timeout.
+ *
+ * @param {object} options
+ * @returns {Promise<object>} Smoke check result.
+ */
+const runDashboardSmokeChecks = async (options = {}) => {
+  const releasesDir = path.resolve(options.releasesDir || DEFAULT_DASHBOARD_RELEASES_DIR);
+  const pointerPath = path.resolve(
+    options.pointerPath || path.join(releasesDir, DASHBOARD_RELEASE_POINTER_NAME)
+  );
+  const baseUrl = String(options.baseUrl || '').replace(/\/+$/, '');
+  if (!/^https?:\/\/[^\s]+$/i.test(baseUrl)) {
+    throw new Error(`Dashboard smoke checks require a valid --base-url, got "${options.baseUrl}".`);
+  }
+  const timeoutMs = Number(options.timeoutMs || DASHBOARD_SMOKE_DEFAULT_TIMEOUT_MS);
+  const maxAttempts = Number(options.attempts || DASHBOARD_SMOKE_DEFAULT_ATTEMPTS);
+  const retryDelayMs = Number(options.retryDelayMs || DASHBOARD_SMOKE_DEFAULT_RETRY_DELAY_MS);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error('Dashboard smoke timeoutMs must be a positive number.');
+  }
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+    throw new Error('Dashboard smoke attempts must be a positive integer.');
+  }
+  const fetchImpl = options.fetch || globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('Dashboard smoke checks require a fetch implementation.');
+  }
+  const sleep = options.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const routes = Array.isArray(options.routes) && options.routes.length > 0
+    ? options.routes
+    : DASHBOARD_SMOKE_DEFAULT_ROUTES;
+
+  const pointer = readDashboardReleasePointer(pointerPath);
+  if (!pointer) {
+    throw new Error(`No active dashboard release pointer at ${pointerPath}.`);
+  }
+  const manifest = validateDashboardReleaseManifest(pointer.manifest_path, {
+    releaseDir: pointer.release_dir || path.dirname(pointer.manifest_path),
+  });
+
+  const assetPaths = Object.keys(manifest.assets).slice(
+    0,
+    Number(options.assetLimit || DASHBOARD_SMOKE_DEFAULT_ASSET_LIMIT)
+  );
+  const targets = [
+    ...routes.map((route) => ({ name: `route ${route}`, path: route })),
+    ...assetPaths.map((asset) => ({ name: `asset ${asset}`, path: `/${asset}` })),
+  ];
+
+  const checks = [];
+  for (const target of targets) {
+    const url = `${baseUrl}${target.path.startsWith('/') ? target.path : `/${target.path}`}`;
+    let ok = false;
+    let detail = '';
+    for (let attempt = 1; attempt <= maxAttempts && !ok; attempt += 1) {
+      try {
+        const response = await fetchWithTimeout(url, timeoutMs, fetchImpl);
+        if (!response || !response.ok) {
+          detail = `attempt ${attempt}: HTTP ${response ? response.status : 'no response'}`;
+        } else {
+          const body = await response.text();
+          if (body.length > DASHBOARD_SMOKE_MAX_RESPONSE_BYTES) {
+            detail = `attempt ${attempt}: response too large`;
+          } else {
+            ok = true;
+            detail = `attempt ${attempt}: HTTP ${response.status}`;
+          }
+        }
+      } catch (error) {
+        detail = `attempt ${attempt}: ${sanitizeDiagnostic(error && error.message)}`;
+      }
+      if (!ok && attempt < maxAttempts) {
+        await sleep(retryDelayMs);
+      }
+    }
+    checks.push({ name: target.name, ok, detail });
+  }
+
+  const result = {
+    schema_version: 1,
+    release_id: manifest.release_id,
+    version: manifest.version,
+    build_id: manifest.build_id,
+    base_url: baseUrl,
+    checks,
+    passed: checks.every((check) => check.ok),
+    ran_at: new Date().toISOString(),
+  };
+  if (!result.passed) {
+    const failed = checks.filter((check) => !check.ok).map((check) => `${check.name} (${check.detail})`);
+    throw new Error(`Dashboard smoke checks failed: ${failed.join('; ')}`);
+  }
+  return result;
+};
+
+/**
+ * End-to-end dashboard release: stage, activate, smoke check, and roll back
+ * automatically when smoke checks fail persistently.
+ *
+ * @param {object} options
+ * @returns {Promise<object>} Release outcome.
+ */
+const releaseDashboard = async (options = {}) => {
+  const releasesDir = path.resolve(options.releasesDir || DEFAULT_DASHBOARD_RELEASES_DIR);
+  const pointerPath = path.resolve(
+    options.pointerPath || path.join(releasesDir, DASHBOARD_RELEASE_POINTER_NAME)
+  );
+  if (options.dryRun) {
+    logDryRun(`stage dashboard build into ${releasesDir}`);
+    logDryRun(`atomically activate release pointer ${pointerPath}`);
+    logDryRun(`run smoke checks against ${options.baseUrl || '<base-url>'}`);
+    logDryRun('roll back to previous release if smoke checks fail');
+    return { dryRun: true };
+  }
+
+  const staged = stageDashboardRelease({
+    distDir: options.distDir,
+    releasesDir,
+    dashboardDir: options.dashboardDir,
+    version: options.version,
+    buildId: options.buildId,
+  });
+  const pointer = activateDashboardRelease({
+    releasesDir,
+    pointerPath,
+    releaseDir: staged.release_dir,
+  });
+
+  if (options.skipSmoke) {
+    console.warn('⚠️  Dashboard smoke checks skipped (--skip-smoke).');
+    return { staged, pointer, smoke: null, rolled_back: false };
+  }
+
+  try {
+    const smoke = await runDashboardSmokeChecks({
+      releasesDir,
+      pointerPath,
+      baseUrl: options.baseUrl,
+      timeoutMs: options.timeoutMs,
+      attempts: options.attempts,
+      retryDelayMs: options.retryDelayMs,
+      routes: options.routes,
+      assetLimit: options.assetLimit,
+      fetch: options.fetch,
+      sleep: options.sleep,
+    });
+    console.log(`✅ Dashboard release ${staged.release_id} activated and smoke checks passed.`);
+    return { staged, pointer, smoke, rolled_back: false };
+  } catch (error) {
+    const reason = sanitizeDiagnostic(error && error.message);
+    console.error(`❌ Dashboard smoke checks failed for ${staged.release_id}: ${reason}`);
+    if (!pointer.previous) {
+      throw new Error(
+        `Dashboard smoke checks failed and no previous release is available to roll back to: ${reason}`
+      );
+    }
+    const restored = rollbackDashboardRelease({ releasesDir, pointerPath });
+    const restoredManifest = validateDashboardReleaseManifest(restored.manifest_path, {
+      releaseDir: restored.release_dir,
+    });
+    if (restoredManifest.release_id !== pointer.previous.release_id) {
+      throw new Error(
+        `Dashboard rollback verification failed: expected ${pointer.previous.release_id}, got ${restoredManifest.release_id}.`
+      );
+    }
+    console.error(
+      `↩️  Rolled dashboard back to ${restored.release_id} and verified the restored release.`
+    );
+    throw new Error(
+      `Dashboard release ${staged.release_id} failed smoke checks and was rolled back to ${restored.release_id}: ${reason}`
+    );
+  }
+};
+
+// ── Environment Configuration Drift Gate (Issue #599) ────────────────────────
+
+const SECRET_KEY_PATTERN = /(SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|CREDENTIAL|API_KEY|ACCESS_KEY)/i;
+const ENV_DRIFT_DEFAULT_TARGETS = ['staging', 'production'];
+
+const isSecretEnvKey = (key) => SECRET_KEY_PATTERN.test(key);
+
+const hashEnvValue = (value) =>
+  crypto.createHash('sha256').update(String(value)).digest('hex');
+
+/**
+ * Resolves a target's environment configuration into a redacted canonical form:
+ * key names, presence, non-secret values, and hashes for secret values.
+ *
+ * @param {string} target
+ * @param {object} [options]
+ * @returns {object} Canonical redacted config.
+ */
+const resolveTargetEnvConfig = (target, options = {}) => {
+  if (typeof target !== 'string' || target.length === 0) {
+    throw new Error('Environment drift check requires a target name.');
+  }
+  const configDir = path.resolve(options.configDir || path.join(ROOT_DIR, 'config'));
+  const envCheckPath = path.join(configDir, 'envCheck.js');
+  if (!fs.existsSync(envCheckPath)) {
+    throw new Error(`Environment check module not found: ${envCheckPath}`);
+  }
+  // eslint-disable-next-line global-require, import/no-dynamic-require
+  const envCheck = require(envCheckPath);
+  if (!envCheck || typeof envCheck.loadTargetConfig !== 'function') {
+    throw new Error(
+      `Environment check module ${envCheckPath} must export loadTargetConfig(target).`
+    );
+  }
+  const raw = envCheck.loadTargetConfig(target, {
+    rootDir: options.rootDir || ROOT_DIR,
+    env: options.env || process.env,
+  });
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Environment check for target "${target}" did not return an object.`);
+  }
+
+  const keys = {};
+  for (const key of Object.keys(raw).sort()) {
+    const value = raw[key];
+    const present = value !== undefined && value !== null && String(value).length > 0;
+    if (isSecretEnvKey(key)) {
+      keys[key] = { present, sha256: present ? hashEnvValue(value) : null };
+    } else {
+      keys[key] = { present, value: present ? String(value) : null };
+    }
+  }
+  return { target, keys };
+};
+
+/**
+ * Diffs target configurations against a baseline and reports missing, extra,
+ * and mismatched keys. Secret values are compared by hash only.
+ *
+ * @param {object} baseline
+ * @param {object[]} targets
+ * @returns {object} Drift report.
+ */
+const diffEnvConfigs = (baseline, targets) => {
+  const baselineKeys = baseline.keys || {};
+  const drifts = [];
+  for (const target of targets) {
+    const targetKeys = target.keys || {};
+    for (const key of Object.keys(baselineKeys)) {
+      if (!(key in targetKeys)) {
+        drifts.push({ target: target.target, key, kind: 'missing' });
+        continue;
+      }
+      const expected = baselineKeys[key];
+      const actual = targetKeys[key];
+      if (expected.present !== actual.present) {
+        drifts.push({ target: target.target, key, kind: 'presence-mismatch' });
+        continue;
+      }
+      if (!expected.present) {
+        continue;
+      }
+      if (isSecretEnvKey(key)) {
+        if (expected.sha256 !== actual.sha256) {
+          drifts.push({ target: target.target, key, kind: 'secret-mismatch' });
+        }
+      } else if (expected.value !== actual.value) {
+        drifts.push({ target: target.target, key, kind: 'value-mismatch' });
+      }
+    }
+    for (const key of Object.keys(targetKeys)) {
+      if (!(key in baselineKeys)) {
+        drifts.push({ target: target.target, key, kind: 'extra' });
+      }
+    }
+  }
+  return { ok: drifts.length === 0, drifts };
+};
+
+/**
+ * Pre-deploy environment drift gate. Resolves the baseline and every target
+ * through config/envCheck.js, diffs them, and fails visibly on any drift.
+ *
+ * @param {object} options
+ * @returns {object} Drift report.
+ */
+const checkEnvironmentDrift = (options = {}) => {
+  const baselineTarget = options.baseline || 'production';
+  const targets = Array.isArray(options.targets) && options.targets.length > 0
+    ? options.targets
+    : ENV_DRIFT_DEFAULT_TARGETS.filter((target) => target !== baselineTarget);
+  if (targets.length === 0) {
+    throw new Error('Environment drift check requires at least one target to compare.');
+  }
+  const baseline = resolveTargetEnvConfig(baselineTarget, options);
+  const resolvedTargets = targets.map((target) => resolveTargetEnvConfig(target, options));
+  const report = diffEnvConfigs(baseline, resolvedTargets);
+  report.baseline = baselineTarget;
+  report.targets = targets;
+  if (!report.ok) {
+    const lines = report.drifts.map(
+      (drift) => `${drift.target}: ${drift.kind} for ${drift.key}`
+    );
+    throw new Error(`Environment configuration drift detected:\n - ${lines.join('\n - ')}`);
+  }
+  return report;
+};
 =======
 
 // Environment configuration is always supplied externally at deploy time; it is
@@ -1757,6 +2457,26 @@ const parseArgs = (argv = process.argv.slice(2)) => {
       options.manualOverride = { ...(options.manualOverride || {}), reason: argv[++i] };
     } else if (arg === '--env-file') {
       options.envFiles.push(path.resolve(argv[++i]));
+    } else if (arg === '--dist-dir') {
+      options.distDir = path.resolve(argv[++i]);
+    } else if (arg === '--releases-dir') {
+      options.releasesDir = path.resolve(argv[++i]);
+    } else if (arg === '--pointer') {
+      options.pointerPath = path.resolve(argv[++i]);
+    } else if (arg === '--build-id') {
+      options.buildId = argv[++i];
+    } else if (arg === '--base-url') {
+      options.baseUrl = argv[++i];
+    } else if (arg === '--smoke-timeout-ms') {
+      options.timeoutMs = Number(argv[++i]);
+    } else if (arg === '--smoke-attempts') {
+      options.attempts = Number(argv[++i]);
+    } else if (arg === '--skip-smoke') {
+      options.skipSmoke = true;
+    } else if (arg === '--baseline') {
+      options.baseline = argv[++i];
+    } else if (arg === '--target') {
+      options.targets = [...(options.targets || []), argv[++i]];
     } else if (!arg.startsWith('-')) {
       positional.push(arg);
     }
@@ -1764,7 +2484,7 @@ const parseArgs = (argv = process.argv.slice(2)) => {
 
   if (positional.length > 0) {
     const cmd = positional[0].toLowerCase();
-    if (['build', 'deploy', 'upgrade', 'upgrade-manifest', 'execute-action', 'init', 'status', 'verify-hash', 'provenance', 'canary'].includes(cmd)) {
+    if (['build', 'deploy', 'upgrade', 'upgrade-manifest', 'execute-action', 'init', 'status', 'verify-hash', 'provenance', 'canary', 'release-dashboard', 'rollback-dashboard', 'check-env-drift'].includes(cmd)) {
       options.command = cmd;
     }
     if (options.command === 'provenance' && positional[1]) {
@@ -2155,6 +2875,11 @@ const validateOptions = (options) => {
     return false;
   }
 
+  if (options.command === 'release-dashboard' && !options.skipSmoke && !options.baseUrl) {
+    console.error('❌ release-dashboard requires --base-url for smoke checks (or --skip-smoke).');
+    return false;
+  }
+
   return true;
 };
 
@@ -2179,6 +2904,9 @@ Commands:
   provenance generate   Generate a SLSA provenance attestation for an artifact
   provenance verify     Verify an attestation against an artifact digest
   canary                Run a canary rollout with automated rollback gates
+  release-dashboard     Stage, activate, and smoke-check a versioned dashboard release
+  rollback-dashboard    Restore the previous dashboard release pointer
+  check-env-drift       Compare target environment configs against a baseline
 
 Options:
   -n, --network <name>  Network: testnet | mainnet | futurenet | local (default: testnet)
@@ -2208,6 +2936,16 @@ Options:
       --override-actor <id> Audited manual override actor
       --override-reason <r> Audited manual override reason
       --env-file <path> Additional .env file to update
+      --dist-dir <path> Dashboard build output directory (default: payment-dashboard/dist)
+      --releases-dir <path> Dashboard releases directory (default: deploy/dashboard-releases)
+      --pointer <path> Dashboard release pointer file
+      --build-id <id> Dashboard release build identifier
+      --base-url <url> Base URL for dashboard smoke checks
+      --smoke-timeout-ms <n> Per-request smoke timeout (default: 5000)
+      --smoke-attempts <n> Smoke check attempts per target (default: 3)
+      --skip-smoke      Skip dashboard smoke checks
+      --baseline <target> Baseline target for environment drift checks (default: production)
+      --target <target> Target to compare for environment drift (repeatable)
   -h, --help            Show this help
   -v, --version         Show version
 `);
@@ -2247,6 +2985,29 @@ const main = async () => {
 
   if (options.command === 'canary') {
     await runCanaryRollout(options);
+    return;
+  }
+
+  if (options.command === 'release-dashboard') {
+    await releaseDashboard(options);
+    return;
+  }
+
+  if (options.command === 'rollback-dashboard') {
+    if (options.dryRun) {
+      logDryRun('restore previous dashboard release pointer');
+      return;
+    }
+    const restored = rollbackDashboardRelease(options);
+    console.log(`✅ Rolled dashboard back to ${restored.release_id}.`);
+    return;
+  }
+
+  if (options.command === 'check-env-drift') {
+    const report = checkEnvironmentDrift(options);
+    console.log(
+      `✅ No environment configuration drift between ${report.baseline} and ${report.targets.join(', ')}.`
+    );
     return;
   }
 
