@@ -63,6 +63,45 @@ export interface RecoveryChoice {
 }
 
 /**
+ * Human-readable fee breakdown (issue #545):
+ *
+ * Payments can carry multiple fee components (e.g. network fee, service fee,
+ * or a fee waiver). Rather than showing a single opaque total, clients render
+ * each component as a labeled line item so users can understand how the total
+ * fee was calculated before signing.
+ *
+ * - `label` is user-facing copy describing the component (e.g. "Network fee").
+ * - `amount` is the component amount as a decimal string to avoid precision
+ *   loss, matching `DestinationContext.amount`.
+ * - `asset` is the asset or currency identifier for the component.
+ * - `note` is optional, user-safe explanatory copy (e.g. why a fee was waived).
+ *
+ * `FeeBreakdown.total` is the sum of the line items and is the single source
+ * of truth for the total fee; clients must not recompute or display a
+ * different total. When the breakdown is unavailable or invalid, clients must
+ * surface an actionable, user-safe message and must not request a signature.
+ */
+export interface FeeLineItem {
+  /** User-facing label describing the fee component. */
+  label: string;
+  /** Component amount as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset or currency identifier for the component. */
+  asset: string;
+  /** Optional, user-safe explanation for the component. */
+  note?: string;
+}
+
+export interface FeeBreakdown {
+  /** Individual fee components that make up the total. */
+  items: FeeLineItem[];
+  /** Total fee as a decimal string; sum of `items`. */
+  total: string;
+  /** Asset or currency identifier for the total. */
+  asset: string;
+}
+
+/**
  * Payment summary visibility in long mobile forms (issue #558):
  *
  * Long payment forms on mobile can scroll the destination context out of
@@ -111,30 +150,44 @@ export interface PaymentSummaryValidation {
 }
 
 /**
- * Wallet session state during payment review (issue #521):
+ * Browser share action for payment receipts (issue #524):
  *
- * Payment review can outlive the wallet session that authorized it (e.g. the
- * user leaves the review open, switches accounts, or the network changes).
- * Clients must detect an expired session before acting on it and present an
- * actionable recovery path (reconnect / re-authenticate) instead of signing
- * or submitting with a stale session.
+ * Payment receipts can be shared through the browser's Web Share API when
+ * available. The shared payload is derived from the receipt and must be
+ * scoped to the currently selected account and network so stale receipt data
+ * is never shared after an account or network change.
  *
- * - `status` is the single source of truth for whether the session can be
- *   used to complete the payment review.
- * - `expiresAt` is an ISO-8601 timestamp for the session expiry, when known.
- * - `accountId` identifies the account the session belongs to so clients can
- *   detect account changes and ignore stale responses.
- * - `recovery` lists the recovery choices available when the session is
- *   expired or otherwise unusable. It never contains credentials or signing
- *   material.
+ * - `title` and `text` are user-facing copy describing the receipt.
+ * - `url` is an optional link to the receipt; it must not embed credentials,
+ *   signing material, or private payloads.
+ * - `accountId` and `network` identify the scope the receipt belongs to so
+ *   clients can discard the payload if the selection changes before sharing.
+ *
+ * Sharing must never include credentials, signing material, private payloads,
+ * or sensitive account data. When the Web Share API is unavailable, clients
+ * should fall back to copying the same safe payload.
  */
-export interface WalletSessionState {
-  /** Current usability of the wallet session for payment review. */
-  status: 'active' | 'expired' | 'unavailable';
-  /** ISO-8601 expiry timestamp for the session, when known. */
-  expiresAt?: string;
-  /** Account the session belongs to; used to detect account changes. */
-  accountId?: string;
-  /** Actionable recovery choices when the session is not active. */
-  recovery: RecoveryChoice[];
+export interface PaymentReceiptSharePayload {
+  /** User-facing title for the shared receipt. */
+  title: string;
+  /** User-facing text describing the receipt; must be free of sensitive data. */
+  text: string;
+  /** Optional link to the receipt; must not embed credentials or private payloads. */
+  url?: string;
+  /** Account the receipt belongs to; used to discard stale payloads. */
+  accountId: string;
+  /** Network the receipt belongs to; used to discard stale payloads. */
+  network: string;
+}
+
+/**
+ * Outcome of a browser share action for a payment receipt. `status`
+ * distinguishes a completed share from a user cancellation, an unsupported
+ * browser, or a failed share so clients can present actionable guidance.
+ */
+export interface PaymentReceiptShareResult {
+  /** Result status of the share action. */
+  status: 'shared' | 'cancelled' | 'unsupported' | 'error';
+  /** Actionable, user-safe message describing the outcome when not shared. */
+  message?: string;
 }

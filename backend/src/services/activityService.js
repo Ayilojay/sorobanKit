@@ -142,6 +142,80 @@ function prepareMetadataForRead(metadata) {
 }
 
 /**
+ * Pagination defaults and bounds for history views (wallets, API data, and
+ * payment history). Clients may request a custom page size within these
+ * bounds; out-of-range or invalid values are clamped to the nearest valid
+ * value so a bad request never fails the whole history view.
+ */
+const DEFAULT_PAGE_SIZE = 20;
+const MIN_PAGE_SIZE = 1;
+const MAX_PAGE_SIZE = 100;
+
+/**
+ * Normalize a requested page size into a safe integer within
+ * [MIN_PAGE_SIZE, MAX_PAGE_SIZE]. Invalid, missing, or non-numeric input
+ * falls back to DEFAULT_PAGE_SIZE.
+ *
+ * @param {number|string|null|undefined} requested
+ * @returns {number}
+ */
+function normalizePageSize(requested) {
+  if (requested === null || requested === undefined || requested === '') {
+    return DEFAULT_PAGE_SIZE;
+  }
+  const parsed = typeof requested === 'number' ? requested : Number(requested);
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_PAGE_SIZE;
+  }
+  const size = Math.trunc(parsed);
+  if (size < MIN_PAGE_SIZE) {
+    return MIN_PAGE_SIZE;
+  }
+  if (size > MAX_PAGE_SIZE) {
+    return MAX_PAGE_SIZE;
+  }
+  return size;
+}
+
+/**
+ * Normalize a requested page number into a positive integer (>= 1).
+ * Invalid or missing input falls back to page 1.
+ *
+ * @param {number|string|null|undefined} requested
+ * @returns {number}
+ */
+function normalizePage(requested) {
+  if (requested === null || requested === undefined || requested === '') {
+    return 1;
+  }
+  const parsed = typeof requested === 'number' ? requested : Number(requested);
+  if (!Number.isFinite(parsed)) {
+    return 1;
+  }
+  const page = Math.trunc(parsed);
+  return page < 1 ? 1 : page;
+}
+
+/**
+ * Build Prisma pagination arguments from a requested page size and page.
+ *
+ * @param {Object} [options]
+ * @param {number|string} [options.pageSize]
+ * @param {number|string} [options.page]
+ * @returns {{ take: number, skip: number, page: number, pageSize: number }}
+ */
+function buildPagination(options = {}) {
+  const pageSize = normalizePageSize(options.pageSize);
+  const page = normalizePage(options.page);
+  return {
+    take: pageSize,
+    skip: (page - 1) * pageSize,
+    page,
+    pageSize,
+  };
+}
+
+/**
  * Time-based partitioning helpers for high-volume history tables.
  *
  * Payment and webhook history grow without bound and are almost always queried
@@ -244,160 +318,22 @@ function buildDropPartitionSql(date, options = {}) {
   );
 }
 
-/**
- * Payment event stream cursor helpers.
- *
- * Payment event streams are consumed by the dashboard over a long-lived
- * connection. When the connection drops (network change, deploy, slow
- * consumer) the client reconnects and resumes from the last cursor it saw so
- * no payment events are skipped or duplicated. Cursors are opaque, signed
- * tokens so clients cannot forge or tamper with their position, and they
- * encode the account scope so a cursor from one account can never be replayed
- * against another.
- */
-
-const STREAM_CURSOR_VERSION = 1;
-const STREAM_CURSOR_SECRET =
-  process.env.PAYMENT_STREAM_CURSOR_SECRET ||
-  process.env.ACTIVITY_STREAM_CURSOR_SECRET ||
-  'dev-payment-stream-cursor-secret';
-
-/**
- * Encode a payment event stream cursor for a given account and position.
- * The cursor is base64url(JSON payload) + '.' + base64url(HMAC-SHA256).
- *
- * @param {{ accountId: string, sequence: number, issuedAt?: number }} position
- * @returns {string}
- */
-function encodePaymentStreamCursor(position) {
-  if (!position || typeof position !== 'object') {
-    throw new TypeError('cursor position must be an object');
-  }
-  const { accountId, sequence } = position;
-  if (typeof accountId !== 'string' || accountId.length === 0) {
-    throw new TypeError('cursor accountId must be a non-empty string');
-  }
-  if (!Number.isInteger(sequence) || sequence < 0) {
-    throw new RangeError('cursor sequence must be a non-negative integer');
-  }
-
-  const payload = {
-    v: STREAM_CURSOR_VERSION,
-    a: accountId,
-    s: sequence,
-    t: Number.isInteger(position.issuedAt) ? position.issuedAt : Date.now(),
-  };
-  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const signature = crypto
-    .createHmac('sha256', STREAM_CURSOR_SECRET)
-    .update(body)
-    .digest('base64url');
-  return `${body}.${signature}`;
-}
-
-/**
- * Decode and verify a payment event stream cursor. Returns the decoded
- * position, or throws a typed error describing why the cursor is invalid so
- * callers can decide whether to resume or fall back to a fresh stream.
- *
- * @param {string} cursor
- * @param {{ accountId?: string }} [options]
- * @returns {{ accountId: string, sequence: number, issuedAt: number }}
- */
-function decodePaymentStreamCursor(cursor, options = {}) {
-  if (typeof cursor !== 'string' || cursor.length === 0) {
-    throw new TypeError('cursor must be a non-empty string');
-  }
-  const parts = cursor.split('.');
-  if (parts.length !== 2 || !parts[0] || !parts[1]) {
-    throw new RangeError('cursor is malformed');
-  }
-  const [body, signature] = parts;
-  const expected = crypto
-    .createHmac('sha256', STREAM_CURSOR_SECRET)
-    .update(body)
-    .digest('base64url');
-  const sigBuf = Buffer.from(signature, 'utf8');
-  const expBuf = Buffer.from(expected, 'utf8');
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    throw new RangeError('cursor signature is invalid');
-  }
-
-  let payload;
-  try {
-    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-  } catch (err) {
-    throw new RangeError('cursor payload is not valid JSON');
-  }
-  if (!payload || typeof payload !== 'object') {
-    throw new RangeError('cursor payload is malformed');
-  }
-  if (payload.v !== STREAM_CURSOR_VERSION) {
-    throw new RangeError(`unsupported cursor version ${payload.v}`);
-  }
-  if (typeof payload.a !== 'string' || payload.a.length === 0) {
-    throw new RangeError('cursor accountId is missing');
-  }
-  if (!Number.isInteger(payload.s) || payload.s < 0) {
-    throw new RangeError('cursor sequence is invalid');
-  }
-  if (options.accountId !== undefined && payload.a !== options.accountId) {
-    throw new RangeError('cursor does not belong to the requested account');
-  }
-
-  return {
-    accountId: payload.a,
-    sequence: payload.s,
-    issuedAt: Number.isInteger(payload.t) ? payload.t : 0,
-  };
-}
-
-/**
- * Resolve the starting sequence for a (re)connecting payment event stream.
- *
- * - No cursor: start from the beginning (sequence 0).
- * - Valid cursor for the same account: resume from the next sequence so the
- *   last delivered event is not duplicated.
- * - Invalid, tampered, or cross-account cursor: fall back to a fresh stream
- *   from sequence 0 and report `resumed: false` so the caller can surface a
- *   diagnostic without leaking cursor contents.
- *
- * @param {{ cursor?: string|null, accountId: string }} params
- * @returns {{ sequence: number, resumed: boolean, reason?: string }}
- */
-function resolvePaymentStreamStart(params) {
-  const { cursor, accountId } = params || {};
-  if (typeof accountId !== 'string' || accountId.length === 0) {
-    throw new TypeError('accountId must be a non-empty string');
-  }
-  if (cursor === undefined || cursor === null || cursor === '') {
-    return { sequence: 0, resumed: false };
-  }
-  try {
-    const decoded = decodePaymentStreamCursor(cursor, { accountId });
-    return { sequence: decoded.sequence + 1, resumed: true };
-  } catch (err) {
-    // Never echo the cursor or signature in diagnostics.
-    return {
-      sequence: 0,
-      resumed: false,
-      reason: err instanceof RangeError ? err.message : 'cursor could not be decoded',
-    };
-  }
-}
-
 module.exports = {
+  prisma,
   CURRENT_METADATA_VERSION,
   METADATA_VERSION_KEY,
   validateMetadata,
   upgradeMetadata,
   prepareMetadataForWrite,
   prepareMetadataForRead,
+  DEFAULT_PAGE_SIZE,
+  MIN_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+  normalizePageSize,
+  normalizePage,
+  buildPagination,
   getMonthlyPartitionBounds,
   formatPartitionName,
   buildCreatePartitionSql,
   buildDropPartitionSql,
-  encodePaymentStreamCursor,
-  decodePaymentStreamCursor,
-  resolvePaymentStreamStart,
 };
