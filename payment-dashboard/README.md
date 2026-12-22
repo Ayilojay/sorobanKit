@@ -45,6 +45,16 @@ The dashboard refuses to simulate or sign a transaction when the connected walle
 - Any detected network change invalidates existing drafts, so a draft created on one network can never be signed on another.
 - Simulation and signing are blocked (with a clear error) for unknown or mismatched networks.
 
+## Expired wallet sessions during payment review
+
+A wallet session can expire while the user is reviewing a payment (for example, the wallet locks, the user switches accounts, or the session times out). The dashboard detects this during review and never proceeds with a stale session.
+
+- **Detection**: before simulation and again immediately before signing, the dashboard verifies that the wallet session is still active and still belongs to the same account and network the draft was created for. An expired, locked, or switched session is treated as expired.
+- **Actionable recovery**: when an expired session is detected, the review is paused and the user is shown a clear prompt to reconnect/re-authenticate the wallet. Signing stays disabled until a fresh session is established and the review is re-validated.
+- **No sensitive data in errors**: session errors never include credentials, signing material, private payloads, or sensitive account data — only an actionable message and the recovery step.
+- **Safe across changes**: account changes, network changes, and slow or failed session checks invalidate the in-progress review. Responses from a superseded session or request are ignored so a stale result can never authorize a signature.
+- **Preserved behavior**: a valid, unchanged session behaves exactly as before; the expired-session handling only adds a guard and recovery path.
+
 ## Pre-sign simulation review
 
 Before any signature is requested, the dashboard runs a transaction simulation and shows a review panel with the results.
@@ -91,25 +101,6 @@ npm run build
 
 ## Sticky payment summary on long mobile forms
 
-Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
+Long payment forms keep a compact payment summary visible while
 
-- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
-- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
-- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
-- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
-- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
-
-Validation:
-
-```bash
-npm run test -- --run src/payment
-npm run lint
-npm run build
-```
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and 
-
-/* … truncated 1214 chars — edit only what you need near the top … */
+/* … truncated 1962 chars — edit only what you need near the top … */
