@@ -5,6 +5,10 @@ This document explains how to import and configure the Stellar Tags operational 
 - `StellarTagsDBPoolWaiting` — database connection pool saturation.
 - `StellarTagsLedgerConfirmationLag` — submission-to-finality latency above the documented objective.
 - `StellarTagsReconciliationBacklog` — oldest unreconciled intent age above the documented objective.
+- `StellarTagsStatsQueryDeadlineExceeded` — reporting/stats queries hitting their request deadline.
+- `StellarTagsWebhookDestinationThrottled` — webhook deliveries deferred because a destination hit its concurrency bound.
+- `StellarTagsRateLimitDenialSpike` — sustained spike in rate-limit denials.
+=======
 
 ## Operational Metrics and Alert Threshold Definitions
 

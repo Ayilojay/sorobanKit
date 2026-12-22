@@ -3,7 +3,7 @@
   "info": {
     "title": "Stellar Tags API",
     "version": "1.0.0",
-    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.",
+    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.\n\n## Webhook delivery concurrency\n\n- **Per-destination bound**: outbound webhook deliveries are bounded per destination (configured by `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION`, default 5). At most that many deliveries may be in flight to a single destination at once; other destinations are unaffected.\n- **Deferral**: when a destination is at its concurrency bound, additional deliveries are deferred rather than dropped. Deferred deliveries remain queued and are retried with backoff; they are not counted as failures and do not consume retry attempts until an attempt actually starts.\n- **Isolation**: a slow or failing destination cannot starve deliveries to other destinations. Deferral state is observable through the delivery record (`status: deferred`, `deferredAt`, `attempts`) and the `X-Webhook-Deferred` response header on synchronous test deliveries.\n- **Rollout**: the bound is enforced by the worker; existing queued deliveries are drained under the new bound without migration. Operators may raise or lower the bound via configuration without a schema change.\n\n## Email verification challenges\n\n- **Single-use**: each email verification challenge can be consumed exactly once. A successful verification atomically marks the challenge consumed; concurrent or repeated submissions of the same challenge are rejected.\n- **Replay safety**: replaying a consumed challenge returns `409 Conflict` with code `VERIFICATION_CHALLENGE_REUSED`; an expired challenge returns `410 Gone` with code `VERIFICATION_CHALLENGE_EXPIRED`. Neither response reveals whether the challenge belonged to another account.\n- **Rollout**: challenges issued before this change are treated as single-use from the moment the server is upgraded; clients must request a new challenge rather than re-submitting an old one.\n\n## Reporting query deadlines\n\n- **Deadline**: reporting queries (`/api/stats`, `/api/admin/stats`) run under a request deadline (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms). When the deadline is exceeded the query is cancelled and the request fails with `504 Gateway Timeout` and code `QUERY_TIMEOUT` (`retryable: true`).\n- **Isolation**: a timed-out reporting query never blocks payment writes or other requests; the reporting read model remains the source of truth and clients may retry or fall back to the last known watermark.\n\n## Rate limiting\n\n- **Structured state**: rate-limited responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers on every response, and a structured `429` body describing the limit, window, and retry delay. Clients should honor `Retry-After` and the `retryable` flag.\n- **Rollout**: headers are additive; clients that ignore them continue to work. The structured `429` body extends the standard error envelope with an optional `rateLimit` object.",
     "license": {
       "name": "MIT"
     }
@@ -521,7 +521,7 @@
       "get": {
         "tags": ["Stats"],
         "summary": "Get platform statistics",
-        "description": "Returns aggregate statistics served from the refreshable reporting read model. The response includes the source watermark and refresh status so clients can reason about staleness. Reporting refreshes run asynchronously and never block payment writes.",
+        "description": "Returns aggregate statistics served from the refreshable reporting read model. The response includes the source watermark and refresh status so clients can reason about staleness. Reporting refreshes run asynchronously and never block payment writes. Reporting queries run under a request deadline (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms); when the deadline is exceeded the query is cancelled and the request fails with `504 Gateway Timeout` and error code `QUERY_TIMEOUT` (`retryable: true`). Clients may retry with backoff or fall back to the last known watermark.",
         "operationId": "getStats",
         "responses": {
           "200": {
@@ -531,7 +531,8 @@
                 "schema": { "$ref": "#/components/schemas/Stats" }
               }
             }
-          }
+          },
+          "504": { "$ref": "#/components/responses/QueryTimeout" }
         }
       }
     },
@@ -539,7 +540,7 @@
       "get": {
         "tags": ["Admin"],
         "summary": "Get admin statistics",
-        "description": "Requires the `admin:read` permission.",
+        "description": "Requires the `admin:read` permission. Runs under the same reporting query deadline as `/api/stats` (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms); exceeding it yields `504 Gateway Timeout` with code `QUERY_TIMEOUT` (`retryable: true`).",
         "operationId": "getAdminStats",
         "security": [{ "bearerAuth": [] }],
         "x-required-permission": "admin:read",
@@ -553,7 +554,8 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/QueryTimeout" }
         }
       }
     },
@@ -844,7 +846,6 @@
       }
     },
     "/api/admin/stats/refresh": {
-=======
       "post": {
         "tags": ["Admin"],
         "summary": "Trigger a reporting read model refresh",

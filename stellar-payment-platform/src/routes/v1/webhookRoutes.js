@@ -16,7 +16,7 @@ module.exports = (redisClient) => {
 
   // ── Idempotency protection for mutating webhook routes (POST /webhooks and
   // DELETE /webhooks/:id). Duplicate requests within 24h return the cached
-  // 2xx response. Read-only GET /webhooks is ignored. ────────────────────────
+ 2xx response. Read-only GET /webhooks is ignored. ────────────────────────
   router.use(idempotencyMiddleware(redisClient));
 
 
@@ -202,7 +202,22 @@ router.post('/webhooks/verify-test', asyncHandler(async (req, res, next) => {
  *   post:
  *     tags:
  *       - v1
- *     description: POST /webhooks
+ *     description: |
+ *       Register a webhook destination for the authenticated user.
+ *
+ *       Delivery concurrency is bounded per destination: the webhook worker
+ *       processes at most `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION` in-flight
+ *       deliveries for any single destination URL at a time (default: 5).
+ *       When a destination is already at its concurrency limit, additional
+ *       deliveries are **deferred** (queued for later processing) rather than
+ *       dropped or failed. Deferred deliveries retain their original event
+ *       payload and are retried according to the standard retry/backoff policy
+ *       once a slot becomes available.
+ *
+ *       Operators can tune the bound via the
+ *       `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION` environment variable; values
+ *       must be positive integers. Invalid or unset values fall back to the
+ *       default of 5.
  *     responses:
  *       200:
  *         description: Success
@@ -308,7 +323,15 @@ router.post('/webhooks', asyncHandler(async (req, res, next) => {
  *   get:
  *     tags:
  *       - v1
- *     description: GET /webhooks
+ *     description: |
+ *       List the authenticated user's registered webhooks.
+ *
+ *       Delivery concurrency is bounded per destination: the webhook worker
+ *       processes at most `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION` in-flight
+ *       deliveries for any single destination URL at a time (default: 5).
+ *       Deliveries that exceed the bound are deferred (queued) rather than
+ *       dropped, and are processed once a slot frees up. See the webhook
+ *       worker documentation for retry/backoff and deferral semantics.
  *     responses:
  *       200:
  *         description: Success
@@ -376,7 +399,14 @@ router.get('/webhooks', asyncHandler(async (req, res, next) => {
  *   delete:
  *     tags:
  *       - v1
- *     description: DELETE /webhooks/:id
+ *     description: |
+ *       Delete a registered webhook destination owned by the authenticated user.
+ *
+ *       Deleting a destination removes it from future delivery fan-out. Any
+ *       deliveries already deferred due to the per-destination concurrency
+ *       bound (`WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION`, default: 5) are
+ *       discarded once the destination no longer exists; in-flight deliveries
+ *       are allowed to finish.
  *     responses:
  *       200:
  *         description: Success

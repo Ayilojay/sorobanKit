@@ -330,7 +330,6 @@ function recordWebhookRetryAfterHonored({ destination } = {}) {
     destination: normalizeWebhookDestination(destination),
   });
 }
-=======
 
 // --- Canary rollout metrics ----------------------------------------------
 // These back the automated canary promotion/rollback gate. Every series is

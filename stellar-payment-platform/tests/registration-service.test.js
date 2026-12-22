@@ -37,6 +37,7 @@ const {
   transferAccount,
   removeAlias,
   assignPrimaryUsername,
+  consumeVerificationChallenge,
 } = require('../src/services/registrationService');
 
 const VALID_NEW_ADDRESS = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
@@ -302,5 +303,193 @@ describe('assignPrimaryUsername', () => {
 
     expect(tx.rolledBack).toBe(true);
     expect(withTransaction).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── Email verification challenge consumption ──────────────────────────────────
+
+describe('consumeVerificationChallenge', () => {
+  const CHALLENGE_ID = 'challenge-1';
+  const ADDRESS = VALID_NEW_ADDRESS;
+
+  let tx;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    tx = {
+      emailVerificationChallenge: {
+        updateMany: jest.fn(),
+        findUnique: jest.fn(),
+      },
+    };
+  });
+
+  it('atomically consumes an active challenge exactly once', async () => {
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 1 });
+
+    const withTransaction = makeWithTransaction(tx);
+    const result = await consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, {
+      withTransaction,
+    });
+
+    expect(result).toEqual({ consumed: true });
+    expect(tx.emailVerificationChallenge.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: CHALLENGE_ID,
+        address: ADDRESS,
+        consumedAt: null,
+        expiresAt: { gt: expect.any(Date) },
+      },
+      data: { consumedAt: expect.any(Date) },
+    });
+    expect(withTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a replay of an already-consumed challenge', async () => {
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 0 });
+    tx.emailVerificationChallenge.findUnique.mockResolvedValue({
+      id: CHALLENGE_ID,
+      address: ADDRESS,
+      consumedAt: new Date('2024-01-01T00:00:00.000Z'),
+      expiresAt: new Date('2099-01-01T00:00:00.000Z'),
+    });
+
+    const withTransaction = makeWithTransaction(tx);
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).rejects.toMatchObject({
+      message: 'Verification challenge has already been used',
+      statusCode: 409,
+    });
+  });
+
+  it('rejects an expired challenge without leaking its contents', async () => {
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 0 });
+    tx.emailVerificationChallenge.findUnique.mockResolvedValue({
+      id: CHALLENGE_ID,
+      address: ADDRESS,
+      consumedAt: null,
+      expiresAt: new Date('2020-01-01T00:00:00.000Z'),
+    });
+
+    const withTransaction = makeWithTransaction(tx);
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).rejects.toMatchObject({
+      message: 'Verification challenge has expired',
+      statusCode: 410,
+    });
+  });
+
+  it('rejects an unknown challenge with 404', async () => {
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 0 });
+    tx.emailVerificationChallenge.findUnique.mockResolvedValue(null);
+
+    const withTransaction = makeWithTransaction(tx);
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).rejects.toMatchObject({
+      message: 'Verification challenge not found',
+      statusCode: 404,
+    });
+  });
+
+  it('rejects a challenge bound to a different address', async () => {
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 0 });
+    tx.emailVerificationChallenge.findUnique.mockResolvedValue({
+      id: CHALLENGE_ID,
+      address: 'GDIFFERENTADDRESS',
+      consumedAt: null,
+      expiresAt: new Date('2099-01-01T00:00:00.000Z'),
+    });
+
+    const withTransaction = makeWithTransaction(tx);
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).rejects.toMatchObject({
+      message: 'Verification challenge not found',
+      statusCode: 404,
+    });
+  });
+
+  it('allows only one winner when two requests consume concurrently', async () => {
+    // Simulate the conditional UPDATE: only the first caller flips the row.
+    let consumed = false;
+    tx.emailVerificationChallenge.updateMany.mockImplementation(async () => {
+      if (consumed) return { count: 0 };
+      consumed = true;
+      return { count: 1 };
+    });
+    tx.emailVerificationChallenge.findUnique.mockResolvedValue({
+      id: CHALLENGE_ID,
+      address: ADDRESS,
+      consumedAt: new Date(),
+      expiresAt: new Date('2099-01-01T00:00:00.000Z'),
+    });
+
+    const withTransaction = makeWithTransaction(tx);
+    const results = await Promise.allSettled([
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toMatchObject({ statusCode: 409 });
+  });
+
+  it('propagates a transient DB failure so the caller can retry', async () => {
+    tx.emailVerificationChallenge.updateMany.mockRejectedValue(
+      new Error('connection reset'),
+    );
+
+    const withTransaction = makeWithTransaction(tx);
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).rejects.toThrow('connection reset');
+
+    // A retry after the transient failure succeeds and consumes the challenge.
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 1 });
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).resolves.toEqual({ consumed: true });
+  });
+
+  it('rolls back the transaction when consumption fails', async () => {
+    tx.emailVerificationChallenge.updateMany.mockResolvedValue({ count: 0 });
+    tx.emailVerificationChallenge.findUnique.mockResolvedValue(null);
+
+    const withTransaction = jest.fn(async (fn) => {
+      try {
+        return await fn(tx);
+      } catch (err) {
+        tx.rolledBack = true;
+        throw err;
+      }
+    });
+
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, ADDRESS, { withTransaction }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    expect(tx.rolledBack).toBe(true);
+    expect(withTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects missing inputs before touching the database', async () => {
+    const withTransaction = makeWithTransaction(tx);
+
+    await expect(
+      consumeVerificationChallenge('', ADDRESS, { withTransaction }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    await expect(
+      consumeVerificationChallenge(CHALLENGE_ID, '', { withTransaction }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    expect(tx.emailVerificationChallenge.updateMany).not.toHaveBeenCalled();
+    expect(withTransaction).not.toHaveBeenCalled();
   });
 });

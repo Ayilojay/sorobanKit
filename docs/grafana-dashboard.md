@@ -93,6 +93,56 @@ pnpm bench:cold-start -- --iterations 20
 
 ### Example alert rule annotations
 
+## Canary Rollout Dashboard
+
+The canary rollout panels visualize the health of a canary deployment against
+its stable baseline and show whether the automated rollback gates have halted
+promotion. They are imported with the same dashboard JSON and the same
+`${DS_PROMETHEUS}` datasource input as the panels above.
+
+### Canary Panels
+
+| Panel | Metric | Description |
+| --- | --- | --- |
+| Canary Traffic Share | `stellar_tags_canary_traffic_share` | Fraction of eligible requests routed to the canary, by `stage`. Compare against the configured stage weight. |
+| Canary Error Rate | `stellar_tags_canary_requests_total` | Error ratio per `variant` (`stable`, `canary`), computed over the evaluation window. Yellow at the policy warning threshold, red at the rollback threshold. |
+| Canary Latency (p95 / p99) | `stellar_tags_canary_request_duration_seconds` | Histogram quantiles per `variant` and `route`, over the evaluation window. Yellow at the warning threshold, red at the rollback threshold. |
+| Gate Evaluation Result | `stellar_tags_canary_gate_evaluations_total` | Count of gate evaluations by `result` (`pass`, `fail`) and `gate` (`error_rate`, `latency`). |
+| Rollback Events | `stellar_tags_canary_rollbacks_total` | Count of automated and manual rollbacks by `trigger` (`error_rate`, `latency`, `manual`). |
+| Manual Overrides | `stellar_tags_canary_overrides_total` | Count of audited manual promote/halt/rollback overrides by `action` and `actor`. |
+
+### Rate-Limit Decisions
+
+Rate-limit decisions are exposed as structured state so operators can see why a
+request was allowed or denied without reading logs.
+
+| Panel | Metric | Description |
+| --- | --- | --- |
+| Rate-Limit Decisions | `stellar_tags_rate_limit_decisions_total` | Count of rate-limit decisions by bounded `decision` (`allow`, `deny`) and `policy` label. |
+| Rate-Limit Denials | `stellar_tags_rate_limit_denied_total` | Count of denied requests by bounded `policy` and `route` label. |
+| Rate-Limit Remaining | `stellar_tags_rate_limit_remaining` | Remaining budget for the current window, by bounded `policy` label. |
+| Rate-Limit Reset | `stellar_tags_rate_limit_reset_seconds` | Seconds until the current window resets, by bounded `policy` label. |
+
+Labels are limited to the bounded `policy`, `decision`, and `route` dimensions;
+no account, public key, IP address, or other user identifier is ever used as a
+label. A spike in `stellar_tags_rate_limit_denied_total` for a single policy
+indicates either a client retry storm or a misconfigured limit; correlate with
+logs by trace id before changing the policy.
+
+### Using the panels during a rollout
+
+1. **Before promotion**: confirm the canary is receiving the expected traffic
+   share for the current stage and that the error-rate and latency panels are
+   below their warning thresholds for at least one full evaluation window.
+2. **During the evaluation window**: watch the gate evaluation panel. A `fail`
+   result halts promotion automatically; the rollback panel increments when the
+   canary is rolled back. Do not manually promote while a gate is failing.
+3. **After a rollback**: the rollback event and the triggering gate identify
+   which indicator breached policy. Correlate with logs and traces by trace id
+   before re-attempting the rollout.
+4. **Manual overrides**: any promote, halt, or rollback performed by an operator
+   is recorded in the manual overrides panel with the acting identity. Overrides
+   are audited; use them only to stop a rollout, never to bypass a failing gate.
 ```yaml
 annotations:
   summary: "SLO fast burn: {{ $labels.slo }} ({{ $value }}x)"

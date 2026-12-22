@@ -198,6 +198,15 @@ model ApiKey {
 // #374 — Step-up verification challenges. A short-lived, single-use second
 // confirmation bound to a specific administrative action and the hash of its
 // payload. Only the nonce hash is stored; the raw nonce is returned once.
+//
+// #630 — Email verification challenges are single-use and replay-safe. The
+// `nonceHash` unique constraint is the database-level guard: consumption is
+// performed as a conditional update (`WHERE nonce_hash = ? AND consumed_at IS
+// NULL AND expires_at > now()`), so concurrent or replayed submissions can
+// never consume the same challenge twice. `consumedAt` records the first
+// successful consumption; a non-null value means the challenge is spent.
+// Additive change: existing rows keep `consumed_at` NULL and remain valid
+// until they expire, so no backfill is required.
 model StepUpChallenge {
   id         String    @id @default(uuid())
   userId     String    @map("user_id")
@@ -210,6 +219,9 @@ model StepUpChallenge {
 
   @@index([userId, action])
   @@index([expiresAt])
+  // #630 — Supports atomic single-use consumption lookups by nonce hash
+  // filtered on unconsumed, unexpired challenges.
+  @@index([nonceHash, consumedAt, expiresAt])
   @@map("step_up_challenges")
 }
 

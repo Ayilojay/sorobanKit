@@ -17,6 +17,15 @@ const WEBHOOK_TIMEOUT_MS = 10_000;
 const WEBHOOK_QUEUE_NAME = 'webhook-deliveries';
 const MAX_WEBHOOK_ATTEMPTS = 5;
 const WEBHOOK_WORKER_CONCURRENCY = Number(process.env.WEBHOOK_CONCURRENCY) || 10;
+// Upper bound on simultaneous in-flight deliveries to a single destination
+// (normalized webhook URL). Excess deliveries are deferred back to the queue
+// with a delay instead of being dropped, preserving retry/backoff semantics.
+const WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION =
+  Number(process.env.WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION) || 2;
+// Delay applied when a delivery is deferred because its destination is at the
+// per-destination concurrency cap.
+const WEBHOOK_DESTINATION_DEFER_MS =
+  Number(process.env.WEBHOOK_DESTINATION_DEFER_MS) || 1_000;
 const MAX_RETRY_BACKLOG_DAYS = 3;
 
 // Exponential backoff configuration for failed webhook deliveries.
