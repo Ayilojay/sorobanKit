@@ -258,6 +258,54 @@ mod test {
     }
 
     #[test]
+    #[should_panic(expected = "timelock not elapsed")]
+    fn apply_one_ledger_before_unlock_panics_and_preserves_pending_state() {
+        let (env, client, admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        // Boundary: exactly one ledger before the unlock ledger must still fail.
+        env.ledger().set_sequence_number(unlock - 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.apply_admin_change();
+        }));
+        assert!(result.is_err(), "apply must fail at unlock - 1");
+
+        // Failed apply must not mutate state: admin and pending admin unchanged.
+        assert_eq!(client.admin(), admin);
+        assert_eq!(client.pending_admin(), Some(candidate));
+    }
+
+    #[test]
+    fn apply_exactly_at_unlock_succeeds() {
+        let (env, client, _admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        env.ledger().set_sequence_number(unlock);
+        client.apply_admin_change();
+
+        assert_eq!(client.admin(), candidate);
+        assert_eq!(client.pending_admin(), None);
+    }
+
+    #[test]
+    fn apply_after_unlock_succeeds() {
+        let (env, client, _admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        client.propose_admin(&candidate, &unlock);
+
+        env.ledger().set_sequence_number(unlock + 5);
+        client.apply_admin_change();
+
+        assert_eq!(client.admin(), candidate);
+        assert_eq!(client.pending_admin(), None);
+    }
+
+    #[test]
     #[should_panic(expected = "incompatible governance interface version")]
     fn propose_rejects_wrong_version() {
         let (env, client, _admin) = setup();

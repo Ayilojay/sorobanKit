@@ -23,6 +23,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTRACT_DIR="$ROOT/payment_router"
 PACKAGE_DIR="$ROOT/packages/types"
 PACKAGE_NAME="@stellar-tags/payment-router"
+ARTIFACT_DIR="$ROOT/packages/contract-interface"
+ARTIFACT_FILE="$ARTIFACT_DIR/payment-router.interface.json"
 WASM_REL="target/wasm32-unknown-unknown/release/payment_router.wasm"
 
 # --- 1. Locate the CLI ------------------------------------------------------
@@ -54,12 +56,48 @@ if [[ ! -f "$WASM" ]]; then
   exit 1
 fi
 
+# --- 2b. Publish the machine-readable contract interface artifact -----------
+# The interface artifact (contract spec / ABI as JSON) is derived from the same
+# WASM build as the TypeScript bindings below, so both always describe the same
+# contract interface. It is checked into the repo so integrators and tooling can
+# consume the ABI without building the contract or installing the CLI.
+echo "Generating contract interface artifact..."
+mkdir -p "$ARTIFACT_DIR"
+"$CLI" contract inspect \
+  --wasm "$WASM" \
+  --output json > "$ARTIFACT_FILE.tmp"
+
+# Fail loudly if the CLI produced nothing usable rather than checking in an
+# empty or truncated artifact.
+if [[ ! -s "$ARTIFACT_FILE.tmp" ]]; then
+  echo "error: contract interface artifact is empty; check the CLI output above" >&2
+  rm -f "$ARTIFACT_FILE.tmp"
+  exit 1
+fi
+node - "$ARTIFACT_FILE.tmp" <<'EOF'
+const fs = require("fs");
+const [filePath] = process.argv.slice(2);
+let parsed;
+try {
+  parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+} catch (err) {
+  console.error("error: contract interface artifact is not valid JSON: " + err.message);
+  process.exit(1);
+}
+if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  console.error("error: contract interface artifact must be a JSON object");
+  process.exit(1);
+}
+fs.writeFileSync(filePath, JSON.stringify(parsed, null, 2) + "\n");
+EOF
+mv "$ARTIFACT_FILE.tmp" "$ARTIFACT_FILE"
+
 # --- 3. Generate bindings into a temp dir -----------------------------------
 # The CLI names the package after the output directory, so generate into a
 # temp dir with the desired name and move the result into place.
 TMP_ROOT="$(mktemp -d)"
 TMP_OUT="$TMP_ROOT/payment-router"
-trap 'rm -rf "$TMP_ROOT"' EXIT
+trap 'rm -rf "$TMP_ROOT" "$ARTIFACT_FILE.tmp"' EXIT
 
 echo "Generating TypeScript bindings..."
 "$CLI" contract bindings typescript \
@@ -263,3 +301,4 @@ sed -i "s|\bpayment-router\b|$PACKAGE_NAME|g" "$PACKAGE_DIR/README.md"
 sed -i "s|\./path/to/$PACKAGE_NAME|./path/to/payment-router|g" "$PACKAGE_DIR/README.md"
 
 echo "Done. Bindings written to $PACKAGE_DIR"
+echo "Done. Contract interface artifact written to $ARTIFACT_FILE"

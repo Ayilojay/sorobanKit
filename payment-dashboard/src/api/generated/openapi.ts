@@ -210,6 +210,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/contracts/interface": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the machine-readable contract interface artifact
+         * @description Returns the machine-readable description of the Soroban contract interface (functions, arguments, return types, events and error codes) derived from the same source of truth as the deployed contract. The artifact is versioned and carries a content digest so clients can pin and verify the interface they integrate against. Optional `version` selects a previously published artifact; when omitted the current interface is returned.
+         */
+        get: operations["getContractInterface"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/stats/refresh": {
         parameters: {
             query?: never;
@@ -523,6 +543,59 @@ export interface components {
         };
         ApiVersionList: {
             data: components["schemas"]["ApiVersion"][];
+        };
+        /** @description Machine-readable description of the Soroban contract interface. */
+        ContractInterface: {
+            /** @description Semantic version of the contract interface artifact. */
+            version: string;
+            /** @description Identifier of the contract the artifact describes. */
+            contractId: string;
+            /** @description Digest of the canonical artifact payload, used by clients to verify the interface they integrate against. */
+            digest: string;
+            /** Format: date-time */
+            generatedAt: string;
+            /** @description Callable contract functions with their arguments and return types. */
+            functions: components["schemas"]["ContractFunction"][];
+            /** @description Events emitted by the contract. */
+            events: components["schemas"]["ContractEvent"][];
+            /** @description Error codes the contract can return. */
+            errors: components["schemas"]["ContractError"][];
+        };
+        ContractFunction: {
+            name: string;
+            /** @description Whether the function mutates contract state. */
+            mutating: boolean;
+            /** @description Whether the function requires authorization. */
+            requiresAuth: boolean;
+            inputs: components["schemas"]["ContractTypeRef"][];
+            outputs: components["schemas"]["ContractTypeRef"][];
+        };
+        ContractEvent: {
+            name: string;
+            topics: components["schemas"]["ContractTypeRef"][];
+            data: components["schemas"]["ContractTypeRef"][];
+        };
+        ContractError: {
+            code: number;
+            name: string;
+            message?: string;
+        };
+        ContractTypeRef: {
+            name: string;
+            /** @enum {string} */
+            kind: "primitive" | "struct" | "enum" | "vec" | "map" | "option" | "bytes" | "address" | "u32" | "i32" | "u64" | "i64" | "u128" | "i128" | "bool" | "symbol" | "string" | "void";
+            /** @description Nested type references for composite types (e.g. vec element, map key/value, option inner). */
+            typeArgs?: components["schemas"]["ContractTypeRef"][];
+            /** @description Field definitions for struct types. */
+            fields?: {
+                name: string;
+                type: components["schemas"]["ContractTypeRef"];
+            }[];
+            /** @description Variant definitions for enum types. */
+            variants?: {
+                name: string;
+                value?: number;
+            }[];
         };
     };
     responses: {
@@ -966,6 +1039,32 @@ export interface operations {
                     "application/json": components["schemas"]["ApiVersionList"];
                 };
             };
+        };
+    };
+    getContractInterface: {
+        parameters: {
+            query?: {
+                /** @description Published contract interface version to return (defaults to the current interface). */
+                version?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Machine-readable contract interface artifact */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContractInterface"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["ApiErrorResponse"];
         };
     };
     getStatsRefreshStatus: {
