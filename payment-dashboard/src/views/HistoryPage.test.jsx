@@ -356,6 +356,111 @@ describe('HistoryPage WCAG checks', () => {
   });
 });
 
+describe('HistoryPage compact view', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+  });
+
+  const stubLoadedFetch = (records = [makeRecord(1)]) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => makeHorizonResponse(records, null),
+    }));
+  };
+
+  it('defaults to comfortable density and toggles to compact', async () => {
+    stubLoadedFetch();
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await waitFor(() => expect(screen.queryByText('Loading transactions...')).toBeNull());
+
+    expect(container.querySelector('[data-density="comfortable"]')).not.toBeNull();
+
+    const toggle = screen.getByRole('button', { name: /compact/i });
+    fireEvent.click(toggle);
+
+    await waitFor(() => expect(container.querySelector('[data-density="compact"]')).not.toBeNull());
+    expect(container.querySelector('[data-density="comfortable"]')).toBeNull();
+  });
+
+  it('persists the chosen density in localStorage', async () => {
+    stubLoadedFetch();
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await waitFor(() => expect(screen.queryByText('Loading transactions...')).toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: /compact/i }));
+
+    await waitFor(() => expect(window.localStorage.getItem('history.density')).toBe('compact'));
+    expect(container.querySelector('[data-density="compact"]')).not.toBeNull();
+  });
+
+  it('restores a stored compact preference on mount', async () => {
+    window.localStorage.setItem('history.density', 'compact');
+    stubLoadedFetch();
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await waitFor(() => expect(screen.queryByText('Loading transactions...')).toBeNull());
+
+    expect(container.querySelector('[data-density="compact"]')).not.toBeNull();
+  });
+
+  it('falls back to comfortable when the stored value is invalid', async () => {
+    window.localStorage.setItem('history.density', 'ultra-dense');
+    stubLoadedFetch();
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await waitFor(() => expect(screen.queryByText('Loading transactions...')).toBeNull());
+
+    expect(container.querySelector('[data-density="comfortable"]')).not.toBeNull();
+    expect(container.querySelector('[data-density="compact"]')).toBeNull();
+  });
+
+  it('renders the empty state in both densities', async () => {
+    stubLoadedFetch([]);
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await waitFor(() => expect(screen.queryByText('Loading transactions...')).toBeNull());
+
+    expect(container.querySelector('[data-density="comfortable"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /compact/i }));
+    await waitFor(() => expect(container.querySelector('[data-density="compact"]')).not.toBeNull());
+  });
+
+  it('renders the loading state in both densities', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(new Promise(() => {})));
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await screen.findByText('Loading transactions...');
+
+    expect(container.querySelector('[data-density="comfortable"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /compact/i }));
+    await waitFor(() => expect(container.querySelector('[data-density="compact"]')).not.toBeNull());
+    expect(screen.getByText('Loading transactions...')).toBeTruthy();
+  });
+
+  it('renders the error state in both densities', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
+    stubMatchMedia();
+
+    const { container } = renderPage();
+    await waitFor(() => expect(screen.queryByText('Loading transactions...')).toBeNull());
+
+    expect(container.querySelector('[data-density="comfortable"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /compact/i }));
+    await waitFor(() => expect(container.querySelector('[data-density="compact"]')).not.toBeNull());
+  });
+});
+
 describe('HistoryPage reduced motion', () => {
   afterEach(() => {
     cleanup();

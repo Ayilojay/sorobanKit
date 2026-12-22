@@ -45,6 +45,8 @@ When validation fails, the error identifies the offending key and the reason (mi
 
 ### Diagnostics and sensitive data
 
+Validation errors and logs must be actionable but must never expose credentials, signing material, private payloads, or sensitive account data. Errors report the key name and failure reason only — never the value. When sharing diagnostics, redact any configuration values before pasting logs into issues or support channels.
+
 
 ### Server
 
@@ -478,6 +480,302 @@ trusting the payload.
 
 See [docs/webhook-signature-verification.md](docs/webhook-signature-verification.md)
 for step-by-step verification examples in Node.js, Python, and Go.
+
+## Idempotency keys and safe payment retries
+
+Payment-creating endpoints accept an `Idempotency-Key` header so a client can
+safely retry a request it is unsure about (timeout, dropped connection, `502`,
+`503`, `504`) without risking a duplicate payment. This section is the source of
+truth for that contract; the request/response schema is in the OpenAPI document
+([`stellar-payment-platform/openapi.yaml`](stellar-payment-platform/openapi.yaml))
+and the implementation lives in
+`stellar-payment-platform/src/middleware/idempotency.js`.
+
+### Key generation and scoping
+
+- **Format:** a client-generated opaque string, 16–255 characters, restricted to
+  `[A-Za-z0-9_-]`. A UUIDv4 is the recommended generator. Keys outside this
+  shape are rejected with `400 INVALID_INPUT` before any work is done.
+- **Uniqueness:** generate a fresh key per *logical* payment attempt and reuse
+  that same key for every retry of that attempt. Never reuse a key for a
+  different payment.
+- **Scope:** a key is scoped to the authenticated credential (API key or
+  verified signer) **and** the request path and method. Two different
+  credentials, or the same credential on a different endpoint, may use the same
+  key string without colliding. The request body is fingerprinted (SHA-256 of
+  the canonical JSON) and stored with the key.
+
+### Replay, conflict, and in-flight behavior
+
+| Situation | Response |
+| --- | --- |
+| First request with a key | Processed normally; the response status and body are stored against the key. |
+| Retry with the same key and an identical body | The stored response is replayed verbatim, with `Idempotent-Replayed: true`. No second payment is created. |
+| Same key, **different** body | `409 CONFLICT` (`IDEMPOTENCY_KEY_REUSED`). The original request is untouched; use a new key for the new payment. |
+| Same key while the first request is still in flight | `409 CONFLICT` (`IDEMPOTENCY_REQUEST_IN_PROGRESS`). Retry after a short backoff; the original will complete or fail on its own. |
+| Key expired or unknown | Treated as a fresh request. |
+
+Only successful and deterministic client-error responses are stored. A `5xx`
+or a timeout releases the key so the retry can be processed again — this is why
+retrying with the same key after a `503` is safe.
+
+### TTL and storage
+
+- Keys and their stored responses are retained for **24 hours**
+  (`IDEMPOTENCY_TTL_SECONDS`, default `86400`), after which they are purged and
+  the key may be reused.
+- Records are stored in PostgreSQL (`IdempotencyKey` model) so replay works
+  across instances and restarts. The stored body is the response payload only;
+  no credentials or signing material are persisted.
+- A periodic sweep deletes expired rows. If the store is unavailable the
+  middleware fails closed with `503 SERVICE_UNAVAILABLE` rather than processing
+  the payment without replay protection.
+
+### Environment-specific behavior
+
+- **Local development / tests:** the store is the same PostgreSQL database; no
+  special configuration is needed. Tests may shorten `IDEMPOTENCY_TTL_SECONDS`.
+- **Preview environments:** each preview has its own database, so keys are
+  isolated per preview and never shared with dev or production.
+- **Production:** run the sweep on a schedule (it is registered with the
+  background worker) and size the table for peak payment volume × 24h. Because
+  records are shared across replicas, a retry may land on any instance and still
+  replay correctly.
+
+### Client retry guidance
+
+1. Generate one key per payment attempt and send it on every retry.
+2. Retry only on network errors, `429`, and `5xx`, with exponential backoff and
+   jitter; do not retry `4xx` validation or `409` conflicts unchanged.
+3. Treat `Idempotent-Replayed: true` as success — the payment already happened.
+4. On `409 IDEMPOTENCY_KEY_REUSED`, inspect the original response before
+   deciding whether a new payment is actually needed.
+
+## Cursor pagination lifecycle and recovery
+
+List endpoints that can grow without bound (activity trails, admin audit logs,
+transaction listings) use opaque cursor pagination instead of offset paging, so
+results stay stable while new rows are inserted. The response shape and
+parameters are defined in
+[`stellar-payment-platform/openapi.yaml`](stellar-payment-platform/openapi.yaml);
+the shared helper is `stellar-payment-platform/src/utils/pagination.js`.
+
+### Request and response shape
+
+```bash
+curl "http://localhost:5000/users/ada*localhost/activity?limit=20&cursor=eyJpZCI6..."
+```
+
+- `limit` — page size, default `20`, capped at `100`. Values above the cap are
+  clamped, not rejected.
+- `cursor` — opaque token returned as `meta.nextCursor` by the previous page.
+  Omit it for the first page.
+- Response: `{ data: [...], meta: { limit, nextCursor, hasMore } }`.
+  `nextCursor` is `null` when `hasMore` is `false`.
+
+### Encoding and ordering
+
+- A cursor encodes the **sort key of the last row returned** (for example
+  `{ createdAt, id }`), base64url-encoded and signed with the server's cursor
+  key so it cannot be forged or tampered with.
+- Ordering is deterministic and total: results are sorted by the documented
+  sort column descending, with `id` as a tie-breaker. This guarantees no row is
+  skipped or duplicated when several rows share a timestamp.
+- Cursors are **not** tied to a snapshot. Rows inserted after a page is fetched
+  appear on later pages if they sort before the cursor position; rows deleted
+  between pages simply do not appear. Clients should treat the stream as
+  eventually consistent, not as a point-in-time snapshot.
+
+### Boundary conditions
+
+- **Empty result set:** `data: []`, `hasMore: false`, `nextCursor: null`.
+- **Exact page boundary:** when the last page contains exactly `limit` rows and
+  no more exist, `hasMore` is `false` and `nextCursor` is `null` — the server
+  probes one extra row to decide, so clients never need an extra empty request.
+- **Cursor at the end:** passing a valid cursor that points past the last row
+  returns an empty page with `hasMore: false`.
+- **Filters changed mid-pagination:** a cursor is bound to the filter set it was
+  issued for. Reusing it with different filters returns `400 INVALID_INPUT`.
+
+### Invalid and stale cursor recovery
+
+| Condition | Response | Recovery |
+| --- | --- | --- |
+| Malformed / non-base64 cursor | `400 INVALID_INPUT` (`INVALID_CURSOR`) | Drop the cursor and restart from the first page. |
+| Signature mismatch (tampered or from another environment) | `400 INVALID_INPUT` (`INVALID_CURSOR`) | Restart from the first page; do not retry the same cursor. |
+| Cursor older than the retention window (stale) | `400 INVALID_INPUT` (`CURSOR_EXPIRED`) | Restart from the first page and reconcile by `id`/`createdAt`. |
+| Cursor used with different filters | `400 INVALID_INPUT` (`CURSOR_FILTER_MISMATCH`) | Re-issue the query from the first page with the new filters. |
+
+Cursors expire after **24 hours** (`CURSOR_TTL_SECONDS`, default `86400`). The
+error message names the reason but never echoes the cursor value.
+
+### Environment-specific behavior
+
+- **Local development / tests:** the cursor signing key defaults to a
+  development value; tests may set `CURSOR_SIGNING_KEY` to a fixed value.
+- **Production:** `CURSOR_SIGNING_KEY` must be set explicitly and shared by all
+  replicas, otherwise cursors issued by one instance are rejected by another.
+  Rotating the key invalidates outstanding cursors; clients recover by
+  restarting from the first page.
+- **Previews:** each preview generates its own key, so cursors never cross
+  environments.
+
+## Webhook delivery ordering and retry semantics
+
+Webhook deliveries are at-least-once. This section is the source of truth for
+ordering, retry, and dead-letter behavior; the payload and signature contract is
+in [`stellar-payment-platform/openapi.yaml`](stellar-payment-platform/openapi.yaml)
+and [docs/webhook-signature-verification.md](docs/webhook-signature-verification.md),
+and the worker is `stellar-payment-platform/src/workers/webhookWorker.js`.
+
+### Ordering
+
+- Events for a single webhook endpoint are delivered **in the order they were
+  created**, one delivery at a time per endpoint. A delivery that is retrying
+  blocks later events for that endpoint until it succeeds, is dead-lettered, or
+  exhausts its retries.
+- Ordering is **per endpoint**, not global. Two different endpoints may receive
+  the same events in different orders.
+- Each delivery carries `X-Webhook-Id` (stable across retries of the same
+  event) and `X-Webhook-Timestamp` (the time of this attempt). Use
+  `X-Webhook-Id` — not the timestamp — to deduplicate.
+- Ordering is best-effort across worker restarts and failover: a delivery that
+  was in flight when a worker died may be redelivered after a later event.
+  Consumers must therefore be idempotent (see below) rather than relying on
+  strict ordering alone.
+
+### Retry and backoff
+
+- A delivery is considered successful on any `2xx` response within the timeout
+  (default `10s`). `4xx` responses other than `408`/`429` are treated as
+  permanent failures and are not retried.
+- Retries use exponential backoff with jitter, starting at `30s` and doubling
+  per attempt, capped at `1h`. The default schedule is 8 attempts over roughly
+  6 hours (`WEBHOOK_MAX_ATTEMPTS`, default `8`).
+- `Retry-After` on a `429` or `503` response is honored when present, up to the
+  backoff cap.
+- Every attempt is logged with the delivery ID, attempt number, status, and
+  duration. Response bodies are not logged, so consumer data is never persisted
+  in the server logs.
+
+### Dead-letter queue (DLQ)
+
+- When a delivery exhausts its attempts, or fails permanently with a non-retryable
+  `4xx`, it is moved to the dead-letter queue and the endpoint's queue is
+  unblocked so later events can proceed.
+- DLQ entries retain the event ID, endpoint, last status/error, and attempt
+  count. They can be inspected and replayed by an operator with the
+  `webhooks:manage` permission (see the
+  [administrative permission matrix](#administrative-permission-matrix)).
+- Replaying a DLQ entry reuses the original `X-Webhook-Id`, so a consumer that
+  already processed the event can deduplicate it.
+
+### Consumer idempotency
+
+Because delivery is at-least-once, consumers must:
+
+1. Verify the signature before processing (see
+   [Webhook signature verification](#webhook-signature-verification)).
+2. Deduplicate on `X-Webhook-Id`, storing processed IDs for at least the retry
+   window (24 hours is a safe default).
+3. Acknowledge with `2xx` only after the event has been durably applied; a
+   timeout or `5xx` triggers a retry.
+4. Treat out-of-order arrival as possible after a failover and reconcile using
+   the event's `createdAt` and resource ID rather than arrival order.
+
+### Environment-specific behavior
+
+- **Local development / tests:** deliveries are attempted against local
+  endpoints; the worker can be run in isolation with `npm run worker:webhooks`.
+- **Previews:** webhooks registered in a preview only target preview-scoped
+  endpoints; no production endpoints are called.
+- **Production:** the DLQ is monitored — a rising DLQ depth is an alert
+  condition (see [Monitoring and alerts](#monitoring-and-alerts)). Replays are
+  audited with the acting credential and reason.
+
+## Administrative permission matrix
+
+Admin endpoints authenticate with an API key in the `x-api-key` header. Each key
+carries a set of permissions; a request is allowed only when the key holds the
+permission the route requires. The key model and permission constants live in
+`stellar-payment-platform/src/middleware/adminAuth.js` and
+`stellar-payment-platform/prisma/schema.prisma`; the OpenAPI document lists the
+required permission per operation.
+
+### Permissions
+
+| Permission | Grants |
+| --- | --- |
+| `admin:read` | Read-only access to admin views: stats, audit logs, exports, DLQ inspection. |
+| `admin:write` | Mutating admin actions: replaying DLQ entries, updating routing configuration. |
+| `keys:manage` | Issuing, rotating, and revoking API keys. |
+| `webhooks:manage` | Inspecting and replaying dead-lettered webhook deliveries. |
+
+### Matrix
+
+| Endpoint | Method | Required permission | Step-up |
+| --- | --- | --- | --- |
+| `/admin/stats/routing` | `GET` | `admin:read` | No |
+| `/admin/audit-logs` | `GET` | `admin:read` | No |
+| `/admin/export` | `GET` | `admin:read` | Yes |
+| `/admin/export/jobs` | `POST` | `admin:read` | Yes |
+| `/admin/export/jobs/:id` | `GET` | `admin:read` | No |
+| `/admin/export/jobs/:id` | `DELETE` | `admin:read` | No |
+| `/admin/export/jobs/:id/download` | `GET` | `admin:read` | No |
+| `/admin/webhooks/dlq` | `GET` | `admin:read` | No |
+| `/admin/webhooks/dlq/:id/replay` | `POST` | `webhooks:manage` | Yes |
+| `/admin/keys` | `POST` | `keys:manage` | Yes |
+| `/admin/keys/:id/revoke` | `POST` | `keys:manage` | Yes |
+
+Step-up actions additionally require a step-up token bound to the action and
+payload hash (see [Step-up verification](#step-up-verification)).
+
+### Examples
+
+Allowed — a key holding `admin:read` reads routing stats:
+
+```bash
+curl "http://localhost:5000/admin/stats/routing?groupBy=day" \
+  -H "x-api-key: $ADMIN_READ_KEY"
+# 200 OK
+```
+
+Denied — the same key attempts to replay a dead-lettered webhook:
+
+```bash
+curl -X POST "http://localhost:5000/admin/webhooks/dlq/<id>/replay" \
+  -H "x-api-key: $ADMIN_READ_KEY"
+# 403 FORBIDDEN — the key lacks webhooks:manage
+```
+
+Denied — a key with `admin:read` calls a step-up endpoint without a token:
+
+```bash
+curl "http://localhost:5000/admin/export?format=csv" \
+  -H "x-api-key: $ADMIN_READ_KEY"
+# 403 FORBIDDEN — step-up token required
+```
+
+Denied — a revoked key is rejected before any permission check:
+
+```bash
+curl "http://localhost:5000/admin/audit-logs" \
+  -H "x-api-key: $REVOKED_KEY"
+# 401 UNAUTHORIZED
+```
+
+### Notes and assumptions
+
+- Permissions are additive: a key with `keys:manage` does not implicitly gain
+  `admin:read`. Grant only the permissions a caller needs.
+- `403` responses name the missing permission but never echo the key value;
+  audit records store the redacted key identifier only.
+- Keys are hashed at rest; the raw value is shown once at issuance and cannot be
+  retrieved later. Rotate by issuing a new key and revoking the old one.
+- **Environment-specific:** local development seeds one active and one revoked
+  key (see [Seed data](#seed-data)); production keys are issued through
+  `keys:manage` and never committed to the repository.
+=======
 
 ## Tests
 
@@ -1292,4 +1590,3 @@ See [LICENSE](LICENSE).
 
 <!-- handsoff-issue-612 -->
 - #612: Routing enablement validates the supported token interface and rejects incompatible tokens with `UnsupportedToken`
-Validation errors and logs must be actionable but must never expose credentials, signing material, private payloads, or sensitive account data. Errors report the key name and failure reason only — never the value. When sharing diagnostics, redact any configuration values before pasting logs into issues or support channels.

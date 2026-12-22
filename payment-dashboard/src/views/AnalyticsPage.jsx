@@ -79,9 +79,9 @@ function AnalyticsPage({
   const [loadError, setLoadError] = useState(null);
   /** @type {[string[], (value: string[]) => void]} */
   const [partialErrors, setPartialErrors] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
   const [retryCount, setRetryCount] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [isDisconnectDialogOpen, setIsDisconnectDialogOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== "undefined" && navigator.onLine === false,
   );
@@ -438,6 +438,83 @@ function AnalyticsPage({
     setRetryCount((count) => count + 1);
   };
 
+  /**
+   * Text alternatives for the analytics charts. Each summary is derived from
+   * the same metric values rendered in the cards so screen-reader users get
+   * an equivalent description without relying on visual charts.
+   */
+  const chartAlternatives = [
+    {
+      id: "volume",
+      testId: "analytics-metric-volume",
+      title: "Flow volume",
+      badge: "Last 1h",
+      value: routingVolumeValue,
+      unit: "XLM",
+      summary:
+        analyticsMetrics.routingVolume === null
+          ? "Flow volume is unavailable for the last hour."
+          : `Flow volume over the last hour was ${routingVolumeValue} XLM.`,
+      tableCaption: "Flow volume (XLM) over the last hour",
+      tableHeaders: ["Metric", "Window", "Value"],
+      tableRows: [
+        [
+          "Flow volume",
+          "Last 1h",
+          analyticsMetrics.routingVolume === null
+            ? "Unavailable"
+            : `${routingVolumeValue} XLM`,
+        ],
+      ],
+    },
+    {
+      id: "confirmation",
+      testId: "analytics-metric-confirmation",
+      title: "Avg confirmation",
+      badge: "Network",
+      value: avgConfirmationValue,
+      unit: "sec",
+      summary:
+        analyticsMetrics.avgConfirmation === null
+          ? "Average confirmation time is unavailable."
+          : `Average confirmation time was ${avgConfirmationValue} seconds.`,
+      tableCaption: "Average confirmation time (seconds)",
+      tableHeaders: ["Metric", "Scope", "Value"],
+      tableRows: [
+        [
+          "Avg confirmation",
+          "Network",
+          analyticsMetrics.avgConfirmation === null
+            ? "Unavailable"
+            : `${avgConfirmationValue} sec`,
+        ],
+      ],
+    },
+    {
+      id: "success-rate",
+      testId: "analytics-metric-success-rate",
+      title: "Routing reliability",
+      badge: "Last 1h",
+      value: successRateValue,
+      unit: "percent",
+      summary:
+        analyticsMetrics.successRate === null
+          ? "Routing reliability is unavailable for the last hour."
+          : `Routing reliability over the last hour was ${successRateValue} percent.`,
+      tableCaption: "Routing reliability (percent) over the last hour",
+      tableHeaders: ["Metric", "Window", "Value"],
+      tableRows: [
+        [
+          "Routing reliability",
+          "Last 1h",
+          analyticsMetrics.successRate === null
+            ? "Unavailable"
+            : `${successRateValue} percent`,
+        ],
+      ],
+    },
+  ];
+
   const freshnessLabel =
     cachedAt === null
       ? null
@@ -573,7 +650,9 @@ function AnalyticsPage({
             role="status"
             aria-live="polite"
           >
-            <p className="subtle">Loading analytics…</p>
+            <p className="subtle">
+              Loading analytics charts and data tables…
+            </p>
           </section>
         )}
 
@@ -584,13 +663,13 @@ function AnalyticsPage({
             data-testid="analytics-error"
           >
             <p className="field-error">
-              Unable to load analytics: {loadError}
+              Unable to load analytics charts: {loadError}
             </p>
             <button
               type="button"
               className="connect-pill"
               data-testid="analytics-retry"
-              onClick={() => setRetryCount((count) => count + 1)}
+              onClick={retryAnalytics}
               disabled={isOffline}
               title={isOffline ? "Reconnect to retry" : undefined}
             >
@@ -601,39 +680,72 @@ function AnalyticsPage({
 
         {!loadError && !isEmptyResult && (
           <section className="grid columns-3">
-            <div className="card reveal" data-testid="analytics-metric-volume">
-              <div className="card-header">
-                <h2>Flow volume</h2>
-                <span className="badge">Last 1h</span>
+            {chartAlternatives.map((chart) => (
+              <div
+                key={chart.id}
+                className="card reveal"
+                data-testid={chart.testId}
+                role="figure"
+                aria-label={`${chart.title} chart`}
+                aria-describedby={`${chart.testId}-summary`}
+              >
+                <div className="card-header">
+                  <h2>{chart.title}</h2>
+                  <span className="badge">{chart.badge}</span>
+                </div>
+                <div className="metric" aria-hidden="true">
+                  {chart.value} <span>{chart.unit}</span>
+                </div>
+                <p
+                  id={`${chart.testId}-summary`}
+                  className="subtle"
+                  data-testid={`${chart.testId}-summary`}
+                >
+                  {chart.summary}
+                </p>
+                <details
+                  className="chart-data-table"
+                  data-testid={`${chart.testId}-table`}
+                >
+                  <summary>View data table</summary>
+                  <table>
+                    <caption>{chart.tableCaption}</caption>
+                    <thead>
+                      <tr>
+                        {chart.tableHeaders.map((header) => (
+                          <th key={header} scope="col">
+                            {header}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {chart.tableRows.map((row, rowIndex) => (
+                        <tr key={rowIndex}>
+                          {row.map((cell, cellIndex) => (
+                            <td key={cellIndex}>{cell}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </details>
               </div>
-              <div className="metric">
-                {routingVolumeValue} <span>XLM</span>
-              </div>
-            </div>
-            <div
-              className="card reveal"
-              data-testid="analytics-metric-confirmation"
-            >
-              <div className="card-header">
-                <h2>Avg confirmation</h2>
-                <span className="badge">Network</span>
-              </div>
-              <div className="metric">
-                {avgConfirmationValue} <span>sec</span>
-              </div>
-            </div>
-            <div
-              className="card reveal"
-              data-testid="analytics-metric-success-rate"
-            >
-              <div className="card-header">
-                <h2>Routing reliability</h2>
-                <span className="badge">Last 1h</span>
-              </div>
-              <div className="metric">
-                {successRateValue} <span>percent</span>
-              </div>
-            </div>
+            ))}
+          </section>
+        )}
+
+        {isEmptyResult && (
+          <section
+            className="card reveal"
+            data-testid="analytics-empty"
+            role="status"
+            aria-live="polite"
+          >
+            <p className="subtle">
+              No analytics data is available for the last hour. Charts and
+              data tables will appear once activity is recorded.
+            </p>
           </section>
         )}
       </main>

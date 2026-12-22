@@ -12,6 +12,31 @@
  *
  * A reconciliation helper reports stuck / failed events so operators can
  * inspect or replay them.
+ *
+ * Delivery ordering
+ * -----------------
+ * Ordering is best-effort and scoped per aggregate, not global:
+ *   - `claimBatch` orders due rows by `next_attempt_at ASC, id ASC`, so rows
+ *     that are due at the same instant are claimed in insertion order.
+ *   - A failed attempt pushes `next_attempt_at` into the future, which lets
+ *     later events for the same aggregate be claimed and delivered first.
+ *     Consumers MUST NOT assume that events for an aggregate arrive in
+ *     `version` order; they must tolerate gaps and out-of-order delivery and
+ *     use `(eventId, version)` for idempotency and de-duplication.
+ *   - Concurrent dispatchers are safe because claiming uses
+ *     `FOR UPDATE SKIP LOCKED`; a row is owned by exactly one dispatcher at a
+ *     time, but the relative order across dispatchers is not guaranteed.
+ *
+ * Retry semantics
+ * ---------------
+ *   - Attempts are 1-based and counted per event (`attempts` column).
+ *   - On failure the delay is `min(baseDelayMs * 2^(attempt-1), maxDelayMs)`
+ *     (see `computeBackoffDelay`), and the row returns to `pending` with
+ *     `next_attempt_at` set to now + delay.
+ *   - Once `attempts >= maxAttempts` the row is marked `failed` permanently
+ *     and is only retried via operator reconciliation/replay.
+ *   - `last_error` stores the error message only; payloads and trace context
+ *     are never written to logs or error columns.
  */
 
 const DEFAULT_MAX_ATTEMPTS = 5;
@@ -19,6 +44,19 @@ const DEFAULT_BASE_DELAY_MS = 250;
 const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_BATCH_SIZE = 50;
 const DEFAULT_STUCK_AFTER_MS = 5 * 60 * 1000;
+
+/**
+ * Structured metric names emitted by the dispatcher. Only event ids and
+ * attempt counts are ever attached to these metrics — never payloads,
+ * credentials or other sensitive data.
+ */
+const OUTBOX_METRICS = Object.freeze({
+  DISPATCH_ATTEMPT: 'outbox.dispatch.attempt',
+  DISPATCH_SUCCESS: 'outbox.dispatch.success',
+  DISPATCH_RETRY: 'outbox.dispatch.retry',
+  DISPATCH_FAILED: 'outbox.dispatch.failed',
+  DISPATCH_SKIPPED: 'outbox.dispatch.skipped',
+});
 
 // W3C Trace Context header names (https://www.w3.org/TR/trace-context/).
 const TRACEPARENT_HEADER = 'traceparent';
@@ -52,6 +90,15 @@ function computeBackoffDelay(attempt, baseDelayMs = DEFAULT_BASE_DELAY_MS, maxDe
 function nowIso(clock) {
   const d = typeof clock === 'function' ? clock() : new Date();
   return (d instanceof Date ? d : new Date(d)).toISOString();
+}
+
+/**
+ * Normalize a configured per-event attempt bound. Invalid values fall back to
+ * the default so a misconfiguration can never disable the bound.
+ */
+function resolveMaxAttempts(value) {
+  if (Number.isInteger(value) && value >= 1) return value;
+  return DEFAULT_MAX_ATTEMPTS;
 }
 
 /**
@@ -219,13 +266,14 @@ class OutboxDispatcher {
    * @param {object} deps.db  Pool/client with `.query`.
    * @param {Function} deps.handler  async (event) => void. Must be idempotent
    *   keyed on event.id + event.version.
-   * @param {number} [deps.maxAttempts]
+   * @param {number} [deps.maxAttempts]  Per-event attempt bound (>= 1).
    * @param {number} [deps.baseDelayMs]
    * @param {number} [deps.maxDelayMs]
    * @param {number} [deps.batchSize]
    * @param {Function} [deps.clock]
    * @param {Function} [deps.sleep]  Injectable for tests.
    * @param {object} [deps.logger]
+   * @param {Function} [deps.metrics]  Optional (name, labels) => void sink.
    * @param {Function} [deps.runWithTraceContext]  Optional tracing hook:
    *   `(carrier, fn) => Promise`. When provided, the handler runs inside the
    *   restored W3C trace context so downstream spans continue the originating
@@ -241,6 +289,7 @@ class OutboxDispatcher {
     clock,
     sleep,
     logger = console,
+    metrics,
     runWithTraceContext,
   }) {
     if (!db || typeof db.query !== 'function') {
@@ -251,21 +300,50 @@ class OutboxDispatcher {
     }
     this.db = db;
     this.handler = handler;
-    this.maxAttempts = maxAttempts;
+    this.maxAttempts = resolveMaxAttempts(maxAttempts);
     this.baseDelayMs = baseDelayMs;
     this.maxDelayMs = maxDelayMs;
     this.batchSize = batchSize;
     this.clock = clock;
     this.sleep = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.logger = logger;
+    this.metrics = typeof metrics === 'function' ? metrics : null;
     this.runWithTraceContext = typeof runWithTraceContext === 'function'
       ? runWithTraceContext
       : (carrier, fn) => fn();
   }
 
   /**
+   * Emit a metric. Labels are restricted to the event id and attempt count so
+   * no payload or credential material can leak into telemetry.
+   */
+  emitMetric(name, eventId, attempts) {
+    if (!this.metrics) return;
+    try {
+      this.metrics(name, { eventId, attempts });
+    } catch (_) {
+      // Metrics must never break dispatch.
+    }
+  }
+
+  /**
+   * Structured log line. Only event id, attempt count and the bound are
+   * included; error messages are passed through the logger's own formatting
+   * and never include payloads.
+   */
+  log(level, message, fields) {
+    if (!this.logger || typeof this.logger[level] !== 'function') return;
+    this.logger[level](message, fields);
+  }
+
+  /**
    * Claim a batch of due pending events using SELECT ... FOR UPDATE SKIP LOCKED
    * so concurrent dispatchers do not double-process rows.
+   *
+   * Rows are claimed in `next_attempt_at ASC, id ASC` order. This is a
+   * best-effort ordering hint only: a retried event is re-queued with a later
+   * `next_attempt_at` and may be overtaken by newer events for the same
+   * aggregate. Consumers must be idempotent on `(eventId, version)`.
    */
   async claimBatch(limit = this.batchSize) {
     const now = nowIso(this.clock);
@@ -289,9 +367,24 @@ class OutboxDispatcher {
   /**
    * Dispatch one event through the handler, applying bounded retries.
    * Returns { status, attempts }.
+   *
+   * Retry policy: on handler failure the event is re-queued as `pending` with
+   * `next_attempt_at = now + computeBackoffDelay(attempts)`, until
+   * `attempts >= maxAttempts`, at which point it becomes `failed`. Only the
+   * error message is persisted/logged — never the payload or trace context.
    */
   async dispatchEvent(event) {
+    if (event.status === OUTBOX_STATUS.PROCESSED) {
+      this.emitMetric(OUTBOX_METRICS.DISPATCH_SKIPPED, event.id, event.attempts || 0);
+      this.log('info', '[outbox] skipping already processed event', {
+        eventId: event.id,
+        attempts: event.attempts || 0,
+      });
+      return { status: OUTBOX_STATUS.PROCESSED, attempts: event.attempts || 0, skipped: true };
+    }
+
     const attempts = (event.attempts || 0) + 1;
+    this.emitMetric(OUTBOX_METRICS.DISPATCH_ATTEMPT, event.id, attempts);
     const traceContext = traceContextFromRow(event);
     try {
       const handlerEvent = {
@@ -314,6 +407,11 @@ class OutboxDispatcher {
           WHERE id = $4`,
         [OUTBOX_STATUS.PROCESSED, attempts, processedAt, event.id],
       );
+      this.emitMetric(OUTBOX_METRICS.DISPATCH_SUCCESS, event.id, attempts);
+      this.log('info', '[outbox] event processed', {
+        eventId: event.id,
+        attempts,
+      });
       return { status: OUTBOX_STATUS.PROCESSED, attempts };
     } catch (err) {
       const message = err && err.message ? String(err.message) : String(err);
@@ -327,11 +425,13 @@ class OutboxDispatcher {
             WHERE id = $5`,
           [OUTBOX_STATUS.FAILED, attempts, message, updatedAt, event.id],
         );
-        if (this.logger && typeof this.logger.error === 'function') {
-          this.logger.error(
-            `[outbox] event ${event.id} failed permanently after ${attempts} attempts: ${message}`,
-          );
-        }
+        this.emitMetric(OUTBOX_METRICS.DISPATCH_FAILED, event.id, attempts);
+        this.log('error', '[outbox] event failed permanently', {
+          eventId: event.id,
+          attempts,
+          maxAttempts: this.maxAttempts,
+          error: message,
+        });
         return { status: OUTBOX_STATUS.FAILED, attempts, error: message };
       }
 
@@ -352,6 +452,8 @@ class OutboxDispatcher {
           `[outbox] event ${event.id} attempt ${attempts} failed, retrying in ${delay}ms: ${message}`,
         );
       }
+      // Note: `message` is the handler's error message only; payloads and
+      // trace context are intentionally excluded from diagnostics.
       return { status: OUTBOX_STATUS.PENDING, attempts, error: message, retryInMs: delay };
     }
   }
@@ -392,6 +494,15 @@ class OutboxDispatcher {
 
 /**
  * Reconciliation report for stuck or failed outbox events.
+ *
+ * A row is "stuck" when it is still `pending` or `processing` and has not been
+ * updated for at least `stuckAfterMs`. Stuck rows are typically the result of a
+ * dispatcher crash between claim and completion; operators can reset them to
+ * `pending` (with `next_attempt_at = now`) to replay. `failed` rows have
+ * exhausted `maxAttempts` and require explicit replay.
+ *
+ * Returned rows include the stored payload; callers must treat the report as
+ * sensitive and avoid logging it verbatim.
  *
  * @param {object} params
  * @param {object} params.db
@@ -448,12 +559,14 @@ async function reconcileOutbox({
 
 module.exports = {
   OUTBOX_STATUS,
+  OUTBOX_METRICS,
   DEFAULT_MAX_ATTEMPTS,
   DEFAULT_BASE_DELAY_MS,
   DEFAULT_MAX_DELAY_MS,
   DEFAULT_BATCH_SIZE,
   DEFAULT_STUCK_AFTER_MS,
   computeBackoffDelay,
+  resolveMaxAttempts,
   parseTraceparent,
   normalizeTracestate,
   extractTraceContext,

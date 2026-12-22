@@ -1029,3 +1029,166 @@ describe('W3C trace context propagation (issue #636)', () => {
     expect(options.headers.traceparent).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
   });
 });
+
+describe('delivery ordering, retries and dead-lettering (issue #567)', () => {
+  const destination = {
+    id: 'wh-order',
+    username: 'merchant-order',
+    url: 'https://order.example.com/hook',
+    secret: 'test-webhook-signing-secret',
+  };
+
+  const makeEvent = (index) => ({
+    event: 'payment.received',
+    event_id: `eid-order-${index}`,
+    timestamp: '2026-08-25T12:00:00.000Z',
+    data: { amount: `${index}.00`, memo: 'private-memo-value' },
+  });
+
+  const makeJob = (index, attemptsMade = 0) => ({
+    data: { webhook: destination, payload: makeEvent(index) },
+    attemptsMade,
+  });
+
+  const makePrisma = () => ({
+    webhook: {
+      findUnique: jest.fn().mockResolvedValue({ failingSince: null }),
+      update: jest.fn().mockResolvedValue({}),
+    },
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    global.fetch = jest.fn();
+  });
+
+  afterEach(async () => {
+    await closeWebhookQueue();
+    delete global.fetch;
+  });
+
+  test('delivers events for a single destination in enqueue order', async () => {
+    const delivered = [];
+    global.fetch.mockImplementation((_url, options) => {
+      delivered.push(JSON.parse(options.body).event_id);
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    for (let i = 0; i < 4; i++) {
+      await processWebhookJob(makeJob(i), deps);
+    }
+
+    expect(delivered).toEqual([
+      'eid-order-0',
+      'eid-order-1',
+      'eid-order-2',
+      'eid-order-3',
+    ]);
+  });
+
+  test('retries a transient failure and succeeds on a later attempt', async () => {
+    global.fetch
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn() };
+
+    await expect(processWebhookJob(makeJob(1, 0), deps)).rejects.toThrow('HTTP 503');
+    await expect(processWebhookJob(makeJob(1, 1), deps)).resolves.toBeUndefined();
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(prisma.webhook.update).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { id: destination.id },
+      data: expect.objectContaining({ failingSince: null }),
+    }));
+  });
+
+  test('exhausting MAX_WEBHOOK_ATTEMPTS marks the delivery as dead-lettered', async () => {
+    global.fetch.mockResolvedValue({ ok: false, status: 500 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn() };
+
+    // attemptsMade is zero-based: the final attempt is MAX_WEBHOOK_ATTEMPTS - 1.
+    const finalAttempt = MAX_WEBHOOK_ATTEMPTS - 1;
+    await expect(processWebhookJob(makeJob(1, finalAttempt), deps)).rejects.toThrow('HTTP 500');
+
+    expect(prisma.webhook.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: destination.id },
+      data: expect.objectContaining({ failingSince: expect.any(Date) }),
+    }));
+  });
+
+  test('a duplicate delivery for the same event is not sent twice', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn() };
+
+    await processWebhookJob(makeJob(1), deps);
+    await processWebhookJob(makeJob(1), deps);
+
+    // The same event_id is delivered at most once per destination.
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('per-destination cap defers rather than drops concurrent deliveries', async () => {
+    let releaseFirst;
+    const firstInFlight = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    global.fetch
+      .mockImplementationOnce(() => firstInFlight.then(() => ({ ok: true, status: 200 })))
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    const first = processWebhookJob(makeJob(1), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = processWebhookJob(makeJob(2), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('signs outbound requests with a signature header that does not expose the secret', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = makePrisma();
+
+    await processWebhookJob(makeJob(1), { prisma, poolRunFn: jest.fn() });
+
+    const [, options] = global.fetch.mock.calls[0];
+    const signatureHeader = options.headers['x-webhook-signature'] || options.headers['X-Webhook-Signature'];
+    expect(signatureHeader).toEqual(expect.any(String));
+    expect(signatureHeader).not.toContain(destination.secret);
+  });
+
+  test('errors and logs do not leak the signing secret or private payload data', async () => {
+    global.fetch.mockResolvedValue({ ok: false, status: 500 });
+    const prisma = makePrisma();
+    const logSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    let caught;
+    try {
+      await processWebhookJob(makeJob(1), { prisma, poolRunFn: jest.fn() });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeDefined();
+    const serialized = `${caught.message} ${JSON.stringify(caught)}`;
+    expect(serialized).not.toContain(destination.secret);
+    expect(serialized).not.toContain('private-memo-value');
+
+    for (const call of logSpy.mock.calls) {
+      const line = call.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ');
+      expect(line).not.toContain(destination.secret);
+      expect(line).not.toContain('private-memo-value');
+    }
+
+    logSpy.mockRestore();
+  });
+});

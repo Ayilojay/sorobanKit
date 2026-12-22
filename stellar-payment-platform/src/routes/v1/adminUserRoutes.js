@@ -6,6 +6,8 @@ const { parsePagination, paginatedResponse, parseCursorQuery, paginateByKeyset, 
 
 module.exports = (router, adminAuth, getPrisma) => {
   // ── GET /admin/users/blocked ─────────────────────────────────────────────
+  // Permission: admin:read (see docs/admin-permission-matrix.md).
+  // Denials are produced by adminAuth('read') and never include account data.
   router.get('/admin/users/blocked', adminAuth('read'), asyncHandler(async (req, res, next) => {
     const { prisma } = getPrisma();
     const { search, cursor, page } = req.query;
@@ -25,7 +27,7 @@ module.exports = (router, adminAuth, getPrisma) => {
       // Keyset (cursor) pagination
       const { limit, cursor: parsedCursor, invalid } = parseCursorQuery(req.query);
       if (invalid) {
-        return next(new ApiError('INVALID_INPUT', 'Invalid cursor'));
+        return next(new ApiError('INVALID_INPUT', 'Invalid cursor: use the nextCursor value returned by a previous response'));
       }
 
       if (parsedCursor) {
