@@ -127,6 +127,7 @@ function Dashboard({
     bgColor: "#F3F4F6",
   });
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
 
   // Centralized focus + live-region announcements. Background refreshes pass
   // `{ background: true }` so they never steal focus from the user.
@@ -657,6 +658,41 @@ function Dashboard({
         <p id="amount-hint" className="field-hint">
           Enter an amount with up to 7 decimal places.
         </p>
+
+        <div className="advanced-options">
+          <button
+            type="button"
+            className="advanced-options-toggle"
+            aria-expanded={showAdvancedOptions}
+            aria-controls="advanced-payment-options"
+            onClick={() => setShowAdvancedOptions((prev) => !prev)}
+            data-testid="dashboard-advanced-options-toggle"
+          >
+            {showAdvancedOptions ? "Hide" : "Show"} advanced payment options
+          </button>
+          {showAdvancedOptions && (
+            <div
+              id="advanced-payment-options"
+              className="advanced-options-panel"
+              data-testid="dashboard-advanced-options-panel"
+            >
+              <dl className="confirm-details">
+                <dt>Network</dt>
+                <dd>Stellar Testnet</dd>
+                <dt>Asset</dt>
+                <dd>
+                  XLM routed through contract {TOKEN_ADDRESS.slice(0, 6)}…{TOKEN_ADDRESS.slice(-4)}
+                </dd>
+                <dt>Fee</dt>
+                <dd>0.4% of the amount, capped at 30 XLM.</dd>
+              </dl>
+              <p className="field-hint">
+                If a payment fails, no funds are sent. Check History before you
+                try again so you do not pay twice.
+              </p>
+            </div>
+          )}
+        </div>
 
         {draftRestored && (
           <PartialDataNotice

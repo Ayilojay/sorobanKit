@@ -20,6 +20,15 @@ The payment history view can export the currently filtered result set as a CSV d
 - Account and network changes cancel or discard any in-flight export so data from a previous account or network cannot leak into a download.
 - Export errors surface an actionable message in the dashboard without exposing credentials, signing material, or private payloads.
 
+## Advanced payment options
+
+The payment form uses progressive disclosure for advanced payment options. The
+network, asset contract, fee, and failure recovery guidance stay hidden behind
+a collapsed **Show advanced payment options** control (`aria-expanded`), so the
+main flow keeps only recipient and amount visible on mobile and desktop. The
+panel opens in place without changing the payment flow or the submitted
+contract arguments, and closes again with **Hide advanced payment options**.
+
 ## Sharing payment receipts
 
 Each payment receipt in the payment history view exposes a browser share action so a receipt can be shared through the platform share sheet.
