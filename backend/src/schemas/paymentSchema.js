@@ -112,6 +112,64 @@ export function assertWebhookTransition(from, to) {
   return toStatus;
 }
 
+// Default decimal scale per asset code. Assets not listed fall back to the
+// Stellar network default of 7 decimal places. Callers may override the scale
+// explicitly (e.g. from asset metadata) via `assertAmountPrecision`.
+export const DEFAULT_ASSET_SCALE = 7;
+
+export const ASSET_SCALES = Object.freeze({
+  XLM: 7,
+  USDC: 6,
+  USDT: 6,
+});
+
+/**
+ * Resolve the decimal scale for an asset code. Returns `undefined` when the
+ * asset is unknown and no explicit scale was supplied, so callers can decide
+ * whether to reject or fall back.
+ */
+export function resolveAssetScale(asset, explicitScale) {
+  if (Number.isInteger(explicitScale) && explicitScale >= 0) return explicitScale;
+  if (typeof asset !== 'string') return undefined;
+  const code = asset.trim().toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(ASSET_SCALES, code)) return ASSET_SCALES[code];
+  return DEFAULT_ASSET_SCALE;
+}
+
+/**
+ * Count fractional digits in a decimal string. Returns `undefined` for values
+ * that are not a plain non-negative decimal (e.g. scientific notation, NaN).
+ */
+export function countFractionalDigits(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return undefined;
+  const dot = trimmed.indexOf('.');
+  return dot === -1 ? 0 : trimmed.length - dot - 1;
+}
+
+/**
+ * Assert that an amount string does not exceed the selected asset's scale.
+ * Throws an actionable error when precision is too high or the value is not a
+ * plain decimal string.
+ */
+export function assertAmountPrecision(amount, asset, explicitScale) {
+  const scale = resolveAssetScale(asset, explicitScale);
+  if (scale === undefined) {
+    throw new Error(`Unknown asset scale for asset: ${String(asset)}`);
+  }
+  const digits = countFractionalDigits(amount);
+  if (digits === undefined) {
+    throw new Error('Amount must be a plain decimal string');
+  }
+  if (digits > scale) {
+    throw new Error(
+      `Amount precision exceeds ${scale} decimal place(s) allowed for ${String(asset).trim().toUpperCase()}`,
+    );
+  }
+  return scale;
+}
+
 const paymentStatusSchema = z
   .string()
   .transform((val, ctx) => {
@@ -126,15 +184,45 @@ const paymentStatusSchema = z
     return normalized;
   });
 
-export const paymentSchema = z.object({
-  destinationAddress: stellarAddress,
-  amount: z
-    .string()
-    .min(1, 'Amount is required')
-    .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
-  asset: z.string().min(1, 'Asset is required'),
-  memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
-});
+const amountSchema = z
+  .string()
+  .min(1, 'Amount is required')
+  .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number');
+
+export const paymentSchema = z
+  .object({
+    destinationAddress: stellarAddress,
+    amount: amountSchema,
+    asset: z.string().min(1, 'Asset is required'),
+    memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
+  })
+  .superRefine((data, ctx) => {
+    const digits = countFractionalDigits(data.amount);
+    if (digits === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: 'Amount must be a plain decimal string',
+      });
+      return;
+    }
+    const scale = resolveAssetScale(data.asset);
+    if (scale === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['asset'],
+        message: `Unknown asset scale for asset: ${data.asset}`,
+      });
+      return;
+    }
+    if (digits > scale) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: `Amount precision exceeds ${scale} decimal place(s) allowed for ${data.asset.trim().toUpperCase()}`,
+      });
+    }
+  });
 
 // Runtime schema for payment API responses returned by the dashboard client.
 // Mirrors the PaymentResponse shape in docs/openapi.json so contract drift is
@@ -143,10 +231,7 @@ export const paymentResponseSchema = z.object({
   id: z.string().min(1, 'Payment id is required'),
   status: paymentStatusSchema,
   destinationAddress: stellarAddress,
-  amount: z
-    .string()
-    .min(1, 'Amount is required')
-    .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
+  amount: amountSchema,
   asset: z.string().min(1, 'Asset is required'),
   memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
   transactionHash: z.string().min(1).optional(),
@@ -204,17 +289,6 @@ export const PAYMENT_GLOSSARY = Object.freeze({
   DestinationAddress:
     'The recipient Stellar account, validated as an Ed25519 public key via StrKey.',
   Amount:
-    'Positive decimal value encoded as a string to avoid floating-point precision loss.',
+    'Positive decimal value encoded as a string to avoid floating-point precision loss. Fractional digits must not exceed the selected asset scale.',
   Asset: 'The asset code being transferred (e.g. XLM, USDC).',
-  Memo: 'Optional free-text note attached to a payment, limited to 28 characters.',
-  TransactionHash:
-    'Stellar transaction hash recorded once a payment is submitted on-chain; absent until then.',
-  Cursor:
-    'Opaque token returned by the list endpoint to fetch the next page of payments.',
-  WebhookStatus:
-    'Canonical delivery state of a webhook notification: received, processing, delivered, or failed.',
-  WebhookTransition:
-    'An allowed move between WebhookStatus values; disallowed moves are rejected by assertWebhookTransition.',
 });
-
-export default paymentSchema;

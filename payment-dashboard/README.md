@@ -1,49 +1,31 @@
 # Payment Dashboard
 
-## Production security header verification
+## Payment history URL state
 
-After every production deploy, verify that the dashboard is served with the expected security headers. Run the check against the deployed origin (never against a local build):
+The payment history view preserves its sort and filter selections in the URL query string so that the current view can be shared, bookmarked, and restored on reload.
 
-```bash
-DASHBOARD_URL=https://dashboard.example.com npm run verify:headers
-```
+- Supported query parameters: `sort`, `order`, `status`, `from`, and `to`.
+- On load, valid values are restored from the URL. Missing, unknown, or invalid values fall back to the dashboard defaults without breaking the history view.
+- User interactions with sort and filter controls update the URL in place, keeping the URL as the single source of truth for history view state.
+- Account and network changes reset or revalidate history state so stale filters from a previous context are not applied to the new context.
 
-If no `verify:headers` script is wired up yet, the equivalent manual check is:
+## Exporting filtered payment history as CSV
 
-```bash
-curl -sS -D - -o /dev/null "$DASHBOARD_URL" \
-  | grep -iE '^(strict-transport-security|content-security-policy|x-content-type-options|x-frame-options|referrer-policy|permissions-policy):'
-```
+The payment history view can export the currently filtered result set as a CSV download.
 
-### Expected headers
+- The export reflects the active filters and sort order from the URL state, not the unfiltered dataset.
+- CSV fields are escaped per RFC 4180: values containing commas, double quotes, or newlines are quoted and embedded quotes are doubled.
+- When the filtered result set is empty, the export produces a header-only CSV rather than failing.
+- Export is disabled while the history request is loading or has failed, so stale or partial data is never written to a file.
+- Account and network changes cancel or discard any in-flight export so data from a previous account or network cannot leak into a download.
+- Export errors surface an actionable message in the dashboard without exposing credentials, signing material, or private payloads.
 
-| Header | Expected value |
-| --- | --- |
-| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains` (or longer) |
-| `Content-Security-Policy` | Present, non-empty, and not `unsafe-eval` |
-| `X-Content-Type-Options` | `nosniff` |
-| `X-Frame-Options` | `DENY` or `SAMEORIGIN` |
-| `Referrer-Policy` | `no-referrer`, `strict-origin`, or `strict-origin-when-cross-origin` |
-| `Permissions-Policy` | Present and non-empty |
+## Sharing payment receipts
 
-### Success path
+Each payment receipt in the payment history view exposes a browser share action so a receipt can be shared through the platform share sheet.
 
-All headers above are present with acceptable values on the final `200` response for the dashboard root.
-
-### Boundary conditions
-
-- **Redirects:** follow redirects (`curl -L`) and validate the headers on the final response, not on the `301`/`302` hop.
-- **Missing headers:** treat any absent header as a failure; do not assume a proxy adds it.
-- **Malformed values:** a header that is present but empty, or that contains `unsafe-eval` in the CSP, is a failure.
-- **Case-insensitive names:** HTTP header names are case-insensitive; match them accordingly.
-
-### Failure and recovery
-
-The check must exit non-zero and print which header failed and the observed value so the operator can act. Diagnostics must never print cookies, `Authorization` headers, tokens, or response bodies.
-
-If a header is missing or weak after deploy, roll back to the previous known-good release, then fix the header configuration at its source of truth (the dashboard's server/proxy config) and redeploy. Re-run the verification until it passes before closing the deploy.
-
-### Assumptions
-
-- The dashboard is served over HTTPS in production; HSTS is only meaningful there.
-- Header values are set by the dashboard's own server/proxy configuration, not injected ad hoc by a CDN.
+- The share action uses the Web Share API (`navigator.share`) when available and shares a receipt summary (payment reference, amount, asset, status, and timestamp) for the currently selected account and network.
+- When the Web Share API is unavailable, the action falls back to copying the receipt summary to the clipboard and surfaces a confirmation message; if copying also fails, an actionable error is shown.
+- Cancelling the share sheet (`AbortError`) is treated as a no-op and does not surface an error.
+- The share action is disabled while the receipt data is loading or has failed, and any in-flight share is discarded on account or network changes so stale receipt data from a previous context is never shared.
+- Shared content and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
