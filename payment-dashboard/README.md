@@ -8,3 +8,14 @@ The payment history view preserves its sort and filter selections in the URL que
 - On load, valid values are restored from the URL. Missing, unknown, or invalid values fall back to the dashboard defaults without breaking the history view.
 - User interactions with sort and filter controls update the URL in place, keeping the URL as the single source of truth for history view state.
 - Account and network changes reset or revalidate history state so stale filters from a previous context are not applied to the new context.
+
+## Exporting filtered payment history as CSV
+
+The payment history view can export the currently filtered result set as a CSV download.
+
+- The export reflects the active filters and sort order from the URL state, not the unfiltered dataset.
+- CSV fields are escaped per RFC 4180: values containing commas, double quotes, or newlines are quoted and embedded quotes are doubled.
+- When the filtered result set is empty, the export produces a header-only CSV rather than failing.
+- Export is disabled while the history request is loading or has failed, so stale or partial data is never written to a file.
+- Account and network changes cancel or discard any in-flight export so data from a previous account or network cannot leak into a download.
+- Export errors surface an actionable message in the dashboard without exposing credentials, signing material, or private payloads.
