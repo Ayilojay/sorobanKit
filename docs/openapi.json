@@ -1452,7 +1452,7 @@
         }
       },
       "TooManyRequests": {
-        "description": "Rate limit exceeded for the calling API key (or the per-client connection limit was exceeded). The response carries `Retry-After` (seconds until the current window resets) and `X-RateLimit-*` headers describing the effective policy. Clients should wait at least `Retry-After` seconds before retrying; the error code is `RATE_LIMITED` with `retryable: true`.",
+        "description": "Rate limit or connection limit exceeded for this client. The response carries a `Retry-After` header (delta-seconds) and a structured `error.retryAfter` object with the same guidance. Clients should wait at least `retryAfter.retryAfterSeconds` (or until `retryAfter.resetAt`) before retrying, and should reuse the same `X-Idempotency-Key` when retrying state-changing requests. This is an additive, backward-compatible change: existing clients that only read `error.code`/`error.retryable` continue to work.",
         "headers": {
           "Retry-After": { "$ref": "#/components/headers/RetryAfterHeader" },
           "X-RateLimit-Limit": { "$ref": "#/components/headers/RateLimitLimitHeader" },
@@ -1490,8 +1490,9 @@
         "schema": { "type": "string" }
       },
       "RetryAfterHeader": {
-        "description": "Seconds the client should wait before retrying. Present on `429` responses.",
-        "schema": { "type": "integer", "minimum": 0 }
+        "description": "Standard RFC 9110 `Retry-After` header, expressed as delta-seconds (non-negative integer). Present on `429 Too Many Requests` responses and mirrors `error.retryAfter.retryAfterSeconds`. Clients should wait at least this many seconds before retrying.",
+        "schema": { "type": "integer", "minimum": 0 },
+        "example": 30
       },
       "RateLimitLimitHeader": {
         "description": "Effective request limit for the calling API key within its rate-limit window.",
@@ -1702,6 +1703,37 @@
                   "properties": {
                     "field": { "type": "string" },
                     "message": { "type": "string" }
+                  }
+                }
+              },
+              "retryAfter": {
+                "type": "object",
+                "description": "Structured retry guidance, present when `code` is `RATE_LIMITED` (and on other retryable throttling responses). Additive field: clients that ignore it keep working. `retryAfterSeconds` is the minimum delay before retrying and matches the `Retry-After` response header; `resetAt` is the RFC 3339 timestamp at which the current rate-limit window resets. When both are present they describe the same instant; clients should prefer `retryAfterSeconds` for scheduling and may use `resetAt` for display.",
+                "required": ["retryAfterSeconds"],
+                "properties": {
+                  "retryAfterSeconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Minimum number of seconds to wait before retrying. Mirrors the `Retry-After` header."
+                  },
+                  "resetAt": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "RFC 3339 timestamp at which the rate-limit window resets and requests may succeed again."
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Configured request limit for the current window, when known."
+                  },
+                  "remaining": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Remaining requests in the current window (typically 0 on a 429), when known."
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "Opaque identifier of the throttled scope (e.g. endpoint or connection class). Never contains credentials or account secrets."
                   }
                 }
               }
