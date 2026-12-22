@@ -205,16 +205,52 @@ export const PAYMENT_GLOSSARY = Object.freeze({
     'The recipient Stellar account, validated as an Ed25519 public key via StrKey.',
   Amount:
     'Positive decimal value encoded as a string to avoid floating-point precision loss.',
-  Asset: 'The asset code being transferred (e.g. XLM, USDC).',
-  Memo: 'Optional free-text note attached to a payment, limited to 28 characters.',
-  TransactionHash:
-    'Stellar transaction hash recorded once a payment is submitted on-chain; absent until then.',
-  Cursor:
-    'Opaque token returned by the list endpoint to fetch the next page of payments.',
-  WebhookStatus:
-    'Canonical delivery state of a webhook notification: received, processing, delivered, or failed.',
-  WebhookTransition:
-    'An allowed move between WebhookStatus values; disallowed moves are rejected by assertWebhookTransition.',
+  Asset: 'The asset code being transferred, e.g. XLM or USDC.',
+  Fee:
+    'The network fee charged to submit the payment, expressed in stroops (1 XLM = 10,000,000 stroops).',
+  FeeBreakdown:
+    'A human-readable, itemized view of how the total fee was calculated (base fee, operation count, total).',
 });
 
-export default paymentSchema;
+/**
+ * Build a human-readable fee breakdown for a payment.
+ *
+ * Stellar charges a base fee per operation; the total fee is
+ * `baseFee * operationCount`. This helper returns both the raw numeric
+ * values and pre-formatted display strings so the dashboard can render the
+ * breakdown without duplicating the calculation.
+ *
+ * @param {object} params
+ * @param {number|string} params.baseFee - Base fee in stroops (>= 0).
+ * @param {number} [params.operationCount=1] - Number of operations (>= 1).
+ * @param {string} [params.asset='XLM'] - Asset code used for display.
+ * @returns {{baseFee:number,operationCount:number,totalFee:number,asset:string,lines:Array<{label:string,value:string}>,summary:string}}
+ */
+export function buildFeeBreakdown({ baseFee, operationCount = 1, asset = 'XLM' } = {}) {
+  const parsedBaseFee = Number(baseFee);
+  if (!Number.isFinite(parsedBaseFee) || parsedBaseFee < 0) {
+    throw new Error('Invalid base fee: must be a non-negative number');
+  }
+  const parsedOperationCount = Number(operationCount);
+  if (!Number.isInteger(parsedOperationCount) || parsedOperationCount < 1) {
+    throw new Error('Invalid operation count: must be a positive integer');
+  }
+  const totalFee = parsedBaseFee * parsedOperationCount;
+  const formatStroops = (stroops) => `${(stroops / 10_000_000).toFixed(7)} ${asset}`;
+  const lines = [
+    { label: 'Base fee', value: formatStroops(parsedBaseFee) },
+    { label: 'Operations', value: String(parsedOperationCount) },
+    { label: 'Total fee', value: formatStroops(totalFee) },
+  ];
+  const summary = `${formatStroops(parsedBaseFee)} x ${parsedOperationCount} operation${
+    parsedOperationCount === 1 ? '' : 's'
+  } = ${formatStroops(totalFee)}`;
+  return {
+    baseFee: parsedBaseFee,
+    operationCount: parsedOperationCount,
+    totalFee,
+    asset,
+    lines,
+    summary,
+  };
+}
