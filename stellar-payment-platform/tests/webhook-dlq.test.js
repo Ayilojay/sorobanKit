@@ -290,6 +290,27 @@ describe('moveToDLQ', () => {
     expect(createData.replayed).toBe(false);
     expect(createData.failureReason).toContain('exhausted');
   });
+
+  it('does not persist the webhook secret in the DLQ failure reason', async () => {
+    const oldDate = new Date();
+    oldDate.setDate(oldDate.getDate() - 5);
+
+    const webhook = {
+      id: 'wh-1',
+      username: 'alice',
+      url: 'https://example.com/hook',
+      secret: 'super-secret-signing-material',
+      failingSince: oldDate,
+    };
+
+    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-1', webhookId: 'wh-1' });
+    prisma.webhook.update.mockResolvedValue({});
+
+    await moveToDLQ(prisma, async () => {}, webhook);
+
+    const createData = prisma.webhookDLQ.create.mock.calls[0][0].data;
+    expect(createData.failureReason).not.toContain(webhook.secret);
+  });
 });
 
 describe('listDLQEntries', () => {
@@ -352,6 +373,79 @@ describe('replayFromDLQ', () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toBe('DLQ entry not found');
+  });
+
+  it('returns an actionable error without leaking the webhook secret when delivery fails', async () => {
+    const entry = {
+      id: 'dlq-1',
+      webhookId: 'wh-1',
+      webhookUrl: 'https://example.com/hook',
+      webhookSecret: 'super-secret-signing-material',
+      eventPayload: JSON.stringify({ event: 'payment.received', amount: '10.00' }),
+      replayed: false,
+      deliveryAttempts: 0,
+    };
+
+    prisma.webhookDLQ.findUnique.mockResolvedValue(entry);
+    prisma.webhookDLQ.update.mockResolvedValue({ ...entry, deliveryAttempts: 1 });
+    global.fetch.mockRejectedValue(new Error('Connection refused'));
+
+    const result = await replayFromDLQ(prisma, async () => {}, 'dlq-1');
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('Connection refused');
+    expect(result.error).not.toContain(entry.webhookSecret);
+    expect(result.error).not.toContain('payment.received');
+    expect(result.error).not.toContain('10.00');
+  });
+
+  it('does not mark the entry replayed when replay delivery fails', async () => {
+    const entry = {
+      id: 'dlq-1',
+      webhookId: 'wh-1',
+      webhookUrl: 'https://example.com/hook',
+      webhookSecret: 'secret-abc',
+      eventPayload: JSON.stringify({ event: 'test' }),
+      replayed: false,
+      deliveryAttempts: 0,
+    };
+
+    prisma.webhookDLQ.findUnique.mockResolvedValue(entry);
+    prisma.webhookDLQ.update.mockResolvedValue({ ...entry, deliveryAttempts: 1 });
+    global.fetch.mockRejectedValue(new Error('Connection refused'));
+
+    const result = await replayFromDLQ(prisma, async () => {}, 'dlq-1');
+
+    expect(result.ok).toBe(false);
+    const updateCall = prisma.webhookDLQ.update.mock.calls[0][0];
+    expect(updateCall.data.replayed).not.toBe(true);
+    expect(updateCall.data.replayedAt).toBeUndefined();
+  });
+
+  it('allows a failed replay to be retried and succeed once the endpoint recovers', async () => {
+    const entry = {
+      id: 'dlq-1',
+      webhookId: 'wh-1',
+      webhookUrl: 'https://example.com/hook',
+      webhookSecret: 'secret-abc',
+      eventPayload: JSON.stringify({ event: 'test' }),
+      replayed: false,
+      deliveryAttempts: 0,
+    };
+
+    prisma.webhookDLQ.findUnique.mockResolvedValue(entry);
+    prisma.webhookDLQ.update.mockResolvedValue({ ...entry, deliveryAttempts: 1 });
+    global.fetch.mockRejectedValueOnce(new Error('Connection refused'));
+
+    const failed = await replayFromDLQ(prisma, async () => {}, 'dlq-1');
+    expect(failed.ok).toBe(false);
+
+    // Endpoint recovers; the same entry can be replayed again.
+    global.fetch.mockResolvedValueOnce({ ok: true, status: 200 });
+    const recovered = await replayFromDLQ(prisma, async () => {}, 'dlq-1');
+
+    expect(recovered).toEqual({ ok: true });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 
   it('returns error for already-replayed DLQ entry', async () => {
@@ -612,9 +706,12 @@ describe('outbox integration with DLQ (#391)', () => {
 
     expect(result.ok).toBe(false);
     expect(result.error).toContain('Connection refused');
+    expect(result.error).not.toContain(entry.webhookSecret);
+    expect(result.error).not.toContain('payment.received');
     expect(prisma.outboxEvent.updateMany).not.toHaveBeenCalled();
     const updateCall = prisma.webhookDLQ.update.mock.calls[0][0];
     expect(updateCall.data.deliveryAttempts).toBe(2);
+    expect(updateCall.data.replayed).not.toBe(true);
   });
 
   it('returns an error when the outbox-backed DLQ entry does not exist', async () => {

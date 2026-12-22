@@ -136,6 +136,13 @@ describe('admin block idempotency', () => {
     expect(second.headers['x-idempotent-replay']).toBeUndefined();
     // Mismatched fingerprint must not re-run the business command.
     expect(mockUserUpdateMany).toHaveBeenCalledTimes(1);
+    // The conflict must be actionable and must not echo the admin API key or
+    // the account data from either request.
+    const serialized = JSON.stringify(second.body);
+    expect(serialized).not.toContain('test-admin-key');
+    expect(serialized).not.toContain('GABC');
+    expect(serialized).not.toContain('GDIFFERENT');
+    expect(serialized.toLowerCase()).toMatch(/idempotency|fingerprint|key/);
   });
 
   test('distinct keys run the handler again', async () => {
@@ -156,6 +163,27 @@ describe('admin block idempotency', () => {
     expect(mockIdempotencyCreate).toHaveBeenCalledTimes(2);
   });
 
+  test('replayed responses do not leak the admin API key or account data', async () => {
+    const app = buildApp();
+
+    const first = await request(app)
+      .post('/admin/block')
+      .set('x-api-key', 'test-admin-key')
+      .set(IDEMPOTENCY_HEADER, 'block-key-redact')
+      .send({ address: 'GABC' });
+
+    const second = await request(app)
+      .post('/admin/block')
+      .set('x-api-key', 'test-admin-key')
+      .set(IDEMPOTENCY_HEADER, 'block-key-redact')
+      .send({ address: 'GABC' });
+
+    expect(second.headers['x-idempotent-replay']).toBe('true');
+    expect(JSON.stringify(second.body)).not.toContain('test-admin-key');
+    expect(JSON.stringify(second.body)).not.toContain('alice*stellar');
+    expect(second.body).toEqual(first.body);
+  });
+
   test('ignores idempotency key on read-only admin GET endpoints', async () => {
     const app = buildApp();
 
@@ -173,5 +201,19 @@ describe('admin block idempotency', () => {
     // Read-only endpoints must not touch idempotency storage.
     expect(mockIdempotencyCreate).not.toHaveBeenCalled();
     expect(mockIdempotencyFindUnique).not.toHaveBeenCalled();
+  });
+
+  test('rejects a missing admin API key without exposing the expected key', async () => {
+    const app = buildApp();
+
+    const res = await request(app)
+      .post('/admin/block')
+      .set(IDEMPOTENCY_HEADER, 'block-key-unauth')
+      .send({ address: 'GABC' });
+
+    expect(res.status).toBe(401);
+    expect(mockUserUpdateMany).not.toHaveBeenCalled();
+    expect(mockIdempotencyCreate).not.toHaveBeenCalled();
+    expect(JSON.stringify(res.body)).not.toContain('test-admin-key');
   });
 });
