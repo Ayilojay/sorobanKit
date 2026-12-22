@@ -1,4 +1,168 @@
 groups:
+  - name: stellar-tags-request-deadlines
+    rules:
+      # Reporting queries run under a per-request deadline. When a query is
+      # cancelled because the deadline elapsed, the API returns a stable
+      # timeout error instead of holding the connection open. A sustained
+      # rate of deadline exceedances means reporting queries are too slow
+      # for the configured deadline (or the database is degraded).
+      #
+      # Metric contract (low cardinality only; no user identifiers):
+      #   stellar_tags_stats_query_deadline_exceeded_total{query}
+      #     query: bounded query name (e.g. "registrations_summary",
+      #            "payments_summary"), never a raw SQL string or parameters.
+      - alert: StellarTagsStatsQueryDeadlineExceeded
+        expr: |
+          sum by (query) (
+            increase(stellar_tags_stats_query_deadline_exceeded_total[10m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: stellar-tags
+          component: reporting
+          owner: registrations-team
+        annotations:
+          summary: "Reporting query {{ $labels.query }} exceeded its request deadline"
+          description: >-
+            Reporting query {{ $labels.query }} has been cancelled by its
+            request deadline within the last 10 minutes ({{ $value }} times).
+            Clients receive a stable timeout error. Check query plans, indexes,
+            and database load; consider raising the deadline only after the
+            query itself has been optimised. See docs/slo.md.
+
+      - alert: StellarTagsStatsQueryDeadlineExceededCritical
+        expr: |
+          sum by (query) (
+            increase(stellar_tags_stats_query_deadline_exceeded_total[10m])
+          ) > 50
+        for: 5m
+        labels:
+          severity: critical
+          service: stellar-tags
+          component: reporting
+          owner: registrations-team
+        annotations:
+          summary: "Reporting query {{ $labels.query }} is repeatedly hitting its deadline"
+          description: >-
+            Reporting query {{ $labels.query }} has exceeded its request
+            deadline more than 50 times in the last 10 minutes ({{ $value }}
+            times). Reporting endpoints are effectively unavailable for slow
+            queries. Investigate database saturation and query performance
+            immediately. See docs/slo.md.
+
+  - name: stellar-tags-webhook-concurrency
+    rules:
+      # Webhook delivery workers are bounded per destination. When a
+      # destination's concurrency limit is reached, additional deliveries
+      # wait for a slot rather than opening unbounded connections. Sustained
+      # throttling indicates a slow or failing destination (or a limit that
+      # is too low for the destination's volume).
+      #
+      # Metric contract (low cardinality only; no user identifiers):
+      #   stellar_tags_webhook_destination_throttled_total
+      #     No destination identifier label: destination URLs and IDs are
+      #     tenant data and must not be exported as Prometheus labels.
+      - alert: StellarTagsWebhookDestinationThrottling
+        expr: |
+          sum(rate(stellar_tags_webhook_destination_throttled_total[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: stellar-tags
+          component: webhooks
+          owner: payments-team
+        annotations:
+          summary: "Webhook deliveries are being throttled by per-destination concurrency limits"
+          description: >-
+            Webhook deliveries have been waiting on per-destination
+            concurrency slots at more than 0.1/s for over 10 minutes (current:
+            {{ $value }}/s). This usually means one or more destinations are
+            slow or failing, or the per-destination concurrency limit is too
+            low for the delivery volume. Check webhook delivery latency and
+            destination error rates. See docs/slo.md.
+
+      - alert: StellarTagsWebhookDestinationThrottlingCritical
+        expr: |
+          sum(rate(stellar_tags_webhook_destination_throttled_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: critical
+          service: stellar-tags
+          component: webhooks
+          owner: payments-team
+        annotations:
+          summary: "Webhook delivery throughput is severely limited by destination concurrency"
+          description: >-
+            Webhook deliveries have been waiting on per-destination
+            concurrency slots at more than 1/s for over 5 minutes (current:
+            {{ $value }}/s). Delivery backlogs are likely growing. Identify
+            the slow destination(s) from delivery logs and consider raising
+            the per-destination concurrency limit or pausing failing
+            destinations. See docs/slo.md.
+
+  - name: stellar-tags-rate-limits
+    rules:
+      # Rate-limit decisions are recorded with structured state (allowed vs
+      # denied, and the limiter that made the decision). A rising denial rate
+      # can indicate abuse, a misconfigured client, or limits that are too
+      # tight for legitimate traffic.
+      #
+      # Metric contract (low cardinality only; no user identifiers):
+      #   stellar_tags_rate_limit_decisions_total{limiter,decision}
+      #     limiter: bounded limiter name (e.g. "registration", "federation",
+      #              "payment"), never a client IP, account ID, or raw path.
+      #     decision: "allowed" or "denied".
+      - alert: StellarTagsRateLimitDenialRateHigh
+        expr: |
+          (
+            sum by (limiter) (rate(stellar_tags_rate_limit_decisions_total{decision="denied"}[5m]))
+            /
+            sum by (limiter) (rate(stellar_tags_rate_limit_decisions_total[5m]))
+          ) > 0.25
+          and
+          sum by (limiter) (rate(stellar_tags_rate_limit_decisions_total{decision="denied"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: stellar-tags
+          component: rate-limiter
+          owner: registrations-team
+        annotations:
+          summary: "Rate-limit denials above 25% for limiter {{ $labels.limiter }}"
+          description: >-
+            More than 25% of rate-limit decisions for limiter
+            {{ $labels.limiter }} have been denials for over 10 minutes
+            (current denial ratio: {{ $value | humanizePercentage }}). This
+            may indicate abuse, a misconfigured client, or limits that are too
+            tight for legitimate traffic. Review denial diagnostics and
+            consider adjusting the limit. See docs/slo.md.
+
+      - alert: StellarTagsRateLimitDenialRateCritical
+        expr: |
+          (
+            sum by (limiter) (rate(stellar_tags_rate_limit_decisions_total{decision="denied"}[5m]))
+            /
+            sum by (limiter) (rate(stellar_tags_rate_limit_decisions_total[5m]))
+          ) > 0.75
+          and
+          sum by (limiter) (rate(stellar_tags_rate_limit_decisions_total{decision="denied"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: critical
+          service: stellar-tags
+          component: rate-limiter
+          owner: registrations-team
+        annotations:
+          summary: "Rate-limit denials above 75% for limiter {{ $labels.limiter }}"
+          description: >-
+            More than 75% of rate-limit decisions for limiter
+            {{ $labels.limiter }} have been denials for over 5 minutes
+            (current denial ratio: {{ $value | humanizePercentage }}). The
+            limiter is effectively rejecting most traffic. Confirm whether
+            this is an attack or a misconfiguration before raising limits.
+            See docs/slo.md.
+
   - name: stellar-tags-db-pool
     rules:
       - alert: StellarTagsDBPoolWaiting

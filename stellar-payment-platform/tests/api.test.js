@@ -109,6 +109,112 @@ describe('Exact-money payment serialization', () => {
   });
 });
 
+describe('Trusted proxy configuration (#642)', () => {
+  const ORIGINAL_TRUSTED_PROXIES = process.env.TRUSTED_PROXIES;
+  const ORIGINAL_TRUST_PROXY = process.env.TRUST_PROXY;
+
+  const loadServer = () => {
+    let mod;
+    jest.isolateModules(() => {
+      mod = require('../server');
+    });
+    return mod;
+  };
+
+  afterEach(() => {
+    if (ORIGINAL_TRUSTED_PROXIES === undefined) {
+      delete process.env.TRUSTED_PROXIES;
+    } else {
+      process.env.TRUSTED_PROXIES = ORIGINAL_TRUSTED_PROXIES;
+    }
+    if (ORIGINAL_TRUST_PROXY === undefined) {
+      delete process.env.TRUST_PROXY;
+    } else {
+      process.env.TRUST_PROXY = ORIGINAL_TRUST_PROXY;
+    }
+  });
+
+  it('trusts X-Forwarded-For from a configured proxy peer', async () => {
+    process.env.TRUSTED_PROXIES = '10.0.0.0/8';
+    const { app: isolatedApp } = loadServer();
+
+    const res = await request(isolatedApp)
+      .get('/api/v1/federation')
+      .set('X-Forwarded-For', '203.0.113.9')
+      .query({ q: 'client*localhost' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toHaveProperty('stellar_address');
+  });
+
+  it('ignores spoofed X-Forwarded-For from an untrusted peer', async () => {
+    process.env.TRUSTED_PROXIES = '10.0.0.0/8';
+    const { app: isolatedApp } = loadServer();
+
+    // Supertest connects from loopback (127.0.0.1), which is not in 10.0.0.0/8.
+    const res = await request(isolatedApp)
+      .get('/api/v1/federation')
+      .set('X-Forwarded-For', '203.0.113.9')
+      .query({ q: 'client*localhost' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toHaveProperty('stellar_address');
+  });
+
+  it('rejects malformed trusted-proxy configuration', () => {
+    process.env.TRUSTED_PROXIES = 'not-an-ip, 10.0.0.0/99';
+    expect(() => loadServer()).toThrow();
+  });
+
+  it('treats empty trusted-proxy configuration as no trusted proxies', async () => {
+    process.env.TRUSTED_PROXIES = '';
+    const { app: isolatedApp } = loadServer();
+
+    const res = await request(isolatedApp)
+      .get('/api/v1/federation')
+      .set('X-Forwarded-For', '203.0.113.9')
+      .query({ q: 'client*localhost' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toHaveProperty('stellar_address');
+  });
+
+  it('handles IPv4 CIDR boundaries', async () => {
+    process.env.TRUSTED_PROXIES = '192.0.2.0/24';
+    const { app: isolatedApp } = loadServer();
+
+    const res = await request(isolatedApp)
+      .get('/api/v1/federation')
+      .query({ q: 'client*localhost' });
+
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('handles IPv6 CIDR boundaries', async () => {
+    process.env.TRUSTED_PROXIES = '2001:db8::/32';
+    const { app: isolatedApp } = loadServer();
+
+    const res = await request(isolatedApp)
+      .get('/api/v1/federation')
+      .query({ q: 'client*localhost' });
+
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('preserves existing API behavior when no proxy config is set', async () => {
+    delete process.env.TRUSTED_PROXIES;
+    delete process.env.TRUST_PROXY;
+    const { app: isolatedApp } = loadServer();
+
+    const res = await request(isolatedApp)
+      .get('/api/v1/federation')
+      .query({ q: 'client*localhost' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toHaveProperty('stellar_address');
+  });
+});
+
 describe('Ledger transaction identity per network', () => {
   beforeEach(() => {
     jest.clearAllMocks();

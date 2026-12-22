@@ -8,118 +8,32 @@ For reproducible local test setup and the full list of test commands for this wo
 
 Supported browsers and wallets are documented in the canonical compatibility matrix at [docs/browser-wallet-compatibility.md](docs/browser-wallet-compatibility.md). That document is the single source of truth for compatibility; this README does not duplicate its contents.
 
-## React Compiler
+## Payment history URL state
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+The payment history view preserves its sort and filter selections in the URL query string so that the current view can be shared, bookmarked, and restored on reload.
 
-## Deployment path configuration
+- Supported query parameters: `sort`, `order`, `status`, `from`, and `to`.
+- On load, valid values are restored from the URL. Missing, unknown, or invalid values fall back to the dashboard defaults without breaking the history view.
+- User interactions with sort and filter controls update the URL in place, keeping the URL as the single source of truth for history view state.
+- Account and network changes reset or revalidate history state so stale filters from a previous context are not applied to the new context.
 
-The dashboard's asset base path is controlled by the `VITE_BASE_PATH` environment variable, which is passed to Vite's `base` option in `vite.config.js`.
+## Exporting filtered payment history as CSV
 
-- **Root deployment** (default): leave `VITE_BASE_PATH` unset. Assets are served root-relative (e.g. `/assets/...`).
-- **Subdirectory deployment**: set `VITE_BASE_PATH` to the subdirectory path, including leading and trailing slashes (e.g. `/app/`). Assets are then prefixed accordingly (e.g. `/app/assets/...`).
+The payment history view can export the currently filtered result set as a CSV download.
 
-Example:
+- The export reflects the active filters and sort order from the URL state, not the unfiltered dataset.
+- CSV fields are escaped per RFC 4180: values containing commas, double quotes, or newlines are quoted and embedded quotes are doubled.
+- When the filtered result set is empty, the export produces a header-only CSV rather than failing.
+- Export is disabled while the history request is loading or has failed, so stale or partial data is never written to a file.
+- Account and network changes cancel or discard any in-flight export so data from a previous account or network cannot leak into a download.
+- Export errors surface an actionable message in the dashboard without exposing credentials, signing material, or private payloads.
 
-```bash
-# Build for deployment at https://example.com/app/
-VITE_BASE_PATH=/app/ npm run build
-```
+## Sharing payment receipts
 
-You can also set `VITE_BASE_PATH` in a local `.env` file (see `.env.example`). The same build can be deployed at any path by rebuilding with the appropriate value.
+Each payment receipt in the payment history view exposes a browser share action so a receipt can be shared through the platform share sheet.
 
-## Network safety for signing
-
-The dashboard refuses to simulate or sign a transaction when the connected wallet's network does not match the application's configured network, or when either network is unknown.
-
-- The provider network and passphrase are re-verified immediately before a transaction is built and signed.
-- Any detected network change invalidates existing drafts, so a draft created on one network can never be signed on another.
-- Simulation and signing are blocked (with a clear error) for unknown or mismatched networks.
-
-## Pre-sign simulation review
-
-Before any signature is requested, the dashboard runs a transaction simulation and shows a review panel with the results.
-
-- **Simulation status**: the panel shows whether the simulation succeeded or failed. Signing is only enabled after a successful simulation of the current transaction.
-- **Fee estimate**: the estimated fee is displayed and explicitly labeled as an estimate / non-final. The actual fee may differ once the transaction is submitted.
-- **Actionable failures**: when the simulation fails, the panel surfaces the failure reason and any actionable details so the user can correct the transaction before signing.
-- **Stale-result protection**: simulation results are bound to the specific transaction (via a fingerprint of the transaction parameters/hash). If the transaction changes after a simulation, the previous result is invalidated and cannot be used to authorize the new transaction — a fresh simulation is required.
-
-## Resuming pending payments after reload
-
-If the page is reloaded while a payment is in flight, the dashboard restores progress by resuming a server-side status lookup rather than resubmitting the payment.
-
-- **Versioned reference only**: the dashboard persists only a small, versioned operation reference (an operation id plus a schema version) — never the full payment payload, amounts, or signing material.
-- **Bound to account and network**: the persisted reference is stored together with the account and network it was created for. On reload it is only resumed when the currently connected account and network match; otherwise it is discarded.
-- **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
-- **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and follows the operating system preference by default, with an explicit user override that is persisted.
-
-- **Tokens**: colors, surfaces, and contrast-sensitive values are defined as CSS custom properties under `src/styles/tokens.css` (or the equivalent token module). Each token has a light and dark value. Components must consume tokens rather than hard-coded colors so both themes stay accessible.
-- **Adding a token**: define the token in the light theme block, add its dark counterpart in the dark theme block, and verify contrast (WCAG AA) in both themes. Reference the token from components via `var(--token-name)`; do not add raw color literals.
-- **Pre-paint bootstrap**: a small inline script in `index.html` resolves the effective theme (stored choice, otherwise `prefers-color-scheme`) and sets the theme attribute on the root element before first paint, avoiding a flash of the wrong theme.
-- **Persistence and system changes**: the user's explicit choice is stored in `localStorage` and wins over the system preference. When the user has not chosen explicitly, the dashboard tracks `prefers-color-scheme` changes live and updates the theme without a reload.
-
-Validation:
-
-```bash
-npm run test -- --run src/theme
-npm run lint
-npm run build
-```
-
-## Installable PWA and offline read-only mode
-
-The dashboard is installable and, when connectivity is lost, switches to a read-only mode backed by a service worker cache.
-
-- **Cache allowlist**: only eligible, non-secret data is cached (e.g. static assets and read-only dashboard views). The service worker never caches API responses containing secrets, signing material, or private keys.
-- **No signing material cached**: keys, seeds, and signing payloads are never written to service-worker storage or the offline cache. Offline mode is strictly read-only.
-- **Freshness indicators**: cached views display when the data was last refreshed so users know they are looking at stale data.
-- **Mutations disabled offline**: all write actions (payments, registration, settings changes) are disabled while offline. Financial operations are never queued for later replay; the user must reconnect and re-initiate them.
-- **Recovery**: when connectivity returns, the dashboard refreshes from the network and re-enables mutations.
-
-Validation:
-
-```bash
-npm run test -- --run src/offline src/sw
-npm run lint
-npm run build
-```
-
-## Bundle performance budgets
-
-Per-route JavaScript and asset budgets are enforced in CI for the registration, history, analytics, and help routes.
-
-- **Budgets**: thresholds for initial and compressed (gzip/brotli) sizes are defined in the budget configuration file. A build that exceeds a budget fails CI.
-- **Reporting**: the budget check reports the offending route and the dependencies that contributed to the overage so the regression can be traced.
-- **Updating budgets**: intentional size increases require updating the budget configuration in the same pull request, which makes the change explicit and reviewable.
-
-Validation:
-
-```bash
-npm run build
-npm run test -- --run scripts/budgets
-npm run budgets
-```
-
-## Visual regression tests
-
-Deterministic screenshots cover the registration, history, and navigation screens at mobile, tablet, and desktop sizes.
-
-- **Determinism**: dynamic data (timestamps, random ids, live balances) is masked or stubbed so screenshots are stable across runs.
-- **Minimal masking**: masking is limited to genuinely dynamic regions; layout and static content are captured unmasked.
-- **Baseline approval**: when a visual change is intentional, regenerate the baselines and commit them with the pull request. Baseline updates are reviewed like code; unexplained baseline churn should be rejected.
-
-Validation:
-
-```bash
-npm run test:visual
-npm run test:visual -- --update   # regenerate baselines after an approved change
-```
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+- The share action uses the Web Share API (`navigator.share`) when available and shares a receipt summary (payment reference, amount, asset, status, and timestamp) for the currently selected account and network.
+- When the Web Share API is unavailable, the action falls back to copying the receipt summary to the clipboard and surfaces a confirmation message; if copying also fails, an actionable error is shown.
+- Cancelling the share sheet (`AbortError`) is treated as a no-op and does not surface an error.
+- The share action is disabled while the receipt data is loading or has failed, and any in-flight share is discarded on account or network changes so stale receipt data from a previous context is never shared.
+- Shared content and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
