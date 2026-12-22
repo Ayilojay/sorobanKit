@@ -312,7 +312,10 @@ function buildDropPartitionSql(date, options = {}) {
   }
 
   const partitionName = formatPartitionName(start, parent);
-  return `DROP TABLE IF EXISTS ${partitionName};`;
+  return (
+    `ALTER TABLE ${parent} DETACH PARTITION ${partitionName}; ` +
+    `DROP TABLE IF EXISTS ${partitionName};`
+  );
 }
 
 module.exports = {
