@@ -7,6 +7,7 @@ import {
   PartialDataNotice,
   RetryButton,
 } from '../components/states';
+import StatusPill from '../components/StatusPill';
 import { fetchPaymentDetail } from '../api/paymentsClient';
 
 const PAYMENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -308,7 +309,13 @@ export default function PaymentDetail() {
         </div>
         <div className="payment-detail__field">
           <dt>Status</dt>
-          <dd>{payment.status || '—'}</dd>
+          <dd>
+            {payment.status ? (
+              <StatusPill status={payment.status} />
+            ) : (
+              '—'
+            )}
+          </dd>
         </div>
         <div className="payment-detail__field">
           <dt>Amount</dt>

@@ -341,6 +341,122 @@ describe('AnalyticsPage', () => {
       expect(node.getAttribute('data-reduced-motion')).toBe('false');
     });
   });
+
+  it('exposes accessible names and text summaries for analytics charts', async () => {
+    stubMatchMedia(true);
+    stubSuccessfulFetch([
+      {
+        id: '1',
+        type: 'payment',
+        amount: '10.0000000',
+        asset_code: 'XLM',
+        created_at: '2024-01-01T00:00:00Z',
+      },
+      {
+        id: '2',
+        type: 'payment',
+        amount: '25.5000000',
+        asset_code: 'XLM',
+        created_at: '2024-01-02T00:00:00Z',
+      },
+    ]);
+
+    renderPage();
+    expect(await screen.findByText('Flow volume')).toBeTruthy();
+
+    const charts = screen.getAllByRole('img');
+    expect(charts.length).toBeGreaterThan(0);
+
+    charts.forEach((chart) => {
+      const name = chart.getAttribute('aria-label');
+      expect(name).toBeTruthy();
+      expect(name.trim().length).toBeGreaterThan(0);
+    });
+
+    // Each chart is paired with a generated text summary describing its data.
+    const summaries = screen.getAllByTestId('chart-text-summary');
+    expect(summaries.length).toBe(charts.length);
+    summaries.forEach((summary) => {
+      expect(summary.textContent.trim().length).toBeGreaterThan(0);
+    });
+  });
+
+  it('provides a data table alternative for the chart data', async () => {
+    stubMatchMedia(true);
+    stubSuccessfulFetch([
+      {
+        id: '1',
+        type: 'payment',
+        amount: '10.0000000',
+        asset_code: 'XLM',
+        created_at: '2024-01-01T00:00:00Z',
+      },
+      {
+        id: '2',
+        type: 'payment',
+        amount: '25.5000000',
+        asset_code: 'XLM',
+        created_at: '2024-01-02T00:00:00Z',
+      },
+    ]);
+
+    renderPage();
+    expect(await screen.findByText('Flow volume')).toBeTruthy();
+
+    const table = screen.getByRole('table', { name: /chart data/i });
+    expect(table).toBeTruthy();
+
+    const headers = screen.getAllByRole('columnheader');
+    expect(headers.length).toBeGreaterThan(0);
+
+    const rows = screen.getAllByRole('row');
+    // Header row plus one row per data point.
+    expect(rows.length).toBeGreaterThan(1);
+  });
+
+  it('keeps chart text alternatives usable when there is no data', async () => {
+    stubMatchMedia(true);
+    stubSuccessfulFetch([]);
+
+    renderPage();
+    expect(await screen.findByRole('status')).toBeTruthy();
+
+    const charts = screen.getAllByRole('img');
+    charts.forEach((chart) => {
+      expect(chart.getAttribute('aria-label')).toBeTruthy();
+    });
+
+    const summaries = screen.getAllByTestId('chart-text-summary');
+    summaries.forEach((summary) => {
+      expect(summary.textContent.trim().length).toBeGreaterThan(0);
+    });
+
+    const table = screen.getByRole('table', { name: /chart data/i });
+    expect(table).toBeTruthy();
+    expect(screen.getAllByRole('row').length).toBe(1);
+  });
+
+  it('keeps chart text alternatives usable when the fetch fails', async () => {
+    stubMatchMedia(true);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 500 }));
+
+    renderPage();
+    expect(await screen.findByRole('alert')).toBeTruthy();
+
+    const charts = screen.getAllByRole('img');
+    charts.forEach((chart) => {
+      expect(chart.getAttribute('aria-label')).toBeTruthy();
+    });
+
+    const summaries = screen.getAllByTestId('chart-text-summary');
+    summaries.forEach((summary) => {
+      expect(summary.textContent.trim().length).toBeGreaterThan(0);
+    });
+
+    const table = screen.getByRole('table', { name: /chart data/i });
+    expect(table).toBeTruthy();
+    expect(screen.getAllByRole('row').length).toBe(1);
+  });
 });
 
 describe('shared state views', () => {

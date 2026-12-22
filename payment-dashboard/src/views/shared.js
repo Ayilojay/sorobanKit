@@ -218,6 +218,124 @@ export const ANALYTICS_PAGE_LIMIT = 200;
 export const ANALYTICS_MAX_PAGES = 5;
 export const ANALYTICS_REFRESH_MS = 60 * 1000;
 export const NAV_STORAGE_KEY = 'stellar-nav-open';
+export const DENSITY_STORAGE_KEY = 'stellar-table-density';
+export const DENSITIES = /** @type {const} */ (['comfortable', 'compact']);
+export const DEFAULT_DENSITY = 'comfortable';
+
+/**
+ * Reads the persisted table density preference.
+ *
+ * Falls back to `comfortable` (the historical default) when storage is
+ * unavailable, throws, or holds an unrecognized value.
+ *
+ * @returns {'comfortable' | 'compact'}
+ */
+export const readStoredDensity = () => {
+  try {
+    const stored = window.localStorage.getItem(DENSITY_STORAGE_KEY);
+    if (stored === 'compact' || stored === 'comfortable') {
+      return stored;
+    }
+  } catch {
+    // Storage can be unavailable (private mode, blocked cookies, SSR).
+  }
+
+  return DEFAULT_DENSITY;
+};
+
+/**
+ * Persists the table density preference, ignoring storage failures so the
+ * in-memory choice still applies for the current session.
+ *
+ * @param {'comfortable' | 'compact'} density
+ */
+const writeStoredDensity = (density) => {
+  try {
+    window.localStorage.setItem(DENSITY_STORAGE_KEY, density);
+  } catch {
+    // Ignore: the preference simply won't survive a reload.
+  }
+};
+
+/**
+ * @returns {['comfortable' | 'compact', (density: 'comfortable' | 'compact') => void]}
+ */
+export const useTableDensity = () => {
+  const [density, setDensityState] = useState(readStoredDensity);
+
+  const setDensity = (next) => {
+    const normalized = DENSITIES.includes(next) ? next : DEFAULT_DENSITY;
+    setDensityState(normalized);
+    writeStoredDensity(normalized);
+  };
+
+  return [density, setDensity];
+};
+
+/**
+ * Statuses recognized by `StatusPill`. Anything else renders with the
+ * `unknown` token so unrecognized server states stay visible but neutral.
+ */
+const STATUS_PILL_TOKENS = /** @type {const} */ ({
+  success: { token: 'success', icon: '✓', label: 'Success' },
+  completed: { token: 'success', icon: '✓', label: 'Completed' },
+  confirmed: { token: 'success', icon: '✓', label: 'Confirmed' },
+  pending: { token: 'pending', icon: '◷', label: 'Pending' },
+  processing: { token: 'pending', icon: '◷', label: 'Processing' },
+  warning: { token: 'warning', icon: '!', label: 'Warning' },
+  failed: { token: 'danger', icon: '✕', label: 'Failed' },
+  error: { token: 'danger', icon: '✕', label: 'Error' },
+  cancelled: { token: 'danger', icon: '✕', label: 'Cancelled' },
+  canceled: { token: 'danger', icon: '✕', label: 'Canceled' },
+  expired: { token: 'danger', icon: '✕', label: 'Expired' },
+  unknown: { token: 'unknown', icon: '?', label: 'Unknown' },
+});
+
+/**
+ * @typedef {{
+ *   status?: string | null,
+ *   label?: import('react').ReactNode,
+ *   className?: string,
+ *   testId?: string
+ * }} StatusPillProps
+ */
+
+/**
+ * Renders a payment status using the theme's color-vision-safe status tokens.
+ * The status is always conveyed by an icon and a text label, never by color
+ * alone. Unrecognized statuses fall back to the neutral `unknown` token.
+ *
+ * @param {StatusPillProps} props
+ */
+export const StatusPill = ({
+  status,
+  label,
+  className,
+  testId = 'status-pill',
+}) => {
+  const key = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  const entry = STATUS_PILL_TOKENS[key] || STATUS_PILL_TOKENS.unknown;
+  const text = label ?? (key ? key.replace(/[_-]+/g, ' ') : entry.label);
+
+  return (
+    <span
+      className={[
+        'status-pill',
+        `status-pill--${entry.token}`,
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      data-status={entry.token}
+      data-testid={testId}
+    >
+      <span className="status-pill__icon" aria-hidden="true">
+        {entry.icon}
+      </span>
+      <span className="status-pill__label">{text}</span>
+    </span>
+  );
+};
 
 let stellarSdkPromise;
 export const loadStellarSdk = () => {
