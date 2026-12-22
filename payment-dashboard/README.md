@@ -29,3 +29,46 @@ Each payment receipt in the payment history view exposes a browser share action 
 - Cancelling the share sheet (`AbortError`) is treated as a no-op and does not surface an error.
 - The share action is disabled while the receipt data is loading or has failed, and any in-flight share is discarded on account or network changes so stale receipt data from a previous context is never shared.
 - Shared content and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
+
+## Header account and network status summary
+
+The dashboard header shows a compact account and network status summary so the current financial context is always visible on mobile and desktop.
+
+- The summary identifies the selected account (display name and a shortened, non-sensitive account reference) and the active network, and is derived from the same account/network state used by the rest of the dashboard rather than a separate copy.
+- States are explicit and mutually exclusive:
+  - **Loading**: a placeholder is shown while account or network details are being fetched; actions that depend on the summary are disabled until it resolves.
+  - **Online / healthy**: account and network are shown with a neutral status indicator.
+  - **Offline**: shown when the browser reports no connectivity or the status request fails with a network error; the summary explains that data may be stale and offers a retry.
+  - **Degraded**: shown when the status request succeeds but reports partial availability (for example, a delayed or read-only network); the summary names the affected capability and offers a retry.
+  - **Error**: shown when the status request fails for any other reason; the summary shows an actionable message and a retry action, and never renders raw error payloads.
+- Retrying re-requests the status without discarding the last known good account/network selection; repeated failures keep the error state and remain retryable.
+- Account and network changes update the summary immediately and discard any in-flight status request from the previous context so stale status cannot be shown for the new context.
+- The summary is exposed to assistive technology as a labelled status region, and its state is conveyed by text and icon in addition to color.
+- Diagnostics never include credentials, signing material, private payloads, or sensitive account data.
+
+## Compact view for dense payment tables
+
+The payment history table offers a compact density option for users who need to scan many rows at once.
+
+- A density toggle switches the table between the default (comfortable) and compact views. Compact mode reduces row padding and vertical spacing while keeping every column, the sort controls, and the receipt share action available.
+- The selected density is persisted in local storage under a dashboard-owned key and restored on reload; if storage is unavailable or contains an invalid value, the table falls back to the default density without breaking the history view.
+- Density is a presentation preference only: it does not change the URL state, the filtered result set, or the CSV export.
+- The toggle exposes its pressed state to assistive technology and has an accessible label.
+
+## Analytics chart text alternatives
+
+Analytics charts provide text alternatives so the information they convey is available to screen reader users and when charts cannot be rendered.
+
+- Each chart has an accessible name and a text summary describing the metric, time range, and key values (for example, totals, peaks, and trends).
+- The underlying data is also available as an accessible table or list alternative that is reachable by keyboard and screen reader, and is not hidden from assistive technology.
+- When a chart has no data or fails to load, the text alternative states that clearly and offers a retry where applicable, instead of rendering an empty graphic.
+- Text alternatives never include credentials, signing material, private payloads, or sensitive account data.
+
+## Color-vision-safe status palette
+
+Status indicators across the dashboard (payment statuses, header summary states, and chart annotations) use a color-vision-safe palette.
+
+- Statuses are never conveyed by color alone: every status pairs its color with a distinct icon and a text label, and the label is the primary carrier of meaning.
+- The palette uses hues and lightness steps chosen to remain distinguishable under common color-vision deficiencies (including deuteranopia and protanopia), with status colors separated by lightness as well as hue.
+- Text and icons placed on status backgrounds meet WCAG 2.1 AA contrast (at least 4.5:1 for normal text and 3:1 for large text and non-text indicators); status colors are not used as the sole background for body text.
+- Status colors are defined once in the dashboard theme tokens and reused by components, so the palette has a single source of truth.
