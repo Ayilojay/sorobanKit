@@ -1,4 +1,6 @@
 const crypto = require('crypto');
+const dns = require('dns');
+const net = require('net');
 const { Queue, Worker } = require('bullmq');
 const { createRedisConnection } = require('./config/redis');
 const { logger } = require('./logger');
@@ -12,6 +14,15 @@ const {
   observeWebhookDeliveryLatency,
   refreshWebhookQueueHealth,
 } = require('./services/webhookQueueHealth');
+const {
+  enqueueOutboxEvent,
+  markOutboxProcessed,
+  markOutboxFailed,
+  dispatchOutboxBatch,
+  findStuckOutboxEvents,
+  OUTBOX_STATUS,
+  MAX_OUTBOX_ATTEMPTS,
+} = require('./services/webhookOutbox');
 
 const WEBHOOK_TIMEOUT_MS = 10_000;
 const WEBHOOK_QUEUE_NAME = 'webhook-deliveries';
@@ -33,7 +44,26 @@ const MAX_RETRY_BACKLOG_DAYS = 3;
 const WEBHOOK_RETRY_BASE_MS = Number(process.env.WEBHOOK_RETRY_BASE_MS) || 30_000;
 const WEBHOOK_RETRY_MAX_MS = Number(process.env.WEBHOOK_RETRY_MAX_MS) || 3_600_000;
 const WEBHOOK_RETRY_FACTOR = Number(process.env.WEBHOOK_RETRY_FACTOR) || 2;
-const WEBHOOK_RETRY_JITTER = 0.1;
+// Retry delays are persisted in the database and must be deterministic so that
+// any worker instance computes the same schedule for a given attempt.
+const WEBHOOK_RETRY_JITTER = 0;
+// Lease duration for a claimed delivery. A crashed worker's claim expires and
+// the delivery becomes claimable again without any in-memory timer.
+const WEBHOOK_DELIVERY_LEASE_MS = Number(process.env.WEBHOOK_DELIVERY_LEASE_MS) || 60_000;
+const WEBHOOK_SCHEDULER_POLL_MS = Number(process.env.WEBHOOK_SCHEDULER_POLL_MS) || 5_000;
+const WEBHOOK_SCHEDULER_BATCH_SIZE = Number(process.env.WEBHOOK_SCHEDULER_BATCH_SIZE) || 50;
+// Only these ports are allowed for webhook destinations.
+const ALLOWED_WEBHOOK_PORTS = new Set([443]);
+// Stable, non-sensitive error codes surfaced to operators and stored on
+// delivery records. Never include resolved IPs or hostnames in these codes.
+const WEBHOOK_ERROR_CODES = Object.freeze({
+  SSRF_BLOCKED: 'SSRF_BLOCKED',
+  DNS_RESOLUTION_FAILED: 'DNS_RESOLUTION_FAILED',
+  DELIVERY_FAILED: 'DELIVERY_FAILED',
+  TIMEOUT: 'TIMEOUT',
+});
+const MAX_REDIRECTS = 3;
+=======
 
 // Retry-After handling. Receivers may ask us to back off via the standard
 // Retry-After header (delta-seconds or HTTP-date). We honor it, clamped to
@@ -620,6 +650,11 @@ const detectSsrfTarget = (rawUrl) => {
     return `Webhook URL targets a link-local address (SSRF blocked): ${rawUrl}`;
   }
 
+  // Ports: only the default HTTPS port is permitted.
+  if (parsed.port && !ALLOWED_WEBHOOK_PORTS.has(Number(parsed.port))) {
+    return `Webhook URL uses a disallowed port (SSRF blocked): ${rawUrl}`;
+  }
+
   return null;
 };
 
@@ -639,7 +674,21 @@ const sendWebhook = async (url, payload, secret, options = {}) => {
   // any connection, so the worker cannot be used as an SSRF proxy.
   const ssrfError = detectSsrfTarget(url);
   if (ssrfError) {
-    throw Object.assign(new Error(ssrfError), { code: 'SSRF_BLOCKED' });
+    throw Object.assign(new Error(ssrfError), { code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED });
+  }
+  const parsed = new URL(url);
+  await resolveAndValidateHost(parsed.hostname, { lookup });
+  return parsed;
+};
+
+const sendWebhook = async (url, payload, secret, { lookup, fetchImpl = fetch } = {}) => {
+  // ── SSRF guard ─────────────────────────────────────────────────────────────
+  // Reject non-HTTPS schemes, disallowed ports and private/loopback IP targets
+  // before opening any connection, so the worker cannot be used as an SSRF
+  // proxy. DNS is re-resolved on every delivery attempt.
+  let currentUrl = url;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    await validateDestination(currentUrl, { lookup });
   }
   // ── end SSRF guard ─────────────────────────────────────────────────────────
 
@@ -685,6 +734,13 @@ const sendWebhook = async (url, payload, secret, options = {}) => {
       throw error;
     }
     return { ok: true };
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw Object.assign(new Error('Webhook delivery timed out'), {
+        code: WEBHOOK_ERROR_CODES.TIMEOUT,
+      });
+    }
+    throw error;
   } finally {
     clearTimeout(timeoutId);
   }

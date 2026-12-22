@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { getTrustedClientIp } = require('./trusted-proxy');
 
 const WINDOW_MS = parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000;
 const RATE_LIMIT_AUTHENTICATED =
@@ -10,20 +11,53 @@ const RATE_LIMIT_ANONYMOUS =
 
 const buckets = new Map();
 
+// Conservative per-API-key policy defaults. Policies are keyed by API key ID
+// (never by the raw key material) so limits can be tuned per key without
+// storing or logging secrets.
+const DEFAULT_API_KEY_POLICY = Object.freeze({
+  limit: RATE_LIMIT_AUTHENTICATED,
+  windowMs: WINDOW_MS,
+});
+
 function hashApiKey(apiKey) {
   return crypto.createHash('sha256').update(apiKey).digest('hex');
+}
+
+function resolveApiKeyPolicy(apiKeyId) {
+  if (!apiKeyId || typeof apiKeyId !== 'string') {
+    return DEFAULT_API_KEY_POLICY;
+  }
+  const policies = rateLimit.apiKeyPolicies;
+  const policy = policies && Object.prototype.hasOwnProperty.call(policies, apiKeyId)
+    ? policies[apiKeyId]
+    : null;
+  if (!policy) {
+    return DEFAULT_API_KEY_POLICY;
+  }
+  const limit = Number.isFinite(policy.limit) && policy.limit > 0
+    ? Math.floor(policy.limit)
+    : DEFAULT_API_KEY_POLICY.limit;
+  const windowMs = Number.isFinite(policy.windowMs) && policy.windowMs > 0
+    ? Math.floor(policy.windowMs)
+    : DEFAULT_API_KEY_POLICY.windowMs;
+  return { limit, windowMs };
 }
 
 function getClientKey(req) {
   const apiKey = req.headers['x-api-key'];
   if (apiKey && typeof apiKey === 'string' && apiKey.trim() !== '') {
-    return { key: `auth:${hashApiKey(apiKey.trim())}`, limit: RATE_LIMIT_AUTHENTICATED };
+    const apiKeyId = req.apiKeyId || hashApiKey(apiKey.trim());
+    const policy = resolveApiKeyPolicy(apiKeyId);
+    return {
+      key: `auth:${apiKeyId}`,
+      limit: policy.limit,
+      windowMs: policy.windowMs,
+    };
   }
-  const ip =
-    (req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
-    req.socket?.remoteAddress ||
-    'unknown';
-  return { key: `anon:${ip}`, limit: RATE_LIMIT_ANONYMOUS };
+  // Only trust X-Forwarded-For when the request came through a configured
+  // trusted proxy; otherwise fall back to the socket address.
+  const ip = getTrustedClientIp(req) || 'unknown';
+  return { key: `anon:${ip}`, limit: RATE_LIMIT_ANONYMOUS, windowMs: WINDOW_MS };
 }
 
 function computeDecision(bucket, limit, now) {
@@ -62,10 +96,11 @@ function applyDecisionHeaders(res, decision) {
 
 function rateLimit(req, res, next) {
   const now = Date.now();
-  const { key, limit } = getClientKey(req);
+  const { key, limit, windowMs } = getClientKey(req);
+  const effectiveWindowMs = windowMs || WINDOW_MS;
 
   let bucket = buckets.get(key);
-  if (!bucket || now - bucket.start >= WINDOW_MS) {
+  if (!bucket || now - bucket.start >= effectiveWindowMs) {
     bucket = { start: now, count: 0 };
     buckets.set(key, bucket);
   }

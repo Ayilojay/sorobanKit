@@ -10,6 +10,8 @@ const { idempotencyMiddleware } = require('../../../middleware/idempotency');
 const { authenticateUsernameOwner } = require('../../services/ownershipService');
 const { ACTIVITY_ACTIONS, recordActivity } = require('../../services/activityService');
 const { ApiError, errorBody } = require('../../errors');
+const { validateWebhookDestination } = require('../../services/webhookDestinationGuard');
+=======
 
 module.exports = (redisClient) => {
   const router = express.Router();

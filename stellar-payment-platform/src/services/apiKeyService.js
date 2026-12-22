@@ -9,6 +9,20 @@ const KEY_PREFIX = 'sk_';
 const RAW_KEY_BYTES = 32;
 const REDACTED = '[REDACTED]';
 
+// Per-API-key rate-limit policy bounds and conservative defaults (issue #643).
+// Any null/undefined policy field falls back to these defaults so a key can
+// never end up with an unbounded limit.
+const DEFAULT_RATE_LIMIT_POLICY = Object.freeze({
+  enabled: true,
+  requestsPerWindow: 60,
+  windowSeconds: 60,
+  burst: 10,
+});
+const MAX_REQUESTS_PER_WINDOW = 10000;
+const MAX_WINDOW_SECONDS = 3600;
+const MAX_BURST = 1000;
+=======
+
 const hashKey = (key) => crypto.createHash('sha256').update(key).digest('hex');
 
 const safeCompareHash = (incomingHash, storedHash) => {
@@ -67,6 +81,132 @@ const isExpired = (record, now = new Date()) => {
   if (record.expiresAt && record.expiresAt <= now) return true;
   if (record.overlapExpiresAt && record.overlapExpiresAt <= now) return true;
   return false;
+};
+
+const parseBoundedPositiveInt = (value, field, { min = 1, max }) => {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${field} must be an integer between ${min} and ${max}`);
+  }
+  return parsed;
+};
+
+const normalizeRateLimitPolicy = (record) => {
+  const source = record && typeof record === 'object' ? record : {};
+  const enabled =
+    typeof source.rateLimitEnabled === 'boolean'
+      ? source.rateLimitEnabled
+      : DEFAULT_RATE_LIMIT_POLICY.enabled;
+  const requestsPerWindow =
+    source.rateLimitRequestsPerWindow === null || source.rateLimitRequestsPerWindow === undefined
+      ? DEFAULT_RATE_LIMIT_POLICY.requestsPerWindow
+      : Math.min(
+          Math.max(1, Number(source.rateLimitRequestsPerWindow) || DEFAULT_RATE_LIMIT_POLICY.requestsPerWindow),
+          MAX_REQUESTS_PER_WINDOW,
+        );
+  const windowSeconds =
+    source.rateLimitWindowSeconds === null || source.rateLimitWindowSeconds === undefined
+      ? DEFAULT_RATE_LIMIT_POLICY.windowSeconds
+      : Math.min(
+          Math.max(1, Number(source.rateLimitWindowSeconds) || DEFAULT_RATE_LIMIT_POLICY.windowSeconds),
+          MAX_WINDOW_SECONDS,
+        );
+  const burst =
+    source.rateLimitBurst === null || source.rateLimitBurst === undefined
+      ? DEFAULT_RATE_LIMIT_POLICY.burst
+      : Math.min(
+          Math.max(1, Number(source.rateLimitBurst) || DEFAULT_RATE_LIMIT_POLICY.burst),
+          MAX_BURST,
+        );
+  return { enabled, requestsPerWindow, windowSeconds, burst };
+};
+
+const assertCanManageKey = (actor, record) => {
+  if (!record) {
+    throw new Error('API key not found');
+  }
+  if (actor && typeof actor === 'object' && actor.isAdmin === true) return;
+  const actorId = typeof actor === 'string' ? actor : actor && actor.id;
+  if (!actorId || !record.ownerId || actorId !== record.ownerId) {
+    const err = new Error('Not authorized to manage this API key');
+    err.code = 'FORBIDDEN';
+    throw err;
+  }
+};
+
+const getRateLimitPolicy = async (actor, keyId) => {
+  if (!keyId || typeof keyId !== 'string') {
+    throw new Error('keyId is required');
+  }
+  const record = await prisma.apiKey.findUnique({ where: { id: keyId } });
+  assertCanManageKey(actor, record);
+  return {
+    keyId: record.id,
+    ...normalizeRateLimitPolicy(record),
+  };
+};
+
+const updateRateLimitPolicy = async (actor, keyId, policy = {}) => {
+  if (!keyId || typeof keyId !== 'string') {
+    throw new Error('keyId is required');
+  }
+  if (!policy || typeof policy !== 'object') {
+    throw new Error('policy must be an object');
+  }
+
+  const record = await prisma.apiKey.findUnique({ where: { id: keyId } });
+  assertCanManageKey(actor, record);
+
+  const current = normalizeRateLimitPolicy(record);
+  const next = { ...current };
+
+  if (policy.enabled !== undefined) {
+    if (typeof policy.enabled !== 'boolean') {
+      throw new Error('enabled must be a boolean');
+    }
+    next.enabled = policy.enabled;
+  }
+  if (policy.requestsPerWindow !== undefined) {
+    next.requestsPerWindow = parseBoundedPositiveInt(
+      policy.requestsPerWindow,
+      'requestsPerWindow',
+      { min: 1, max: MAX_REQUESTS_PER_WINDOW },
+    );
+  }
+  if (policy.windowSeconds !== undefined) {
+    next.windowSeconds = parseBoundedPositiveInt(policy.windowSeconds, 'windowSeconds', {
+      min: 1,
+      max: MAX_WINDOW_SECONDS,
+    });
+  }
+  if (policy.burst !== undefined) {
+    next.burst = parseBoundedPositiveInt(policy.burst, 'burst', { min: 1, max: MAX_BURST });
+  }
+
+  const updated = await prisma.apiKey.update({
+    where: { id: keyId },
+    data: {
+      rateLimitEnabled: next.enabled,
+      rateLimitRequestsPerWindow: next.requestsPerWindow,
+      rateLimitWindowSeconds: next.windowSeconds,
+      rateLimitBurst: next.burst,
+    },
+  });
+
+  await emitAuditEvent({
+    action: 'api_key.rate_limit_updated',
+    actor,
+    targetId: keyId,
+    metadata: {
+      previous: current,
+      next,
+    },
+  });
+
+  return {
+    keyId: updated.id,
+    ...normalizeRateLimitPolicy(updated),
+  };
 };
 
 const validateApiKey = async (key) => {
@@ -195,6 +335,13 @@ module.exports = {
   redactKeyRecords,
   generateRawKey,
   resolveOverlapMs,
+  getRateLimitPolicy,
+  updateRateLimitPolicy,
+  normalizeRateLimitPolicy,
   DEFAULT_OVERLAP_MS,
   MAX_OVERLAP_MS,
+  DEFAULT_RATE_LIMIT_POLICY,
+  MAX_REQUESTS_PER_WINDOW,
+  MAX_WINDOW_SECONDS,
+  MAX_BURST,
 };
