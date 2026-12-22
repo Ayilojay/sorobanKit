@@ -42,6 +42,145 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: npm run ci:detect-changes -- --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT"
 
+  # Duration-aware sharding for slow test suites (issue #590).
+  #
+  # The shard matrix is derived from measured per-suite durations recorded in
+  # .ci/test-durations.json (produced by the nightly `test-durations` job below).
+  # Shards are balanced by cumulative duration rather than file count so slow
+  # suites do not dominate a single runner. The planner fails closed: missing,
+  # malformed, or non-positive duration data aborts the job instead of silently
+  # producing empty or unbalanced shards.
+  test-shards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Plan duration-balanced test shards
+        id: plan
+        env:
+          SHARD_COUNT: '4'
+          DURATION_FILE: '.ci/test-durations.json'
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = process.env.DURATION_FILE;
+          const shardCount = Number.parseInt(process.env.SHARD_COUNT || '4', 10);
+          if (!Number.isInteger(shardCount) || shardCount < 1) {
+            console.error(`Invalid SHARD_COUNT: ${process.env.SHARD_COUNT}`);
+            process.exit(1);
+          }
+          if (!fs.existsSync(path)) {
+            console.error(`Missing duration data at ${path}; refusing to shard without measured durations`);
+            process.exit(1);
+          }
+          let data;
+          try {
+            data = JSON.parse(fs.readFileSync(path, 'utf8'));
+          } catch (err) {
+            console.error(`Malformed duration data at ${path}: ${err.message}`);
+            process.exit(1);
+          }
+          const suites = Array.isArray(data) ? data : data && data.suites;
+          if (!Array.isArray(suites) || suites.length === 0) {
+            console.error(`Duration data at ${path} contains no suites; refusing to produce empty shards`);
+            process.exit(1);
+          }
+          const normalized = [];
+          for (const entry of suites) {
+            if (!entry || typeof entry.name !== 'string' || entry.name.length === 0) {
+              console.error('Duration entry is missing a suite name');
+              process.exit(1);
+            }
+            const duration = Number(entry.durationMs);
+            if (!Number.isFinite(duration) || duration <= 0) {
+              console.error(`Suite ${entry.name} has invalid durationMs: ${entry.durationMs}`);
+              process.exit(1);
+            }
+            normalized.push({ name: entry.name, durationMs: duration });
+          }
+          // Longest-processing-time-first greedy assignment balances cumulative duration.
+          normalized.sort((a, b) => b.durationMs - a.durationMs);
+          const effectiveShards = Math.min(shardCount, normalized.length);
+          const buckets = Array.from({ length: effectiveShards }, () => ({ total: 0, suites: [] }));
+          for (const suite of normalized) {
+            let target = buckets[0];
+            for (const bucket of buckets) {
+              if (bucket.total < target.total) target = bucket;
+            }
+            target.suites.push(suite.name);
+            target.total += suite.durationMs;
+          }
+          const matrix = buckets.map((bucket, index) => ({
+            shard: index + 1,
+            suites: bucket.suites,
+            durationMs: bucket.total,
+          }));
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `matrix=${JSON.stringify({ include: matrix })}\n`);
+          fs.appendFileSync(out, `shard_count=${effectiveShards}\n`);
+          for (const shard of matrix) {
+            console.log(`Shard ${shard.shard}: ${shard.suites.length} suites, ~${shard.durationMs}ms`);
+          }
+          NODE
+
+  slow-tests:
+    needs: test-shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.test-shards.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Run shard ${{ matrix.shard }} of ${{ needs.test-shards.outputs.shard_count }}
+        env:
+          SHARD_SUITES: ${{ toJson(matrix.suites) }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SHARD_SUITES:-}" ] || [ "${SHARD_SUITES}" = "[]" ]; then
+            echo "Shard ${{ matrix.shard }} received no suites; refusing to report a vacuous pass" >&2
+            exit 1
+          fi
+          npm run test:slow -- --suites "$SHARD_SUITES"
+
+  # Records measured durations for the slow suites so the shard planner above
+  # has fresh data. Runs nightly; the artifact is committed to .ci/test-durations.json
+  # by the release automation.
+  test-durations:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Measure slow suite durations
+        run: npm run test:slow -- --report-durations .ci/test-durations.json
+      - name: Upload duration data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-durations
+          path: .ci/test-durations.json
+          if-no-files-found: error
+          retention-days: 30
+
   # Scheduled point-in-time recovery (PITR) drill for PostgreSQL (issue #396).
   # Restores a backup into an isolated, non-production target, validates critical
   # row counts and invariants, and records achieved RPO/RTO. Never targets prod.
@@ -235,11 +374,4 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - na
-
-/* … truncated 1476 chars — edit only what you need near the top … */
+      - uses: actions/setup-node@39370e3970a6d050c480ff
