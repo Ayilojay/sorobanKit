@@ -19,3 +19,13 @@ The payment history view can export the currently filtered result set as a CSV d
 - Export is disabled while the history request is loading or has failed, so stale or partial data is never written to a file.
 - Account and network changes cancel or discard any in-flight export so data from a previous account or network cannot leak into a download.
 - Export errors surface an actionable message in the dashboard without exposing credentials, signing material, or private payloads.
+
+## Sharing payment receipts
+
+Each payment receipt in the payment history view exposes a browser share action so a receipt can be shared through the platform share sheet.
+
+- The share action uses the Web Share API (`navigator.share`) when available and shares a receipt summary (payment reference, amount, asset, status, and timestamp) for the currently selected account and network.
+- When the Web Share API is unavailable, the action falls back to copying the receipt summary to the clipboard and surfaces a confirmation message; if copying also fails, an actionable error is shown.
+- Cancelling the share sheet (`AbortError`) is treated as a no-op and does not surface an error.
+- The share action is disabled while the receipt data is loading or has failed, and any in-flight share is discarded on account or network changes so stale receipt data from a previous context is never shared.
+- Shared content and diagnostics never include credentials, signing material, private payloads, or sensitive account data.
