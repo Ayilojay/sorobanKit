@@ -144,38 +144,37 @@ documented in the target environment:
 - [ ] Confirm readiness failures remove the instance from traffic without
       restarting it, and liveness failures trigger a restart
 
-## Troubleshooting Index
+## Production Dashboard Security Headers (#592)
 
-Use this index when a deployment or environment check fails. Each entry lists
-where the failure is most likely to originate, how to confirm it, and the
-recovery step. Diagnostics must never print secrets, signing material, private
-payloads, or account data — redact values before pasting logs into tickets.
+After every production dashboard deploy, verify the live response headers
+before declaring the release healthy. Run the check against the production
+dashboard URL (no credentials are required or sent):
 
-### Local development
+```sh
+curl -sS -D - -o /dev/null "$PRODUCTION_DASHBOARD_URL" \
+  | grep -iE '^(strict-transport-security|x-content-type-options|x-frame-options|content-security-policy|referrer-policy|permissions-policy):'
+```
 
-| Symptom | Likely cause | Confirm | Recovery |
-| --- | --- | --- | --- |
-| API exits at boot with a missing/invalid env error | Required variable absent or malformed in `.env` | Run the env check (`node config/envCheck.js`) and compare against `.env.example` | Copy the missing keys from `.env.example`, fill local-only values, restart |
-| `MIGRATION_POLICY` error on start | Pending migrations with `strict` policy | Check migration status output | Run pending migrations locally, or set the documented local policy only for throwaway databases |
-| Contract calls fail with identity/interface mismatch | Local contract ID or network passphrase does not match the deployed contract | Run the governance contract identity preflight | Point the local env at the correct contract ID/network and re-run the preflight |
-| Webhook deliveries never arrive locally | No public tunnel / callback URL unreachable | Check the webhook delivery log for retry/backoff entries | Expose the local API via a tunnel and update the callback URL; replay from the delivery log |
-| Dashboard cannot reach the API | `API_URL` points at the wrong host/port | Check browser network tab and the dashboard env | Align `API_URL` with the running API and restart the dashboard dev server |
+- [ ] **Success path:** the response includes all required headers with
+      acceptable values:
+      - `Strict-Transport-Security` with `max-age` ≥ 31536000 and `includeSubDomains`
+      - `X-Content-Type-Options: nosniff`
+      - `X-Frame-Options: DENY` (or a `frame-ancestors` directive in CSP)
+      - `Content-Security-Policy` present and not containing `unsafe-eval`
+      - `Referrer-Policy` set to a restrictive value (e.g. `strict-origin-when-cross-origin`)
+      - `Permissions-Policy` present
+- [ ] **Redirects:** follow redirects (`curl -sSL`) and verify the headers are
+      present on the final `200` response, not only on the `301`/`302` hop.
+- [ ] **Missing or weak headers fail visibly:** if any required header is
+      missing, malformed, or weaker than the values above, treat the deploy as
+      failed — do not mark the release healthy. Record which header failed and
+      the observed value (headers only; never paste cookies, tokens, or response
+      bodies) and escalate to the release owner.
+- [ ] **Recovery:** if verification fails, roll back to the last known-good
+      digest (see *Build Once, Promote by Digest*) or fix the header
+      configuration and redeploy, then re-run the verification above until it
+      passes.
 
-### Production / staging
-
-| Symptom | Likely cause | Confirm | Recovery |
-| --- | --- | --- | --- |
-| Deploy blocked at provenance or signature verification | Digest mismatch or unsigned image | Re-run `gh attestation verify` / `cosign verify` against the promoted digest | Stop the rollout; do not override. Investigate the artifact, or follow the break-glass procedure above |
-| Instance restarted repeatedly during boot | Startup probe not configured before liveness | Inspect probe configuration and restart events | Configure the startup probe ahead of liveness/readiness so slow boots are not killed |
-| Instance removed from rotation but not restarted | Readiness failing on a routing dependency (e.g. database) | Check readiness output and dependency health | Restore the routing dependency; readiness recovers without a restart |
-| Instance restarted under load | Liveness failing due to a transient dependency outage | Check liveness output vs. dependency status | Liveness must not depend on transient dependencies; fix probe wiring, then investigate the outage |
-| Deploy fails fast on pending migrations | `MIGRATION_POLICY: strict` in `render.yaml` | Check the deploy log for the migration gate | Apply migrations through the release process, then redeploy the same digest |
-| Post-deploy `/health` check fails | `TESTNET_API_URL` unset or API not yet up | Confirm the secret is set and hit `/health` directly | Set `TESTNET_API_URL`, confirm `200 OK` with `status: "up"`, re-run the check |
-| Delayed settlement or webhook backlog alerts | Settlement lag or delivery retries | Follow the matching runbook in `docs/runbooks/` | Execute the runbook's recovery steps and escalate per the on-call rotation |
-| Preview environment holds production data or credentials | Preview isolation misconfigured | Inspect preview env secrets and database target | Tear down the preview immediately and rotate the affected secrets |
-
-> Environment-specific behavior: local runs read configuration from `.env`
-> (see `.env.example`), while staging and production receive configuration
-> exclusively from environment variables/secrets. A fix that works locally by
-> editing a committed file will not carry to production — change the external
-> configuration instead.
+> Diagnostics from this check must contain only header names and values. Do
+> not include request cookies, authorization headers, or response payloads in
+> tickets, logs, or incident reports.

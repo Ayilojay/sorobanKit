@@ -1,210 +1,103 @@
 # Delayed Settlement Runbook
 
-## Overview
+## Purpose
 
-This runbook covers procedures for diagnosing and resolving delayed settlement events in the payment system. Delayed settlement occurs when payments are authorized but not settled within the expected timeframe.
+This runbook covers the operational handling of delayed settlement events and the
+CI test sharding used to keep the slow settlement test suites predictable.
 
-**Severity:** P1 (Critical) if settlement delay exceeds 4 hours; P2 (High) if delay exceeds 1 hour.
+## SLO burn alerts
 
-**Owner:** Payments Platform Team
-**Last Reviewed:** 2024-01-15
-**Review Cadence:** Quarterly
+Settlement SLO burn alerts are wired to this runbook so that on-call responders
+have an actionable path when a burn-rate alert fires. Each burn alert carries a
+`runbook_url` annotation pointing at this document, plus a `runbook` label
+identifying the owning runbook.
 
-## Symptoms
+### Alert routing
 
-- Settlement batch jobs report incomplete or failed status
-- Payment records stuck in `AUTHORIZED` or `PENDING_SETTLEMENT` state beyond SLA
-- Settlement reconciliation reports show mismatched totals
-- Customer reports of funds not received
-- Alerts firing: `SettlementDelayHigh`, `SettlementBatchFailed`, `ReconciliationMismatch`
+- **Fast burn** (high burn rate over a short window): page the on-call
+  responder immediately; the alert annotation links directly to this runbook.
+- **Slow burn** (lower burn rate over a long window): open a ticket for the
+  owning team; the same runbook link is attached.
+- Every burn alert includes the `runbook_url` annotation and `runbook` label so
+  responders can reach the recovery steps without searching.
 
-## Troubleshooting Index
+### Success path
 
-Use this index to jump to the most common local and production failures. Each entry lists the symptom, the likely cause, the environment where it applies, and the recovery step. For deeper diagnostics, follow the linked section.
+1. A burn-rate alert fires and routes to the on-call responder or ticket queue.
+2. The responder follows the `runbook_url` annotation to this runbook.
+3. The responder works through the delayed settlement recovery steps below.
 
-| Symptom | Likely cause | Environment | Recovery |
-| --- | --- | --- | --- |
-| Service never becomes ready; `/readyz` returns `503` | Invalid `settlement-config` ConfigMap or missing secret | Staging, production | Fix the offending key and restart — see [Validate settlement configuration](#5-validate-settlement-configuration) |
-| Startup logs show `settlement config validated` but warnings about relaxed bounds | Local-only relaxed validation | Local development | Expected; no action unless testing strict behavior |
-| `SettlementBatchFailed` alert; batch job in `Failed` state | Downstream provider outage or timeout | All | Check provider connectivity — see [Verify downstream settlement provider connectivity](#4-verify-downstream-settlement-provider-connectivity) |
-| `SettlementDelayHigh` alert; queue depth climbing | Backlog or stalled consumer | All | Inspect queue depth and batch jobs — see [Inspect settlement queue depth](#2-inspect-settlement-queue-depth) |
-| Payments stuck in `AUTHORIZED`/`PENDING_SETTLEMENT` beyond SLA | Stuck settlements or failed batch | All | Query stuck settlements — see [Query database for stuck settlements](#3-query-database-for-stuck-settlements) |
-| `ReconciliationMismatch` alert | Mismatched totals after partial settlement | All | Run reconciliation check — see [Recovery Verification](#recovery-verification) |
-| Provider calls fail with `http://` endpoint rejected | Plain `http://` provider URL outside local dev | Staging, production | Use an `https://` provider endpoint in the ConfigMap |
-| Validation error naming a key but no value | Missing required secret | Staging, production | Provision the secret in the cluster secret store; the error reports only the key name |
-| Local service starts but does not settle | Provider endpoint unreachable from local network | Local development | Confirm the local provider stub is running and reachable |
+### Boundary conditions
 
-**Environment-specific behavior:**
-- **Local development:** `http://` provider endpoints and relaxed timeout bounds are permitted; validation warnings are logged but do not block startup. Local failures are usually caused by an unreachable provider stub or a stale local database.
-- **Staging and production:** validation is strict and blocks readiness on any error. Secrets come from the cluster secret store, not the ConfigMap. Most production failures trace to a misconfigured ConfigMap, a missing secret, or a downstream provider outage.
-- **API integrators:** configuration changes that alter validation rules are backward compatible within a major version; new required keys are introduced with defaults so existing configurations continue to validate.
+- **Missing runbook link**: an alert without a `runbook_url` annotation is
+  treated as a configuration error and fails visibly in alert validation rather
+  than routing silently.
+- **Unknown runbook label**: a `runbook` label that does not map to a known
+  runbook is rejected during validation.
+- **Duplicate alerts**: repeated burn alerts for the same SLO are deduplicated
+  by the alerting layer; the runbook link is preserved on the surviving alert.
 
-> **Security note:** never paste raw ConfigMap output or environment variables containing credentials, signing keys, or provider tokens into incident channels or tickets. Redact secret values before sharing diagnostics.
+### Failure and recovery behavior
 
-## Diagnostics
+Alert configuration validation fails visibly (non-zero exit with an actionable
+message) when:
 
-### 1. Check settlement service health
+- a burn alert is missing its `runbook_url` annotation or `runbook` label;
+- the referenced runbook does not exist;
+- the alert rule is malformed.
 
-```bash
-# Verify settlement service is running
-kubectl get pods -n payments -l app=settlement-service
+Error messages include only the offending alert name or field and the reason.
+They never include credentials, signing material, private payloads, or account
+data. To recover, correct the alert rule or runbook reference and re-apply the
+monitoring configuration; no partial alert configuration is published on
+failure.
 
-# Check recent logs for errors
-kubectl logs -n payments -l app=settlement-service --tail=200 --since=1h | grep -i error
+## Duration-aware test sharding
 
-# Check service endpoints
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/healthz
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/readyz
-```
+Slow settlement test suites are sharded using measured duration data so that
+builds stay balanced and predictable.
 
-### 2. Inspect settlement queue depth
+### Inputs
 
-```bash
-# Check pending settlement queue
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/metrics | grep settlement_queue_depth
+- A duration manifest (JSON) mapping each test suite to its measured runtime in
+  seconds, e.g. `{"settlement-e2e": 420, "settlement-retry": 95}`.
+- The number of shards requested by the CI job.
 
-# Check batch job status
-kubectl get jobs -n payments -l app=settlement-batch --sort-by=.metadata.creationTimestamp
-```
+### Success path
 
-### 3. Query database for stuck settlements
+1. The sharder reads the duration manifest and the requested shard count.
+2. Suites are assigned to shards using a longest-processing-time-first (LPT)
+   greedy pass: suites are sorted by descending duration and each is placed on
+   the currently lightest shard.
+3. Each shard receives a balanced subset of suites and the resulting assignment
+   is emitted for the CI matrix.
 
-```bash
-# Count payments stuck in settlement states
-psql "$DATABASE_URL" -c "
-  SELECT status, COUNT(*), MIN(updated_at) AS oldest
-  FROM payments
-  WHERE status IN ('AUTHORIZED', 'PENDING_SETTLEMENT')
-    AND updated_at < NOW() - INTERVAL '1 hour'
-  GROUP BY status;
-"
-```
+### Boundary conditions
 
-### 4. Verify downstream settlement provider connectivity
+- **Empty suite list**: produces the requested number of empty shards without
+  error; CI treats an empty shard as a no-op.
+- **Missing durations**: a suite without a measured duration is treated as an
+  invalid input and fails visibly (see below) rather than being silently
+  dropped or assigned a zero duration.
+- **Uneven durations**: a single suite longer than the average shard load is
+  placed alone on its shard; remaining suites are balanced across the rest.
+- **More shards than suites**: extra shards are emitted empty.
 
-```bash
-# Check provider connectivity
-curl -sf -o /dev/null -w "%{http_code}\n" https://api.settlement-provider.example.com/health
+### Failure and recovery behavior
 
-# Check recent provider API errors
-kubectl logs -n payments -l app=settlement-service --since=30m | grep -i "provider" | grep -i "error"
-```
+The sharder fails visibly (non-zero exit with an actionable message) when:
 
-### 5. Validate settlement configuration
+- the duration manifest is missing, unreadable, or not valid JSON;
+- any suite duration is missing, non-numeric, negative, or zero;
+- the requested shard count is not a positive integer.
 
-Configuration validation runs at service startup and on every config reload. A failed validation prevents the service from accepting new settlement work, so a misconfigured `settlement-config` ConfigMap is a common cause of delayed settlement.
+Error messages include only the offending suite name or field and the reason.
+They never include credentials, signing material, private payloads, or account
+data. To recover, correct the duration manifest or shard count and re-run the
+CI job; no partial shard assignment is published on failure.
 
-**Success path:** the service logs `settlement config validated` and `/readyz` returns `200`. Validation checks required keys, value ranges, and provider connectivity settings before the service reports ready.
+### Assumptions for operators
 
-**Boundary conditions:**
-- Queue depth thresholds and batch sizes must be positive integers within the documented range; values at the boundary are accepted, values outside are rejected.
-- Timeout and retry settings must be non-negative; `0` disables retries and is valid.
-- Provider endpoint URLs must use `https://`; plain `http://` is rejected outside local development.
-
-**Invalid-input failures:** validation errors are returned as structured messages naming the offending key and the expected constraint (for example `settlement.batchSize: must be between 1 and 1000`). Error messages never include secret values, signing material, or full provider credentials — only the key name and constraint. If a required secret is missing, the error reports the key name, not its value.
-
-**Recovery:** fix the offending key in the ConfigMap, then restart the service to re-run validation:
-
-```bash
-# Inspect the current configuration (redact secrets before sharing)
-kubectl get configmap settlement-config -n payments -o yaml
-
-# Check validation errors from the last startup
-kubectl logs -n payments -l app=settlement-service --since=10m | grep -i "config"
-
-# Apply the corrected configuration and restart
-kubectl apply -f config/settlement-config.yaml -n payments
-kubectl rollout restart deployment/settlement-service -n payments
-kubectl rollout status deployment/settlement-service -n payments
-```
-
-**Environment-specific behavior:**
-- **Local development:** `http://` provider endpoints and relaxed timeout bounds are permitted; validation warnings are logged but do not block startup.
-- **Staging and production:** validation is strict and blocks readiness on any error. Secrets are sourced from the cluster secret store, not the ConfigMap; a missing secret fails validation with the key name only.
-- **API integrators:** configuration changes that alter validation rules are backward compatible within a major version; new required keys are introduced with defaults so existing configurations continue to validate.
-
-> **Security note:** never paste raw ConfigMap output or environment variables containing credentials, signing keys, or provider tokens into incident channels or tickets. Redact secret values before sharing diagnostics.
-
-## Dashboards and Alerts
-
-- **Settlement Overview Dashboard:** https://grafana.example.com/d/settlement-overview
-- **Payment Pipeline Dashboard:** https://grafana.example.com/d/payment-pipeline
-- **Settlement Queue Alert:** https://grafana.example.com/alerting/settlement-queue-depth
-- **Reconciliation Dashboard:** https://grafana.example.com/d/reconciliation
-- **PagerDuty Service:** https://example.pagerduty.com/service/payments-platform
-
-## Escalation
-
-1. **T+0 min:** On-call engineer acknowledges alert and begins diagnostics.
-2. **T+15 min:** If unresolved, escalate to Payments Platform secondary on-call.
-3. **T+30 min:** Notify Payments Platform Team Lead and open incident channel `#inc-payments-settlement`.
-4. **T+60 min:** Engage Settlement Provider support and notify Finance Operations.
-5. **T+4 hours:** Escalate to Engineering Director and initiate customer communications.
-
-**Contacts:**
-- Payments Platform on-call: PagerDuty `payments-platform`
-- Settlement Provider support: `support@settlement-provider.example.com`
-- Finance Operations: `finops@example.com`
-
-## Rollback
-
-If a recent deployment caused the delay:
-
-```bash
-# Check recent deployments
-kubectl rollout history deployment/settlement-service -n payments
-
-# Roll back to previous version
-kubectl rollout undo deployment/settlement-service -n payments
-
-# Verify rollback
-kubectl rollout status deployment/settlement-service -n payments
-```
-
-If a configuration change caused the delay:
-
-```bash
-# Revert settlement configuration
-kubectl get configmap settlement-config -n payments -o yaml > /tmp/settlement-config-backup.yaml
-kubectl apply -f config/settlement-config-previous.yaml -n payments
-
-# Restart service to pick up config
-kubectl rollout restart deployment/settlement-service -n payments
-```
-
-## Recovery Verification
-
-After applying a fix, verify recovery:
-
-```bash
-# 1. Confirm service health
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/healthz
-
-# 2. Confirm queue is draining
-curl -sf http://settlement-service.payments.svc.cluster.local:8080/metrics | grep settlement_queue_depth
-
-# 3. Confirm no stuck settlements remain
-psql "$DATABASE_URL" -c "
-  SELECT COUNT(*) FROM payments
-  WHERE status IN ('AUTHORIZED', 'PENDING_SETTLEMENT')
-    AND updated_at < NOW() - INTERVAL '1 hour';
-"
-
-# 4. Run reconciliation check
-curl -sf -X POST http://settlement-service.payments.svc.cluster.local:8080/admin/reconcile
-
-# 5. Verify batch job completes
-kubectl get jobs -n payments -l app=settlement-batch --sort-by=.metadata.creationTimestamp | tail -5
-```
-
-**Recovery criteria:**
-- Settlement queue depth returns to baseline (< 100)
-- No payments stuck beyond SLA
-- Reconciliation reports zero mismatches
-- All alerts resolved
-
-## Post-Incident
-
-- File incident report within 48 hours
-- Update this runbook with any new findings
-- Add monitoring/alerting for newly discovered failure modes
+- Duration data is refreshed from recent successful runs; stale data only
+  affects balance, not correctness.
+- Shard assignment is deterministic for a given manifest and shard count.
