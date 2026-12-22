@@ -9,6 +9,13 @@ const {
   auditAdminAction,
 } = require('../../middleware/adminPermissions');
 
+// Permission matrix for this router (see docs/admin-permission-matrix.md):
+//   GET  /admin/dlq              -> ADMIN_PERMISSIONS.READ
+//   GET  /admin/dlq/health       -> ADMIN_PERMISSIONS.READ
+//   POST /admin/dlq/:id/replay   -> ADMIN_PERMISSIONS.OPERATIONAL
+// Denials are produced by `requirePermission` (403) and never include
+// webhook URLs, secrets, or payloads in the response body.
+
 // Bounds for the queue-health summary so labels stay portable across
 // environments (small test fixtures and large production queues alike).
 const HEALTH_MAX_ATTEMPT_BUCKETS = 10;
@@ -177,6 +184,7 @@ module.exports = (router, adminAuth, getPrisma) => {
   router.get(
     '/admin/dlq/health',
     adminAuth,
+    requirePermission(ADMIN_PERMISSIONS.READ),
     asyncHandler(async (req, res, next) => {
       const { prisma } = getPrisma();
       const now = Date.now();
@@ -329,6 +337,12 @@ module.exports = (router, adminAuth, getPrisma) => {
 
         if (!result.ok) {
           const code = result.error === 'DLQ entry not found' ? 'NOT_FOUND' : 'CONFLICT';
+          // Only surface the stable, non-sensitive reason codes from the
+          // worker; never echo webhook URLs, secrets, or payloads.
+          const safeReason =
+            result.error === 'DLQ entry not found'
+              ? 'DLQ entry not found'
+              : 'DLQ entry could not be replayed';
           await auditAdminAction(req, {
             action: 'dlq.replay',
             permission: ADMIN_PERMISSIONS.OPERATIONAL,
@@ -336,7 +350,7 @@ module.exports = (router, adminAuth, getPrisma) => {
             reason: result.error,
             target: id,
           });
-          return next(new ApiError(code, result.error));
+          return next(new ApiError(code, safeReason));
         }
 
         await auditAdminAction(req, {
@@ -355,7 +369,14 @@ module.exports = (router, adminAuth, getPrisma) => {
           reason: error && error.message ? error.message : 'unknown_error',
           target: id,
         });
-        return next(error);
+        // Return an actionable, generic message rather than the raw error,
+        // which may contain connection strings or webhook details.
+        return next(
+          new ApiError(
+            'INTERNAL_ERROR',
+            'DLQ replay failed; check the audit log for details and retry.',
+          ),
+        );
       }
     }),
   );
