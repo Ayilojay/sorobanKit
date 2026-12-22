@@ -255,99 +255,80 @@ const webhookDlqOldestAge = new client.Gauge({
   help: 'Age in seconds of the oldest webhook event in the dead-letter queue (0 when empty)',
 });
 
-// --- Rate-limit decision metrics -----------------------------------------
-// These expose structured state for rate-limit decisions so operators can see
-// how often requests are allowed vs. denied and why. Label values are strictly
-// bounded enums: the decision outcome, a coarse reason, the limit tier and the
-// route template. Raw keys, IP addresses, user identifiers and concrete path
-// parameters must never be used as label values.
+// --- Per-destination webhook concurrency & Retry-After ---------------------
+// These back the per-destination delivery concurrency limiter and the
+// Retry-After honoring logic. `destination` must be a bounded, non-sensitive
+// identifier (e.g. a short hash of the endpoint URL or the endpoint id) and
+// never the full URL, which may embed credentials or query tokens.
 
-// Counter: rate-limit decisions by outcome, reason, tier and route template.
-const rateLimitDecisionsTotal = new client.Counter({
-  name: 'stellar_tags_rate_limit_decisions_total',
-  help: 'Rate-limit decisions by outcome (allowed/denied), reason, tier and route',
-  labelNames: ['decision', 'reason', 'tier', 'route'],
+// Gauge: number of webhook deliveries currently in flight per destination.
+const webhookDestinationInFlight = new client.Gauge({
+  name: 'stellar_tags_webhook_destination_in_flight',
+  help: 'Webhook deliveries currently in flight per destination',
+  labelNames: ['destination'],
 });
 
-// Gauge: remaining request budget for the most recently evaluated bucket, by
-// tier and route template. Reported as 0 when exhausted.
-const rateLimitRemaining = new client.Gauge({
-  name: 'stellar_tags_rate_limit_remaining',
-  help: 'Remaining request budget for the most recently evaluated rate-limit bucket',
-  labelNames: ['tier', 'route'],
+// Counter: deliveries deferred or requeued because the destination was at its
+// concurrency limit. `reason` is a fixed enum: concurrency_limit | retry_after.
+const webhookDeliveryDeferredTotal = new client.Counter({
+  name: 'stellar_tags_webhook_delivery_deferred_total',
+  help: 'Webhook deliveries deferred or requeued before an attempt',
+  labelNames: ['destination', 'reason'],
 });
 
-const RATE_LIMIT_DECISIONS = Object.freeze({
-  allowed: 'allowed',
-  denied: 'denied',
+// Counter: retries whose delay was taken from the receiver's Retry-After
+// header rather than the default exponential backoff.
+const webhookRetryAfterHonoredTotal = new client.Counter({
+  name: 'stellar_tags_webhook_retry_after_honored_total',
+  help: 'Webhook retries scheduled using the receiver Retry-After header',
+  labelNames: ['destination'],
 });
 
-// Coarse, bounded reasons for a decision. Anything unrecognised collapses to
-// 'other' so a caller cannot inject arbitrary label values.
-const RATE_LIMIT_REASONS = Object.freeze({
-  within_limit: 'within_limit',
-  limit_exceeded: 'limit_exceeded',
-  burst_exceeded: 'burst_exceeded',
-  store_unavailable: 'store_unavailable',
-  other: 'other',
-});
+const WEBHOOK_DEFER_REASONS = Object.freeze(['concurrency_limit', 'retry_after']);
 
-// Coarse limit tiers. Unknown tiers collapse to 'default'.
-const RATE_LIMIT_TIERS = Object.freeze({
-  anonymous: 'anonymous',
-  authenticated: 'authenticated',
-  partner: 'partner',
-  internal: 'internal',
-  default: 'default',
-});
-
-function normalizeRateLimitLabel(value, allowed, fallback) {
-  if (typeof value === 'string' && Object.prototype.hasOwnProperty.call(allowed, value)) {
-    return value;
-  }
-  return fallback;
+/**
+ * Normalizes a destination identifier for use as a metric label. Callers are
+ * expected to pass an already-hashed or opaque id; this only guards against
+ * empty values and trims overly long strings so cardinality stays bounded.
+ */
+function normalizeWebhookDestination(destination) {
+  if (typeof destination !== 'string') return 'unknown';
+  const trimmed = destination.trim();
+  if (!trimmed) return 'unknown';
+  return trimmed.length > 64 ? trimmed.slice(0, 64) : trimmed;
 }
 
 /**
- * Records one rate-limit decision.
- * @param {object} params
- * @param {string} params.decision - allowed | denied
- * @param {string} [params.reason] - bounded reason enum
- * @param {string} [params.tier] - bounded limit tier enum
- * @param {string} [params.route] - route template (never a concrete path)
- * @param {number} [params.remaining] - remaining budget after the decision
+ * Sets the in-flight delivery gauge for a destination. Negative or non-finite
+ * values are clamped to 0.
  */
-function recordRateLimitDecision({ decision, reason, tier, route, remaining } = {}) {
-  const decisionLabel = normalizeRateLimitLabel(
-    decision,
-    RATE_LIMIT_DECISIONS,
-    RATE_LIMIT_DECISIONS.denied,
+function setWebhookDestinationInFlight({ destination, inFlight } = {}) {
+  const value = Number(inFlight);
+  webhookDestinationInFlight.set(
+    { destination: normalizeWebhookDestination(destination) },
+    Number.isFinite(value) && value > 0 ? value : 0,
   );
-  const reasonLabel = normalizeRateLimitLabel(
+}
+
+/**
+ * Increments the deferred-delivery counter for a destination. Unknown reasons
+ * are ignored so a typo cannot create unbounded label values.
+ */
+function recordWebhookDeliveryDeferred({ destination, reason } = {}) {
+  if (!WEBHOOK_DEFER_REASONS.includes(reason)) return;
+  webhookDeliveryDeferredTotal.inc({
+    destination: normalizeWebhookDestination(destination),
     reason,
-    RATE_LIMIT_REASONS,
-    RATE_LIMIT_REASONS.other,
-  );
-  const tierLabel = normalizeRateLimitLabel(
-    tier,
-    RATE_LIMIT_TIERS,
-    RATE_LIMIT_TIERS.default,
-  );
-  const routeLabel = typeof route === 'string' && route.length > 0 ? route : 'unknown';
-
-  rateLimitDecisionsTotal.inc({
-    decision: decisionLabel,
-    reason: reasonLabel,
-    tier: tierLabel,
-    route: routeLabel,
   });
+}
 
-  if (typeof remaining === 'number' && Number.isFinite(remaining)) {
-    rateLimitRemaining.set(
-      { tier: tierLabel, route: routeLabel },
-      Math.max(remaining, 0),
-    );
-  }
+/**
+ * Increments the Retry-After-honored counter for a destination.
+ */
+function recordWebhookRetryAfterHonored({ destination } = {}) {
+  webhookRetryAfterHonoredTotal.inc({
+    destination: normalizeWebhookDestination(destination),
+  });
 }
 
 // --- Canary rollout metrics ----------------------------------------------
@@ -573,13 +554,14 @@ module.exports = {
   sliLatencySeconds,
   ledgerFinalitySeconds,
   oldestUnreconciledIntentAgeSeconds,
-  // Rate-limit decision metrics
-  RATE_LIMIT_DECISIONS,
-  RATE_LIMIT_REASONS,
-  RATE_LIMIT_TIERS,
-  rateLimitDecisionsTotal,
-  rateLimitRemaining,
-  recordRateLimitDecision,
+  // Webhook concurrency / Retry-After metrics
+  WEBHOOK_DEFER_REASONS,
+  webhookDestinationInFlight,
+  webhookDeliveryDeferredTotal,
+  webhookRetryAfterHonoredTotal,
+  setWebhookDestinationInFlight,
+  recordWebhookDeliveryDeferred,
+  recordWebhookRetryAfterHonored,
   // Canary rollout metrics
   CANARY_GATE_STATES,
   canaryRequestsTotal,

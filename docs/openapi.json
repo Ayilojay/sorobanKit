@@ -281,7 +281,7 @@
         "tags": ["Tags"],
         "summary": "Create payment intents in bulk",
         "operationId": "createTagsBulk",
-        "description": "Creates multiple payment intents atomically. Each request carries a client-supplied `batchId` (stable batch identifier) and each item carries a client-supplied `externalId` (stable item identifier). Persistence is all-or-nothing: if any item fails validation, no items are written and the response is `400` with per-item validation details. Item ordering in the response matches the request order. Retries are safe: repeating a request with the same `batchId` and `externalId` values returns the previously created batch (`200`) instead of creating duplicates; reusing an `externalId` with different content is rejected with `409 Conflict`.",
+        "description": "Creates multiple payment intents atomically. Each request carries a client-supplied `batchId` (stable batch identifier) and each item carries a client-supplied `externalId` (stable item identifier). Persistence is all-or-nothing: if any item fails validation, no items are written and the response is `400` with per-item validation details. Item ordering in the response matches the request order. Retries are safe: repeating a request with the same `batchId` and `externalId` values returns the previously created batch (`200`) instead of creating duplicates; reusing an `externalId` with different content is rejected with `409 Conflict`.\n\nBefore any transfer is submitted, the batch is preflighted for size and resource cost: the item count, the aggregate transfer amount, and the estimated resource cost of the whole batch are checked against the configured limits. A batch that exceeds a limit is rejected atomically before any transfer is attempted, with `400 INVALID_INPUT` (or `413 PAYLOAD_TOO_LARGE` when the batch exceeds the maximum item count) and `error.details` naming the offending field and the limit. No partial batch is ever submitted, and a rejected batch can be retried unchanged after the caller reduces its size or cost.",
         "security": [{ "bearerAuth": [] }],
         "requestBody": {
           "required": true,
@@ -316,7 +316,13 @@
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": {
+            "description": "Batch exceeds the maximum item count or resource-cost limit; rejected before any transfer is attempted",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
         }
       }
     },
@@ -671,6 +677,174 @@
         }
       }
     },
+    "/api/webhooks/events": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Ingest a provider webhook event",
+        "description": "Ingests a webhook event delivered by a payment provider. Ingestion is idempotent by provider event ID: the provider event ID is taken from the `providerEventId` body field, or from the `X-Webhook-Event-Id` header when the body field is absent. Re-delivering an event with an already-ingested provider event ID does not create a second event or re-trigger processing; the server responds `200 OK` with the original ingestion record and sets `X-Idempotent-Replay: true`. A first-time ingestion responds `202 Accepted`. Reusing a provider event ID with a different payload digest is rejected with `409 Conflict`. The request signature is verified before any state is read or written; signature material is never echoed in responses or diagnostics. The server honors an incoming W3C `traceparent`/`tracestate` header pair and propagates the resulting trace context to downstream processing; the response carries the `traceparent` header for the accepted event.",
+        "operationId": "ingestWebhookEvent",
+        "parameters": [
+          {
+            "name": "X-Webhook-Event-Id",
+            "in": "header",
+            "required": false,
+            "description": "Provider-assigned event identifier. Used as the idempotency key when the request body does not carry `providerEventId`. When both are present they must match, otherwise the request is rejected with `400 INVALID_INPUT`.",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 255 }
+          },
+          { "$ref": "#/components/parameters/TraceParentParam" },
+          { "$ref": "#/components/parameters/TraceStateParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookEventInput" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Event accepted for processing",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" },
+              "traceparent": { "$ref": "#/components/headers/TraceParentHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookEventIngestion" }
+              }
+            }
+          },
+          "200": {
+            "description": "Duplicate delivery of an already-ingested provider event; the original ingestion record is returned and no new processing is triggered",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" },
+              "traceparent": { "$ref": "#/components/headers/TraceParentHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookEventIngestion" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "500": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "503": { "$ref": "#/components/responses/ApiErrorResponse" }
+        }
+      }
+    },
+    "/api/webhooks/destinations": {
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "List webhook destinations",
+        "description": "Lists the webhook destinations owned by the authenticated caller. Requires the `webhooks:read` permission.",
+        "operationId": "listWebhookDestinations",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:read",
+        "responses": {
+          "200": {
+            "description": "Webhook destinations owned by the caller",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestinationList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Create a webhook destination",
+        "description": "Creates a webhook destination owned by the authenticated caller. `maxConcurrency` bounds the number of in-flight deliveries to this destination; when the limit is reached, further deliveries for the destination wait in the queue rather than being dropped. When omitted, the server default (`WEBHOOK_DEFAULT_MAX_CONCURRENCY`) applies. Requires the `webhooks:configure` permission.",
+        "operationId": "createWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookDestinationInput" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Webhook destination created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/webhooks/destinations/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/WebhookDestinationIdParam" }
+      ],
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "Get a webhook destination",
+        "description": "Returns a webhook destination. Only the destination owner may read it; other authenticated callers receive `403 Forbidden`. Requires the `webhooks:read` permission.",
+        "operationId": "getWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:read",
+        "responses": {
+          "200": {
+            "description": "Webhook destination details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Webhooks"],
+        "summary": "Update a webhook destination",
+        "description": "Updates a webhook destination, including its per-destination delivery concurrency limit (`maxConcurrency`). Lowering the limit takes effect for new deliveries; deliveries already in flight are allowed to finish. Only the destination owner may update it. Requires the `webhooks:configure` permission.",
+        "operationId": "updateWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookDestinationInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook destination updated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
     "/api/admin/stats/refresh": {
       "post": {
         "tags": ["Admin"],
@@ -714,4 +888,1003 @@
               }
             }
           },
-          "401": { "$ref": "#/components
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/admin/api-keys/{id}/rotate": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ApiKeyIdParam" }
+      ],
+      "post": {
+        "tags": ["Admin"],
+        "summary": "Rotate an API key with a bounded overlap window",
+        "description": "Issues a successor API key and schedules revocation of the predecessor at the end of a bounded overlap window (default 24 hours, capped by `API_KEY_ROTATION_MAX_OVERLAP_HOURS`). Both keys are accepted during the overlap; the predecessor is revoked immediately at the end of the window. The response contains the raw successor key material exactly once; subsequent reads of the key return only redacted metadata. Rotation is transactional and idempotent per predecessor: concurrent rotation attempts yield a single successor and losers receive `409 Conflict`. Requires the `admin:configure` permission and a confirmed step-up challenge bound to this action and payload hash.",
+        "operationId": "rotateApiKey",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "x-requires-step-up": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RotateApiKeyInput" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successor key issued; raw key material is returned only in this response",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRotationResult" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "428": { "$ref": "#/components/responses/StepUpRequired" }
+        }
+      }
+    },
+    "/api/admin/api-keys/{id}/revoke": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ApiKeyIdParam" }
+      ],
+      "post": {
+        "tags": ["Admin"],
+        "summary": "Immediately revoke an API key",
+        "description": "Revokes the key immediately, including any key still inside its rotation overlap window. Revocation is auditable: the response records the actor, reason, and timestamp. Requires the `admin:configure` permission.",
+        "operationId": "revokeApiKey",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RevokeApiKeyInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Key revoked",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKey" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/admin/step-up/challenges": {
+      "post": {
+        "tags": ["Admin"],
+        "summary": "Issue a step-up verification challenge",
+        "description": "Issues a short-lived, single-use challenge bound to the requested action and the SHA-256 hash of the canonical request payload. The challenge expires after `STEP_UP_CHALLENGE_TTL_SECONDS` (default 300 seconds). The caller confirms the challenge out-of-band (second factor) and then submits the confirmation token with the high-impact request. Requires the `admin:operate` permission.",
+        "operationId": "createStepUpChallenge",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:operate",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StepUpChallengeInput" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Challenge issued",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/StepUpChallenge" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/admin/step-up/challenges/{challengeId}/confirm": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ChallengeIdParam" }
+      ],
+      "post": {
+        "tags": ["Admin"],
+        "summary": "Confirm a step-up verification challenge",
+        "description": "Confirms the challenge with the second-factor code. On success the challenge becomes a single-use confirmation token bound to the original action and payload hash. Confirmation fails with `410 Gone` when the challenge has expired, `409 Conflict` when it was already used, and `422 Unprocessable Entity` when the action or payload hash does not match the request being authorized. Requires the `admin:operate` permission.",
+        "operationId": "confirmStepUpChallenge",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:operate",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StepUpConfirmationInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Challenge confirmed; confirmation token issued",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/StepUpConfirmation" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "410": { "$ref": "#/components/responses/Gone" },
+          "422": { "$ref": "#/components/responses/UnprocessableEntity" }
+        }
+      }
+    },
+    "/api/admin/contracts/{contractId}/upgrade": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ContractIdParam" }
+      ],
+      "post": {
+        "tags": ["Admin"],
+        "summary": "Upgrade a contract to a new WASM hash",
+        "description": "High-impact configuration change. Requires the `admin:configure` permission and a confirmed, single-use step-up challenge bound to the `contract.upgrade` action and the SHA-256 hash of the canonical request payload. Missing step-up yields `428 Precondition Required`; expired challenges yield `410 Gone`; reused challenges yield `409 Conflict`; mismatched action or payload hash yields `422 Unprocessable Entity`. Every attempt, successful or not, is recorded in the audit log with the actor, action, payload hash, and challenge id.",
+        "operationId": "upgradeContract",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "x-requires-step-up": true,
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ContractUpgradeInput" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Upgrade accepted for execution",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ContractUpgradeResult" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "410": { "$ref": "#/components/responses/Gone" },
+          "422": { "$ref": "#/components/responses/UnprocessableEntity" },
+          "428": { "$ref": "#/components/responses/StepUpRequired" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "headers": {
+      "ETagHeader": {
+        "description": "Strong validator computed from the canonical response data",
+        "schema": { "type": "string" }
+      },
+      "PublicCacheControlHeader": {
+        "description": "Public caching directive for authorization-independent responses",
+        "schema": { "type": "string", "example": "public, max-age=60" }
+      },
+      "PrivateNoStoreCacheControlHeader": {
+        "description": "Prevents shared caching of authorization-dependent responses",
+        "schema": { "type": "string", "example": "private, no-store" }
+      },
+      "VaryHeader": {
+        "description": "Response varies on these request headers",
+        "schema": { "type": "string", "example": "Accept, Accept-Encoding" }
+      },
+      "IdempotentReplayHeader": {
+        "description": "Set to `true` when the response replays the outcome of a previously processed request (for example a duplicate webhook delivery or a replayed idempotency key).",
+        "schema": { "type": "boolean" }
+      },
+      "TraceParentHeader": {
+        "description": "W3C Trace Context `traceparent` header for the trace that handled the request. Safe to log and forward; contains no credentials or payload data.",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
+      }
+    },
+    "parameters": {
+      "ApiVersionParam": {
+        "name": "X-API-Version",
+        "in": "header",
+        "required": false,
+        "description": "Pinned published contract version (semver). Defaults to the current contract version when omitted. Unsupported versions are rejected with 400 INVALID_INPUT.",
+        "schema": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" }
+      },
+      "PageParam": {
+        "name": "page",
+        "in": "query",
+        "description": "Page number (1-based)",
+        "schema": { "type": "integer", "minimum": 1, "default": 1 }
+      },
+      "LimitParam": {
+        "name": "limit",
+        "in": "query",
+        "description": "Maximum number of items per page",
+        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+      },
+      "CursorParam": {
+        "name": "cursor",
+        "in": "query",
+        "description": "Opaque cursor for pagination",
+        "schema": { "type": "string" }
+      },
+      "TagIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Tag identifier",
+        "schema": { "type": "string" }
+      },
+      "AddressParam": {
+        "name": "address",
+        "in": "path",
+        "required": true,
+        "description": "Stellar account address",
+        "schema": { "type": "string" }
+      },
+      "TokenParam": {
+        "name": "token",
+        "in": "path",
+        "required": true,
+        "description": "Token identifier (asset code or contract address)",
+        "schema": { "type": "string" }
+      },
+      "IdempotencyKeyParam": {
+        "name": "X-Idempotency-Key",
+        "in": "header",
+        "required": false,
+        "description": "Client-generated idempotency key scoped to the authenticated principal and operation. Reusing the key for retries of the same logical operation returns the original outcome and sets `X-Idempotent-Replay: true`. Generate a fresh key per logical operation; keys expire.",
+        "schema": { "type": "string", "minLength": 8, "maxLength": 255 }
+      },
+      "TraceParentParam": {
+        "name": "traceparent",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context `traceparent` header (`version-traceId-parentId-flags`). When present and well-formed, the server continues the incoming trace; malformed values are ignored and a new trace is started rather than failing the request.",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
+      },
+      "TraceStateParam": {
+        "name": "tracestate",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context `tracestate` header carrying vendor-specific trace state. Propagated unchanged when the incoming `traceparent` is accepted.",
+        "schema": { "type": "string", "maxLength": 512 }
+      },
+      "WebhookDestinationIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Webhook destination identifier",
+        "schema": { "type": "string" }
+      }
+    },
+    "responses": {
+      "ApiErrorResponse": {
+        "description": "A standardized API error. Clients map `error.code` to a central catalog for actionable, accessible recovery guidance, fall back safely for unknown codes, honor `error.retryable` for retry behavior, and display `reference_id` for support correlation.",
+        "headers": {
+          "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "BadRequest": {
+        "description": "Invalid request",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Authentication required or invalid credentials",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Authenticated but not permitted (e.g. not the original owner)",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Resource not found",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "State transition conflict (name reserved, stale restore proof, or concurrent transition lost)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "Gone": {
+        "description": "Reservation window expired or step-up challenge expired; the operation can no longer proceed",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "UnprocessableEntity": {
+        "description": "Step-up challenge action or payload hash does not match the request being authorized",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "StepUpRequired": {
+        "description": "A confirmed step-up challenge is required for this high-impact action",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "NotModified": {
+        "description": "The `If-None-Match` validator matched the current ETag; the representation is unchanged",
+        "headers": {
+          "ETag": { "$ref": "#/components/headers/ETagHeader" },
+          "Cache-Control": { "$ref": "#/components/headers/PublicCacheControlHeader" }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Connection limit exceeded for this client",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      }
+    },
+    "headers": {
+      "ApiVersion": {
+        "description": "The contract version used to serve the response.",
+        "schema": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" }
+      },
+      "Deprecation": {
+        "description": "Present when the endpoint or a field in the response is deprecated. Value is the RFC 9745 deprecation timestamp.",
+        "schema": { "type": "string" }
+      },
+      "Sunset": {
+        "description": "Present when the endpoint or a field in the response is deprecated. Value is the RFC 8594 sunset timestamp after which removal may occur (at least API_DEPRECATION_WINDOW_DAYS after Deprecation).",
+        "schema": { "type": "string" }
+      }
+    },
+    "schemas": {
+      "TagInput": {
+        "type": "object",
+        "required": ["username", "address"],
+        "properties": {
+          "username": { "type": "string" },
+          "address": { "type": "string" }
+        }
+      },
+      "Tag": {
+        "type": "object",
+        "required": ["id", "username", "address"],
+        "properties": {
+          "id": { "type": "string" },
+          "username": { "type": "string" },
+          "address": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "deletedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CompatibilityReport": {
+        "type": "object",
+        "description": "Result of replaying a released client contract against the candidate server behavior.",
+        "required": ["version", "compatible"],
+        "properties": {
+          "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+          "compatible": { "type": "boolean" },
+          "breakingChanges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "method", "kind", "diff"],
+              "properties": {
+                "path": { "type": "string" },
+                "method": { "type": "string" },
+                "kind": {
+                  "type": "string",
+                  "enum": ["response_field_removed", "response_type_changed", "status_code_removed", "request_field_required", "request_field_removed"]
+                },
+                "diff": { "type": "string" }
+              }
+            }
+          },
+          "deprecations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "method", "deprecatedAt", "sunsetAt"],
+              "properties": {
+                "path": { "type": "string" },
+                "method": { "type": "string" },
+                "deprecatedAt": { "type": "string", "format": "date-time" },
+                "sunsetAt": { "type": "string", "format": "date-time" }
+              }
+            }
+          }
+        }
+      },
+      "TagList": {
+        "type": "object",
+        "required": ["data"],
+        "properties": {
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/Tag" } },
+          "totalCount": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "currentPage": { "type": "integer" }
+        }
+      },
+      "ActivityList": {
+        "type": "object",
+        "required": ["data"],
+        "properties": {
+          "data": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "nextCursor": { "type": "string" },
+          "hasMore": { "type": "boolean" }
+        }
+      },
+      "Stats": {
+        "type": "object",
+        "description": "Aggregate metrics and the refresh watermark for the reporting read model.",
+        "additionalProperties": true
+      },
+      "ExportJobInput": {
+        "type": "object",
+        "required": ["format"],
+        "properties": {
+          "format": {
+            "type": "string",
+            "enum": ["csv", "ndjson"],
+            "description": "Serialization format of the export artifact"
+          },
+          "resource": {
+            "type": "string",
+            "description": "Logical dataset to export (e.g. tags, activity)"
+          },
+          "filters": {
+            "type": "object",
+            "description": "Optional dataset-specific filters",
+            "additionalProperties": true
+          }
+        }
+      },
+      "ExportJob": {
+        "type": "object",
+        "required": ["id", "status", "format", "createdAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["queued", "running", "succeeded", "failed", "cancelled", "expired"]
+          },
+          "format": { "type": "string", "enum": ["csv", "ndjson"] },
+          "resource": { "type": "string" },
+          "progress": {
+            "type": "object",
+            "description": "Progress of the export job",
+            "properties": {
+              "processed": { "type": "integer", "minimum": 0 },
+              "total": { "type": "integer", "minimum": 0 },
+              "percent": { "type": "number", "minimum": 0, "maximum": 100 }
+            }
+          },
+          "ownerId": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "startedAt": { "type": "string", "format": "date-time" },
+          "completedAt": { "type": "string", "format": "date-time" },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the downloadable artifact expires; after this the download returns 410 Gone"
+          },
+          "error": { "type": "string" }
+        }
+      },
+      "StatsRefreshStatus": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": { "type": "string", "enum": ["idle", "refreshing", "succeeded", "failed"] },
+          "sourceWatermark": { "type": "string", "format": "date-time" },
+          "startedAt": { "type": "string", "format": "date-time" },
+          "completedAt": { "type": "string", "format": "date-time" },
+          "error": { "type": "string" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["success", "error"],
+        "properties": {
+          "success": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "required": ["code", "message", "retryable"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "INVALID_INPUT",
+                  "UNAUTHENTICATED",
+                  "FORBIDDEN",
+                  "NOT_FOUND",
+                  "METHOD_NOT_ALLOWED",
+                  "GONE",
+                  "CONFLICT",
+                  "PAYLOAD_TOO_LARGE",
+                  "UNSUPPORTED_MEDIA_TYPE",
+                  "VALIDATION_FAILED",
+                  "RATE_LIMITED",
+                  "INTERNAL_ERROR",
+                  "UPSTREAM_ERROR",
+                  "SERVICE_UNAVAILABLE",
+                  "INSUFFICIENT_PERMISSION",
+                  "STEP_UP_REQUIRED",
+                  "STEP_UP_CHALLENGE_EXPIRED",
+                  "STEP_UP_CHALLENGE_REUSED",
+                  "STEP_UP_CHALLENGE_MISMATCH",
+                  "BATCH_TOO_LARGE",
+                  "RESOURCE_COST_EXCEEDED"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Safe, human-readable message. Clients should prefer their central code-to-message catalog and use this only as a fallback."
+              },
+              "retryable": {
+                "type": "boolean",
+                "description": "Whether the client may retry the same operation. When `true`, retry with backoff (reusing the same `X-Idempotency-Key` for state-changing requests). When `false`, do not auto-retry; surface remediation guidance instead."
+              },
+              "details": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["field", "message"],
+                  "properties": {
+                    "field": { "type": "string" },
+                    "message": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "correlation_id": {
+            "type": "string",
+            "description": "Opaque tracing identifier. Safe to display and log; never contains internal details."
+          },
+          "reference_id": {
+            "type": "string",
+            "description": "Safe, opaque, non-sensitive reference identifier for support correlation. Display to the user when present. Never a secret and never contains server internals."
+          }
+        }
+      },
+      "HealthStatus": {
+        "type": "object",
+        "required": ["status", "timestamp", "database", "redis", "horizon"],
+        "properties": {
+          "status": { "type": "string", "enum": ["UP", "DRAINING"] },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "database": { "type": "string", "enum": ["up", "draining", "down"] },
+          "redis": { "type": "string", "enum": ["up", "draining", "down", "not configured"] },
+          "horizon": { "type": "string", "enum": ["up", "draining", "down"] }
+        }
+      },
+      "StartupHealthStatus": {
+        "type": "object",
+        "description": "Result of the startup probe. `status` is `UP` once initialization has completed and `DOWN` while it is still in progress or has failed.",
+        "required": ["status", "timestamp", "initialized"],
+        "properties": {
+          "status": { "type": "string", "enum": ["UP", "DOWN"] },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "initialized": { "type": "boolean" },
+          "phase": {
+            "type": "string",
+            "description": "Current initialization phase, for diagnostics only",
+            "enum": ["pending", "initializing", "completed", "failed"]
+          },
+          "durationMs": { "type": "integer", "minimum": 0 },
+          "error": { "type": "string" }
+        }
+      },
+      "LivenessHealthStatus": {
+        "type": "object",
+        "description": "Result of the liveness probe. Dependency health is deliberately excluded; only process responsiveness is reported.",
+        "required": ["status", "timestamp", "uptimeSeconds"],
+        "properties": {
+          "status": { "type": "string", "enum": ["UP", "DOWN"] },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "uptimeSeconds": { "type": "number", "minimum": 0 },
+          "eventLoopResponsive": { "type": "boolean" },
+          "eventLoopLagMs": { "type": "number", "minimum": 0 },
+          "error": { "type": "string" }
+        }
+      },
+      "ReadinessHealthStatus": {
+        "type": "object",
+        "description": "Result of the readiness probe. Only routing-critical dependencies are reported; Horizon is excluded because it does not affect routing.",
+        "required": ["status", "timestamp", "initialized", "database"],
+        "properties": {
+          "status": { "type": "string", "enum": ["UP", "DOWN"] },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "initialized": { "type": "boolean" },
+          "database": { "type": "string", "enum": ["up", "down"] },
+          "redis": { "type": "string", "enum": ["up", "down", "not configured"] },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "status", "critical"],
+              "properties": {
+                "name": { "type": "string" },
+                "status": { "type": "string", "enum": ["up", "down", "not configured"] },
+                "critical": { "type": "boolean" },
+                "latencyMs": { "type": "number", "minimum": 0 },
+                "error": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "FederationEntry": {
+        "type": "object",
+        "required": ["stellar_address", "account_id"],
+        "properties": {
+          "stellar_address": { "type": "string" },
+          "account_id": { "type": "string" },
+          "memo_type": { "type": "string" },
+          "memo": { "type": "string" }
+        }
+      },
+      "LookupResult": {
+        "type": "object",
+        "properties": {
+          "username": { "type": "string" },
+          "address": { "type": "string" },
+          "primary": { "type": "string" },
+          "usernames": { "type": "array", "items": { "type": "string" } },
+          "data": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+          "totalCount": { "type": "integer" },
+          "totalPages": { "type": "integer" },
+          "currentPage": { "type": "integer" }
+        }
+      },
+      "BulkTagCreateInput": {
+        "type": "object",
+        "required": ["batchId", "items"],
+        "properties": {
+          "batchId": {
+            "type": "string",
+            "description": "Client-supplied stable batch identifier; retries with the same value are idempotent"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Items are persisted atomically and returned in request order",
+            "items": { "$ref": "#/components/schemas/BulkTagCreateItemInput" }
+          }
+        }
+      },
+      "BulkTagCreateItemInput": {
+        "type": "object",
+        "required": ["externalId", "username", "address"],
+        "properties": {
+          "externalId": {
+            "type": "string",
+            "description": "Client-supplied stable item identifier; repeating it with identical content is idempotent, differing content is rejected with 409 Conflict"
+          },
+          "username": { "type": "string" },
+          "address": { "type": "string" }
+        }
+      },
+      "BulkTagCreateResult": {
+        "type": "object",
+        "required": ["batchId", "items"],
+        "properties": {
+          "batchId": { "type": "string" },
+          "items": {
+            "type": "array",
+            "description": "Created items in the same order as the request",
+            "items": { "$ref": "#/components/schemas/BulkTagCreateItemResult" }
+          }
+        }
+      },
+      "BulkTagCreateItemResult": {
+        "type": "object",
+        "required": ["externalId", "status"],
+        "properties": {
+          "externalId": { "type": "string" },
+          "status": { "type": "string", "enum": ["created", "existing"] },
+          "tag": { "$ref": "#/components/schemas/Tag" }
+        }
+      },
+      "PaymentEventStream": {
+        "type": "string",
+        "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`)."
+      },
+      "RefundCreatedEvent": {
+        "type": "object",
+        "description": "Contract event emitted when a refund is created. Topic name: `refund_created`. Emitted exactly once per refund, in the same transaction that records the refund, so observers can reconstruct refund totals from the event stream alone. Additive: new payload fields may be appended within the same major version.",
+        "required": ["refundId", "paymentId", "amount", "createdAt"],
+        "properties": {
+          "refundId": { "type": "string", "description": "Stable identifier of the created refund" },
+          "paymentId": { "type": "string", "description": "Payment the refund applies to" },
+          "amount": { "type": "string", "description": "Refund amount in the token's smallest unit, as a decimal string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string", "description": "Optional operator-supplied reason; never contains credentials or private payloads" }
+        }
+      },
+      "RefundWithdrawnEvent": {
+        "type": "object",
+        "description": "Contract event emitted when a refund is withdrawn (recovered) back to the treasury. Topic name: `refund_withdrawn`. Emitted exactly once per withdrawal in the same transaction that moves the tokens, so fee and refund totals remain reconcilable from events. Additive: new payload fields may be appended within the same major version.",
+        "required": ["refundId", "amount", "withdrawnAt"],
+        "properties": {
+          "refundId": { "type": "string", "description": "Refund that was withdrawn" },
+          "amount": { "type": "string", "description": "Withdrawn amount in the token's smallest unit, as a decimal string" },
+          "withdrawnAt": { "type": "string", "format": "date-time" },
+          "recipient": { "type": "string", "description": "Treasury address that received the recovered tokens" }
+        }
+      },
+      "RecoveryAccountingGuarantee": {
+        "type": "object",
+        "description": "Operator-visible guarantee for token recovery paths: fee and refund totals are protected across recovery. Recovery moves only the recoverable balance; accrued fee and refund totals are never reduced, overwritten, or double-counted by a recovery path. Each recovery emits `refund_withdrawn` (or the corresponding recovery event) in the same transaction as the token movement, so totals can be reconciled from events and on-chain state. A recovery that would violate these invariants fails atomically and leaves state unchanged.",
+        "required": ["feeTotalsPreserved", "refundTotalsPreserved", "atomic"],
+        "properties": {
+          "feeTotalsPreserved": { "type": "boolean", "const": true },
+          "refundTotalsPreserved": { "type": "boolean", "const": true },
+          "atomic": { "type": "boolean", "const": true },
+          "reconcilableFromEvents": { "type": "boolean", "const": true }
+        }
+      },
+      "RestoreTagInput": {
+        "type": "object",
+        "required": ["deletedAt"],
+        "properties": {
+          "deletedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The `deletedAt` value observed at deletion time; used as restoration proof. A mismatch is rejected with 409 Conflict."
+          }
+        }
+      },
+      "AdminPermission": {
+        "type": "string",
+        "description": "Policy-based administrative permission. `admin:read` grants read-only access, `admin:operate` grants operational actions, and `admin:configure` grants configuration-changing actions. Higher scopes do not implicitly grant lower ones unless the role policy states so.",
+        "enum": ["admin:read", "admin:operate", "admin:configure"]
+      },
+      "ApiKey": {
+        "type": "object",
+        "required": ["id", "prefix", "status", "createdAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "prefix": { "type": "string", "description": "Non-secret key prefix for identification" },
+          "status": { "type": "string", "enum": ["active", "rotating", "revoked", "expired"] },
+          "predecessorId": { "type": "string", "nullable": true, "description": "Key this key replaced, if any" },
+          "successorId": { "type": "string", "nullable": true, "description": "Key that replaced this key, if any" },
+          "overlapEndsAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "End of the rotation overlap window; the predecessor is revoked at this instant"
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "revokedAt": { "type": "string", "format": "date-time" },
+          "revokedBy": { "type": "string", "description": "Actor that revoked the key" },
+          "revocationReason": { "type": "string" }
+        }
+      },
+      "RotateApiKeyInput": {
+        "type": "object",
+        "properties": {
+          "overlapHours": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 168,
+            "description": "Requested overlap window in hours. Capped by the server-side `API_KEY_ROTATION_MAX_OVERLAP_HOURS` setting."
+          },
+          "stepUpToken": {
+            "type": "string",
+            "description": "Single-use confirmation token from a confirmed step-up challenge bound to this action and payload hash"
+          }
+        }
+      },
+      "ApiKeyRotationResult": {
+        "type": "object",
+        "required": ["predecessor", "successor", "key"],
+        "properties": {
+          "predecessor": { "$ref": "#/components/schemas/ApiKey" },
+          "successor": { "$ref": "#/components/schemas/ApiKey" },
+          "key": {
+            "type": "string",
+            "description": "Raw key material. Returned exactly once at rotation time and never again; later reads are redacted."
+          },
+          "overlapEndsAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "RevokeApiKeyInput": {
+        "type": "object",
+        "required": ["reason"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 1, "maxLength": 500 }
+        }
+      },
+      "StepUpChallengeInput": {
+        "type": "object",
+        "required": ["action", "payloadHash"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "High-impact action being authorized",
+            "enum": ["contract.upgrade", "treasury.change", "bulk.export", "api_key.rotate"]
+          },
+          "payloadHash": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "SHA-256 hex digest of the canonical request payload"
+          }
+        }
+      },
+      "StepUpChallenge": {
+        "type": "object",
+        "required": ["challengeId", "action", "payloadHash", "expiresAt"],
+        "properties": {
+          "challengeId": { "type": "string" },
+          "action": { "type": "string" },
+          "payloadHash": { "type": "string" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "StepUpConfirmationInput": {
+        "type": "object",
+        "required": ["code"],
+        "properties": {
+          "code": { "type": "string", "description": "Second-factor verification code" }
+        }
+      },
+      "StepUpConfirmation": {
+        "type": "object",
+        "required": ["stepUpToken", "action", "payloadHash", "expiresAt"],
+        "properties": {
+          "stepUpToken": { "type": "string", "description": "Single-use confirmation token to submit with the high-impact request" },
+          "action": { "type": "string" },
+          "payloadHash": { "type": "string" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ContractUpgradeInput": {
+        "type": "object",
+        "required": ["wasmHash", "stepUpToken"],
+        "properties": {
+          "wasmHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "stepUpToken": { "type": "string" }
+        }
+      },
+      "ContractUpgradeResult": {
+        "type": "object",
+        "required": ["contractId", "wasmHash", "status", "auditId"],
+        "properties": {
+          "contractId": { "type": "string" },
+          "wasmHash": { "type": "string" },
+          "status": { "type": "string", "enum": ["accepted", "in_progress", "succeeded", "failed"] },
+          "auditId": { "type": "string", "description": "Audit record correlating actor, action, payload hash, and challenge id" }
+        }
+      },
+      "WebhookEventInput": {
+        "type": "object",
+        "required": ["type", "data"],
+        "properties": {
+          "providerEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Provider-assigned event identifier used as the idempotency key for ingestion. When omitted, the `X-Webhook-Event-Id` header is used; when both are present they must match."
+          },
+          "type": {
+            "type": "string",
+            "description": "Provider event type (e.g. `payment.succeeded`)"
+          },
+          "data": {
+            "type": "object",
+            "description": "Provider event payload. Never echoed back in error responses or diagnostics.",
+            "additionalProperties": true
+          }
+        }
+      },
+      "WebhookEventIngestion": {
+        "type": "object",
+        "required": ["providerEventId", "status", "receivedAt"],
+        "properties": {
+          "providerEventId": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["accepted", "duplicate"],
+            "description": "`accepted` for a first-time ingestion, `duplicate` when the provider event ID was already ingested"
+          },
+          "receivedAt": { "type": "string", "format": "date-time" },
+          "traceId": {
+            "type": "string",
+            "description": "W3C trace id of the trace that handled the ingestion; safe to display and log"
+          }
+        }
+      },
+      "WebhookDestinationInput": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "HTTPS endpoint that receives webhook deliveries"
+          },
+          "description": { "type": "string", "maxLength": 500 },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Maximum number of concurrent in-flight deliveries to this destination. Deliveries beyond the limit wait in the queue. Omit to use the server default (`WEBHOOK_DEFAULT_MAX_CONCURRENCY`)."
+          }
+        }
+      },
+      "WebhookDestination": {
+        "type": "object",
+        "required": ["id", "url", "maxConcurrency", "createdAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "description": { "type": "string" },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Effective per-destination delivery concurrency limit"
+          },
+          "ownerId": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WebhookDestinationList": {
+        "type": "object",
+        "required": ["data"],
+        "properties": {
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/WebhookDestination" } }
+        }
+      }
+    }
+  }
+}

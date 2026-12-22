@@ -35,10 +35,47 @@ const WEBHOOK_RETRY_MAX_MS = Number(process.env.WEBHOOK_RETRY_MAX_MS) || 3_600_0
 const WEBHOOK_RETRY_FACTOR = Number(process.env.WEBHOOK_RETRY_FACTOR) || 2;
 const WEBHOOK_RETRY_JITTER = 0.1;
 
+// Retry-After handling. Receivers may ask us to back off via the standard
+// Retry-After header (delta-seconds or HTTP-date). We honor it, clamped to
+// [0, WEBHOOK_RETRY_AFTER_MAX_MS], and fall back to exponential backoff when
+// the header is missing, malformed, or in the past.
+const WEBHOOK_RETRY_AFTER_MAX_MS = Number(process.env.WEBHOOK_RETRY_AFTER_MAX_MS) || 3_600_000;
+
+// Per-destination concurrency limits (bulkhead). Default applies to every
+// destination unless overridden per endpoint (by webhook id or URL) via
+// WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES (JSON object) or the
+// `concurrencyLimit` field on the webhook record.
+const WEBHOOK_DESTINATION_CONCURRENCY_DEFAULT =
+  Number(process.env.WEBHOOK_DESTINATION_CONCURRENCY) || 5;
+const WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES = (() => {
+  const raw = process.env.WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES;
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+})();
+// How long a slot acquisition waits before the job is deferred/requeued.
+const WEBHOOK_DESTINATION_SLOT_WAIT_MS =
+  Number(process.env.WEBHOOK_DESTINATION_SLOT_WAIT_MS) || 2_000;
+// Delay used when a job is deferred because the destination is saturated.
+const WEBHOOK_DESTINATION_DEFER_MS =
+  Number(process.env.WEBHOOK_DESTINATION_DEFER_MS) || 1_000;
+// TTL for Redis-backed slot leases so a crashed worker cannot leak a slot.
+const WEBHOOK_DESTINATION_SLOT_TTL_MS =
+  Number(process.env.WEBHOOK_DESTINATION_SLOT_TTL_MS) || 60_000;
+
 // Deprecated alias header; scheduled for removal.
 const WEBHOOK_SIGNATURE_ALIAS_HEADER = 'X-Stellar-Tags-Signature';
 const WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION = 'v2.0.0';
 const WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE = '2025-12-31';
+
+// W3C trace context propagation.
+const TRACEPARENT_HEADER = 'traceparent';
+const TRACESTATE_HEADER = 'tracestate';
+const TRACEPARENT_REGEX = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
 
 const computeRetryDelay = (attempt) => exponentialDelay(
   attempt,
@@ -69,40 +106,360 @@ let shutdownPromise = null;
 const inFlightJobs = new Set();
 let inFlightDrainResolvers = [];
 
-// Per-destination in-flight delivery counters. Keyed by normalized destination
-// (webhook URL) so a single slow or failing endpoint cannot monopolize the
-// worker's global concurrency.
-const inFlightByDestination = new Map();
+// ── Retry-After parsing ────────────────────────────────────────────────────
 
-const normalizeDestination = (webhook) => {
-  const raw = typeof webhook === 'string' ? webhook : webhook?.url;
-  if (typeof raw !== 'string' || raw.trim() === '') return 'unknown';
-  try {
-    const parsed = new URL(raw.trim());
-    // Normalize scheme/host casing and drop default ports; keep the path so
-    // distinct endpoints on the same host are bounded independently.
-    const port = parsed.port ? `:${parsed.port}` : '';
-    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}${parsed.pathname}`;
-  } catch {
-    return raw.trim();
+/**
+ * Parse a Retry-After header value into a delay in milliseconds.
+ *
+ * Supports both forms defined by RFC 9110:
+ *  - delta-seconds: "120"
+ *  - HTTP-date: "Wed, 21 Oct 2015 07:28:00 GMT"
+ *
+ * Returns `null` when the value is missing, malformed, or resolves to a time
+ * in the past. The result is clamped to [0, WEBHOOK_RETRY_AFTER_MAX_MS].
+ *
+ * @param {string|number|null|undefined} value
+ * @param {number} [nowMs]
+ * @returns {number|null}
+ */
+const parseRetryAfterMs = (value, nowMs = Date.now()) => {
+  if (value === null || value === undefined) return null;
+
+  const raw = String(value).trim();
+  if (!raw) return null;
+
+  let delayMs = null;
+
+  if (/^\d+$/.test(raw)) {
+    // delta-seconds
+    const seconds = Number(raw);
+    if (!Number.isFinite(seconds)) return null;
+    delayMs = seconds * 1000;
+  } else {
+    // HTTP-date
+    const parsed = Date.parse(raw);
+    if (Number.isNaN(parsed)) return null;
+    delayMs = parsed - nowMs;
+    if (delayMs <= 0) return null;
+  }
+
+  if (!Number.isFinite(delayMs) || delayMs < 0) return null;
+  return Math.min(delayMs, WEBHOOK_RETRY_AFTER_MAX_MS);
+};
+
+/**
+ * Compute the delay before the next retry attempt.
+ *
+ * Honors a receiver-provided Retry-After when present and valid; otherwise
+ * falls back to the existing exponential backoff with jitter.
+ *
+ * @param {number} attempt next attempt number (1-based)
+ * @param {number|null} retryAfterMs parsed Retry-After delay, if any
+ * @returns {{ delayMs: number, source: 'retry-after'|'backoff' }}
+ */
+const computeNextRetryDelay = (attempt, retryAfterMs) => {
+  if (Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+    return { delayMs: Math.min(retryAfterMs, WEBHOOK_RETRY_AFTER_MAX_MS), source: 'retry-after' };
+  }
+  return { delayMs: computeRetryDelay(attempt), source: 'backoff' };
+};
+
+// ── W3C trace context ──────────────────────────────────────────────────────
+
+const generateTraceId = () => crypto.randomBytes(16).toString('hex');
+const generateSpanId = () => crypto.randomBytes(8).toString('hex');
+
+/**
+ * Validate a W3C traceparent header value.
+ * Format: version-traceid-parentid-flags (all lowercase hex).
+ */
+const isValidTraceparent = (value) => {
+  if (typeof value !== 'string') return false;
+  const match = TRACEPARENT_REGEX.exec(value.trim().toLowerCase());
+  if (!match) return false;
+  const [, version, traceId, spanId] = match;
+  if (version === 'ff') return false;
+  if (/^0+$/.test(traceId) || /^0+$/.test(spanId)) return false;
+  return true;
+};
+
+/**
+ * Extract W3C trace context from job data. Returns a normalized context or
+ * `null` when no valid traceparent is present.
+ */
+const extractTraceContext = (jobData) => {
+  const raw = jobData?.traceContext || jobData?.tracecontext || null;
+  const traceparent = raw?.traceparent || jobData?.traceparent || null;
+  if (!isValidTraceparent(traceparent)) return null;
+  const tracestate = raw?.tracestate || jobData?.tracestate || null;
+  return {
+    traceparent: traceparent.trim().toLowerCase(),
+    tracestate: typeof tracestate === 'string' && tracestate.trim() ? tracestate.trim() : null,
+  };
+};
+
+/**
+ * Build the outbound traceparent for a delivery attempt, continuing the
+ * originating trace with a fresh child span id.
+ */
+const buildOutboundTraceContext = (incoming) => {
+  if (!incoming || !isValidTraceparent(incoming.traceparent)) return null;
+  const [, , , flags] = TRACEPARENT_REGEX.exec(incoming.traceparent);
+  const traceId = TRACEPARENT_REGEX.exec(incoming.traceparent)[2];
+  const spanId = generateSpanId();
+  return {
+    traceparent: `00-${traceId}-${spanId}-${flags}`,
+    tracestate: incoming.tracestate || null,
+  };
+};
+
+// ── Per-destination concurrency limiter ────────────────────────────────────
+
+const destinationKeyFor = (webhook) => {
+  if (!webhook) return 'unknown';
+  return webhook.id ? `webhook:${webhook.id}` : `url:${webhook.url}`;
+};
+
+const resolveDestinationLimit = (webhook) => {
+  const key = destinationKeyFor(webhook);
+  const byId = webhook?.id ? WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES[webhook.id] : undefined;
+  const byUrl = webhook?.url ? WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES[webhook.url] : undefined;
+  const byKey = WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES[key];
+  const recordLimit = Number(webhook?.concurrencyLimit);
+  const candidates = [byId, byUrl, byKey, recordLimit].filter(
+    (v) => Number.isFinite(Number(v)) && Number(v) > 0,
+  );
+  if (candidates.length > 0) return Math.floor(Number(candidates[0]));
+  return WEBHOOK_DESTINATION_CONCURRENCY_DEFAULT;
+};
+
+// In-process semaphore state, used when no Redis connection is available or
+// as a fast path. Keyed by destination key.
+const localDestinationSlots = new Map(); // key -> { active: number, waiters: [] }
+
+const acquireLocalSlot = (key, limit, waitMs) => {
+  let state = localDestinationSlots.get(key);
+  if (!state) {
+    state = { active: 0, waiters: [] };
+    localDestinationSlots.set(key, state);
+  }
+
+  if (state.active < limit) {
+    state.active += 1;
+    return Promise.resolve(true);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const waiter = () => {
+      if (settled) return;
+      settled = true;
+      state.active += 1;
+      resolve(true);
+    };
+    state.waiters.push(waiter);
+
+    if (Number.isFinite(waitMs) && waitMs >= 0) {
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = state.waiters.indexOf(waiter);
+        if (idx >= 0) state.waiters.splice(idx, 1);
+        resolve(false);
+      }, waitMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+  });
+};
+
+const releaseLocalSlot = (key) => {
+  const state = localDestinationSlots.get(key);
+  if (!state) return;
+  state.active = Math.max(0, state.active - 1);
+  const next = state.waiters.shift();
+  if (next) next();
+  if (state.active === 0 && state.waiters.length === 0) {
+    localDestinationSlots.delete(key);
   }
 };
 
-const getDestinationInFlight = (destination) => inFlightByDestination.get(destination) || 0;
+// Redis-backed slot lease. Uses a sorted set of lease tokens scored by expiry
+// so stale leases from crashed workers are pruned automatically.
+const acquireRedisSlot = async (connection, key, limit, waitMs) => {
+  if (!connection || typeof connection.eval !== 'function') return null;
 
-const isDestinationAtCapacity = (destination) =>
-  getDestinationInFlight(destination) >= WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION;
+  const redisKey = `webhook:dest-slots:${key}`;
+  const token = crypto.randomBytes(8).toString('hex');
+  const now = Date.now();
+  const expiresAt = now + WEBHOOK_DESTINATION_SLOT_TTL_MS;
 
-const acquireDestinationSlot = (destination) => {
-  inFlightByDestination.set(destination, getDestinationInFlight(destination) + 1);
+  const script = `
+    local key = KEYS[1]
+    local now = tonumber(ARGV[1])
+    local expiresAt = tonumber(ARGV[2])
+    local limit = tonumber(ARGV[3])
+    local token = ARGV[4]
+    redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+    local count = redis.call('ZCARD', key)
+    if count < limit then
+      redis.call('ZADD', key, expiresAt, token)
+      redis.call('PEXPIRE', key, ${WEBHOOK_DESTINATION_SLOT_TTL_MS})
+      return 1
+    end
+    return 0
+  `;
+
+  const deadline = Date.now() + (Number.isFinite(waitMs) ? waitMs : 0);
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    try {
+      const acquired = await connection.eval(
+        script,
+        1,
+        redisKey,
+        String(Date.now()),
+        String(expiresAt),
+        String(limit),
+        token,
+      );
+      if (Number(acquired) === 1) {
+        return { key: redisKey, token };
+      }
+    } catch {
+      return null;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
 };
 
-const releaseDestinationSlot = (destination) => {
-  const current = getDestinationInFlight(destination);
-  if (current <= 1) {
-    inFlightByDestination.delete(destination);
-  } else {
-    inFlightByDestination.set(destination, current - 1);
+const releaseRedisSlot = async (connection, lease) => {
+  if (!connection || !lease) return;
+  try {
+    await connection.zrem(lease.key, lease.token);
+  } catch {
+    // Best-effort; lease expires via TTL.
+  }
+};
+
+/**
+ * Acquire a delivery slot for the destination. Returns a release function on
+ * success, or `null` when the destination is saturated within `waitMs`.
+ */
+const acquireDestinationSlot = async (webhook, { connection, waitMs = WEBHOOK_DESTINATION_SLOT_WAIT_MS } = {}) => {
+  const key = destinationKeyFor(webhook);
+  const limit = resolveDestinationLimit(webhook);
+
+  if (connection) {
+    const lease = await acquireRedisSlot(connection, key, limit, waitMs);
+    if (lease === false) return null;
+    if (lease) {
+      return () => releaseRedisSlot(connection, lease);
+    }
+    // Fall through to local limiter if Redis eval is unavailable.
+  }
+
+  const acquired = await acquireLocalSlot(key, limit, waitMs);
+  if (!acquired) return null;
+  return () => releaseLocalSlot(key);
+};
+
+// ── Idempotency by provider event ID ───────────────────────────────────────
+
+const buildIdempotencyKey = (webhookId, providerEventId) =>
+  crypto.createHash('sha256').update(`${webhookId}:${providerEventId}`).digest('hex');
+
+/**
+ * Claim a provider event ID for a destination. Returns `true` when this
+ * worker is the first to claim it (delivery should proceed), `false` when a
+ * duplicate has already been claimed.
+ */
+const claimProviderEvent = async (prisma, poolRunFn, webhookId, providerEventId) => {
+  if (!providerEventId) return true;
+  const key = buildIdempotencyKey(webhookId, providerEventId);
+
+  try {
+    await prisma.webhookDelivery.create({
+      data: {
+        id: key,
+        webhookId,
+        providerEventId,
+        status: 'claimed',
+        attempts: 0,
+        nextAttemptAt: new Date(),
+      },
+    });
+    return true;
+  } catch (error) {
+    // Unique constraint violation => duplicate.
+    if (error?.code === 'P2002') return false;
+    if (!shouldFallbackToLocalRegistry(error)) {
+      // If the table doesn't exist yet, degrade gracefully rather than block.
+      logger.warn(`[webhook-worker] Idempotency claim failed for webhook=${webhookId}: ${error.message}`);
+      return true;
+    }
+    try {
+      const result = await poolRunFn(
+        `INSERT INTO webhook_deliveries (id, webhook_id, provider_event_id, status, attempts, next_attempt_at)
+         VALUES ($1, $2, $3, 'claimed', 0, NOW())
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id`,
+        [key, webhookId, providerEventId],
+      );
+      return Array.isArray(result) ? result.length > 0 : Boolean(result?.rowCount);
+    } catch (pgError) {
+      logger.warn(`[webhook-worker] Idempotency claim fallback failed for webhook=${webhookId}: ${pgError.message}`);
+      return true;
+    }
+  }
+};
+
+/**
+ * Persist the next attempt time on the delivery record so retries survive
+ * worker restarts.
+ */
+const persistNextAttemptAt = async (prisma, poolRunFn, webhookId, providerEventId, nextAttemptAt) => {
+  if (!providerEventId) return;
+  const key = buildIdempotencyKey(webhookId, providerEventId);
+  try {
+    await prisma.webhookDelivery.update({
+      where: { id: key },
+      data: { nextAttemptAt, status: 'retry_scheduled' },
+    });
+  } catch (error) {
+    if (!shouldFallbackToLocalRegistry(error)) {
+      logger.warn(`[webhook-worker] Failed to persist nextAttemptAt for webhook=${webhookId}: ${error.message}`);
+      return;
+    }
+    try {
+      await poolRunFn(
+        `UPDATE webhook_deliveries SET next_attempt_at = $1, status = 'retry_scheduled' WHERE id = $2`,
+        [nextAttemptAt.toISOString(), key],
+      );
+    } catch (pgError) {
+      logger.warn(`[webhook-worker] Failed to persist nextAttemptAt (fallback) for webhook=${webhookId}: ${pgError.message}`);
+    }
+  }
+};
+
+const markDeliveryDelivered = async (prisma, poolRunFn, webhookId, providerEventId) => {
+  if (!providerEventId) return;
+  const key = buildIdempotencyKey(webhookId, providerEventId);
+  try {
+    await prisma.webhookDelivery.update({
+      where: { id: key },
+      data: { status: 'delivered', deliveredAt: new Date() },
+    });
+  } catch (error) {
+    if (!shouldFallbackToLocalRegistry(error)) return;
+    try {
+      await poolRunFn(
+        `UPDATE webhook_deliveries SET status = 'delivered', delivered_at = NOW() WHERE id = $1`,
+        [key],
+      );
+    } catch {
+      // Best-effort.
+    }
   }
 };
 
@@ -266,7 +623,17 @@ const detectSsrfTarget = (rawUrl) => {
   return null;
 };
 
-const sendWebhook = async (url, payload, secret) => {
+/**
+ * Send a webhook HTTP request.
+ *
+ * @param {string} url
+ * @param {object} payload
+ * @param {string} secret
+ * @param {object} [options]
+ * @param {object|null} [options.traceContext] W3C trace context to propagate
+ * @returns {Promise<{ ok: true }>}
+ */
+const sendWebhook = async (url, payload, secret, options = {}) => {
   // ── SSRF guard ─────────────────────────────────────────────────────────────
   // Reject non-HTTPS schemes and private/loopback IP targets before opening
   // any connection, so the worker cannot be used as an SSRF proxy.
@@ -280,28 +647,42 @@ const sendWebhook = async (url, payload, secret) => {
   const timestamp = Math.floor(Date.now() / 1000).toString();
   const signature = computeSignature(secret, timestamp, rawBody);
 
+  const headers = {
+    'Content-Type': 'application/json',
+    // Canonical signature header — always sent.
+    'X-Webhook-Signature': signature,
+    // Deprecated alias kept for backward compatibility.
+    // Scheduled for removal in ${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}
+    // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/webhook-signature-verification.md.
+    [WEBHOOK_SIGNATURE_ALIAS_HEADER]: signature,
+    'X-Webhook-Timestamp': timestamp,
+    // Deprecation notice surfaced to the receiving server.
+    Deprecation: `X-Stellar-Tags-Signature; removal-version=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}; removal-date=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}`,
+  };
+
+  // W3C trace context propagation.
+  const outboundTrace = buildOutboundTraceContext(options.traceContext);
+  if (outboundTrace) {
+    headers[TRACEPARENT_HEADER] = outboundTrace.traceparent;
+    if (outboundTrace.tracestate) headers[TRACESTATE_HEADER] = outboundTrace.tracestate;
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
   try {
     const response = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        // Canonical signature header — always sent.
-        'X-Webhook-Signature': signature,
-        // Deprecated alias kept for backward compatibility.
-        // Scheduled for removal in ${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}
-        // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/webhook-signature-verification.md.
-        [WEBHOOK_SIGNATURE_ALIAS_HEADER]: signature,
-        'X-Webhook-Timestamp': timestamp,
-        // Deprecation notice surfaced to the receiving server.
-        Deprecation: `X-Stellar-Tags-Signature; removal-version=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}; removal-date=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}`,
-      },
+      headers,
       body: rawBody,
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Webhook responded with HTTP ${response.status}`);
+      const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
+      const error = new Error(`Webhook responded with HTTP ${response.status}`);
+      error.status = response.status;
+      error.retryAfterMs = retryAfterMs;
+      error.retryable = response.status === 429 || response.status >= 500;
+      throw error;
     }
     return { ok: true };
   } finally {
@@ -378,11 +759,12 @@ const applyWebhookPaymentIntentStatus = async ({
   return updatePaymentIntentStatus(prisma, paymentIntentId, nextStatus, data);
 };
 
-const processWebhookJob = async (job, { prisma, poolRunFn }) => {
+const processWebhookJob = async (job, { prisma, poolRunFn, connection } = {}) => {
   const { webhook, payload } = job.data;
   const now = new Date();
   const attemptNumber = (job.attemptsMade || 0) + 1;
   const startedAt = Date.now();
+  const providerEventId = payload?.event_id || job.data?.providerEventId || null;
 
   // Metric updates are best-effort: a Redis/DB outage must never break delivery.
   const safeRecordAttempt = async (outcome) => {
@@ -393,685 +775,81 @@ const processWebhookJob = async (job, { prisma, poolRunFn }) => {
     }
   };
 
-  try {
-    await sendWebhook(webhook.url, payload, webhook.secret);
-  } catch (error) {
-    try {
-      await markWebhookFailure(prisma, poolRunFn, webhook.id, now);
-    } catch (databaseError) {
-      logger.error(
-        `[webhook-worker] Failed to mark failure for webhook ${webhook.id}: ${databaseError.message}`,
-      );
-    }
-    await safeRecordAttempt('failure');
-    throw error;
-  }
-
-  try {
-    await observeWebhookDeliveryLatency(Date.now() - startedAt);
-  } catch (metricError) {
-    logger.warn(`[webhook-worker] Failed to record latency metric: ${metricError.message}`);
-  }
-  await safeRecordAttempt('success');
-
-  try {
-    await markWebhookSuccess(prisma, poolRunFn, webhook.id, now);
-  } catch (databaseError) {
-    logger.error(
-      `[webhook-worker] Failed to mark success for webhook ${webhook.id}: ${databaseError.message}`,
-    );
-  }
-
-  logger.info(
-    `[webhook-worker] Delivered event=${payload.event_id} webhook=${webhook.id} attempt=${job.attemptsMade + 1}`,
-  );
-
-  // If the event carries a payment intent status transition, apply it through
-  // the guarded helper so illegal jumps are rejected with a CONFLICT error.
-  const intentUpdate = payload?.data?.payment_intent;
-  if (intentUpdate && intentUpdate.id && intentUpdate.status) {
-    try {
-      await applyWebhookPaymentIntentStatus({
-        prisma,
-        paymentIntentId: intentUpdate.id,
-        nextStatus: intentUpdate.status,
-        data: intentUpdate.data || {},
-      });
+  // ── Idempotency by provider event ID ──────────────────────────────────────
+  // Claim the event for this destination. Duplicate jobs (e.g. redelivered by
+  // the provider or re-enqueued after a crash) are skipped without creating a
+  // second delivery.
+  if (prisma && providerEventId) {
+    const claimed = await claimProviderEvent(prisma, poolRunFn, webhook.id, providerEventId);
+    if (!claimed) {
       logger.info(
-        `[webhook-worker] Payment intent ${intentUpdate.id} transitioned to ${intentUpdate.status}`,
+        `[webhook-worker] Skipping duplicate event=${providerEventId} webhook=${webhook.id}`,
       );
-    } catch (error) {
-      logger.error(
-        `[webhook-worker] Rejected payment intent ${intentUpdate.id} transition to ${intentUpdate.status}: ${error.message}`,
-      );
-      throw error;
-    }
-  }
-};
-
-const getWebhookQueue = () => {
-  if (!webhookQueue) {
-    queueConnection = createRedisConnection();
-    webhookQueue = new Queue(WEBHOOK_QUEUE_NAME, { connection: queueConnection });
-    webhookQueue.on('error', (error) => {
-      logger.error(`[webhook-queue] Redis error: ${error.message}`);
-    });
-  }
-  return webhookQueue;
-};
-
-const isDraining = () => draining;
-
-const trackInFlightJob = (promise) => {
-  inFlightJobs.add(promise);
-  const settle = () => {
-    inFlightJobs.delete(promise);
-    if (inFlightJobs.size === 0 && inFlightDrainResolvers.length > 0) {
-      const resolvers = inFlightDrainResolvers;
-      inFlightDrainResolvers = [];
-      resolvers.forEach((resolve) => resolve());
-    }
-  };
-  promise.then(settle, settle);
-  return promise;
-};
-
-/**
- * Wait for all currently in-flight webhook jobs to settle, bounded by
- * `timeoutMs`. Resolves with `{ drained: boolean, remaining: number }`.
- */
-const awaitInFlightJobs = (timeoutMs) => {
-  if (inFlightJobs.size === 0) {
-    return Promise.resolve({ drained: true, remaining: 0 });
-  }
-
-  return new Promise((resolve) => {
-    let timer;
-    const onDrained = () => {
-      clearTimeout(timer);
-      resolve({ drained: true, remaining: 0 });
-    };
-    inFlightDrainResolvers.push(onDrained);
-
-    if (Number.isFinite(timeoutMs) && timeoutMs >= 0) {
-      timer = setTimeout(() => {
-        inFlightDrainResolvers = inFlightDrainResolvers.filter((r) => r !== onDrained);
-        resolve({ drained: false, remaining: inFlightJobs.size });
-      }, timeoutMs);
-      if (typeof timer.unref === 'function') timer.unref();
-    }
-  });
-};
-
-const startWebhookWorker = ({ prisma, poolRunFn }) => {
-  if (webhookWorker) return webhookWorker;
-
-  workerConnection = createRedisConnection();
-  webhookWorker = new Worker(
-    WEBHOOK_QUEUE_NAME,
-    async (job) => {
-      // Refuse to start new work once draining has begun.
-      if (draining) {
-        throw new Error('Webhook worker is shutting down; job not processed');
-      }
-
-      const destination = normalizeDestination(job?.data?.webhook);
-
-      // Per-destination concurrency cap: if this destination already has the
-      // maximum number of in-flight deliveries, defer the job back to the
-      // queue with a short delay instead of dropping it. Deferring does not
-      // consume an attempt, so retry/backoff and idempotency semantics are
-      // preserved.
-      if (isDestinationAtCapacity(destination)) {
-        logger.info(
-          `[webhook-worker] Throttling delivery job=${job?.id || 'unknown'} destination=${destination} ` +
-          `inFlight=${getDestinationInFlight(destination)} cap=${WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION}`,
-        );
-        await job.moveToDelayed(Date.now() + WEBHOOK_DESTINATION_DEFER_MS, job.token);
-        return { deferred: true, destination };
-      }
-
-      acquireDestinationSlot(destination);
-      try {
-        return await trackInFlightJob(processWebhookJob(job, { prisma, poolRunFn }));
-      } finally {
-        releaseDestinationSlot(destination);
-      }
-    },
-    {
-      connection: workerConnection,
-      concurrency: WEBHOOK_WORKER_CONCURRENCY,
-    },
-  );
-
-  webhookWorker.on('failed', async (job, error) => {
-    const maxAttempts = job?.opts?.attempts || MAX_WEBHOOK_ATTEMPTS;
-    const attemptsMade = job?.attemptsMade || 1;
-
-    if (attemptsMade >= maxAttempts && job?.data?.webhook) {
-      logger.error(`[webhook-worker] Delivery failed job=${job?.id || 'unknown'}: ${error.message}; retries exhausted (${attemptsMade}/${maxAttempts})`);
-      try {
-        await moveToDLQ(prisma, poolRunFn, job.data.webhook);
-      } catch (dlqErr) {
-        logger.error(`[webhook-worker] Failed to move webhook ${job.data.webhook.id} to DLQ: ${dlqErr.message}`);
-      }
-    } else {
-      const nextDelayMs = computeRetryDelay(attemptsMade + 1);
-      logger.error(
-        `[webhook-worker] Delivery failed job=${job?.id || 'unknown'}: ${error.message}; ` +
-        `retry scheduled in ${nextDelayMs}ms (${attemptsMade}/${maxAttempts})`,
-      );
-    }
-
-    // Refresh queue-health gauges (oldest pending, DLQ age). Best-effort only.
-    try {
-      await refreshWebhookQueueHealth({ prisma, poolRunFn, queue: webhookQueue });
-    } catch (metricError) {
-      logger.warn(`[webhook-worker] Failed to refresh queue health metrics: ${metricError.message}`);
-    }
-  });
-
-  webhookWorker.on('error', (error) => {
-    logger.error(`[webhook-worker] Redis error: ${error.message}`);
-  });
-
-  webhookWorker.on('completed', async () => {
-    // Keep gauges fresh after successful deliveries as well. Best-effort only.
-    try {
-      await refreshWebhookQueueHealth({ prisma, poolRunFn, queue: webhookQueue });
-    } catch (metricError) {
-      logger.warn(`[webhook-worker] Failed to refresh queue health metrics: ${metricError.message}`);
-    }
-  });
-
-  logger.info(
-    `[webhook-worker] Started queue=${WEBHOOK_QUEUE_NAME} concurrency=${WEBHOOK_WORKER_CONCURRENCY}`,
-  );
-  return webhookWorker;
-};
-
-const buildJobId = (webhookId, eventId) => {
-  return crypto.createHash('sha256').update(`${webhookId}:${eventId}`).digest('hex');
-};
-
-const enqueueWebhookDelivery = async (webhook, payload, queue = getWebhookQueue()) => {
-  if (draining) {
-    logger.warn(
-      `[webhook-queue] Refusing to enqueue event=${payload?.event_id} webhook=${webhook?.id}: worker is draining`,
-    );
-    return null;
-  }
-  return queue.add(
-    'deliver',
-    { webhook, payload },
-    {
-      ...WEBHOOK_JOB_OPTIONS,
-      backoff: { ...WEBHOOK_JOB_OPTIONS.backoff },
-      jobId: buildJobId(webhook.id, payload.event_id),
-    },
-  );
-};
-
-const formatAsset = (payment) => {
-  if (!payment || payment.asset_type === 'native') return 'native';
-  return `${payment.asset_code}:${payment.asset_issuer}`;
-};
-
-const buildPaymentWebhookPayload = (payment, recipientAddress) => ({
-  event: 'payment.received',
-  event_id: `${payment.transaction_hash || ''}-${payment.id || crypto.randomBytes(8).toString('hex')}`,
-  timestamp: new Date().toISOString(),
-  network: process.env.HORIZON_NETWORK || 'testnet',
-  data: {
-    transaction_hash: payment.transaction_hash || null,
-    from: payment.from || null,
-    to: recipientAddress,
-    amount: payment.amount || null,
-    asset: formatAsset(payment),
-    asset_type: payment.asset_type || 'native',
-    asset_code: payment.asset_code || null,
-    asset_issuer: payment.asset_issuer || null,
-    created_at: payment.created_at || null,
-    paging_token: payment.paging_token || null,
-    metadata: payment.metadata ?? null,
-  },
-});
-
-/**
- * Dispatch payment webhooks.
- *
- * When `prisma` is provided the domain event is first persisted to the
- * transactional outbox (versioned row) so it survives crashes and can be
- * reconciled. The outbox row is then dispatched (bounded retries) and, on
- * success, the legacy BullMQ delivery is enqueued for each subscribed webhook.
- *
- * Passing `{ outboxOnly: true }` skips the BullMQ enqueue entirely, which is
- * useful when the outbox dispatcher itself performs the HTTP delivery.
- */
-const dispatchPaymentWebhooks = async ({
-  prisma,
-  poolGetFn,
-  payment,
-  queue,
-  outboxOnly = false,
-  tx,
-}) => {
-  if (!payment || (payment.type !== 'payment' && payment.type_i !== 1)) return;
-
-  const recipientAddress = payment.to;
-  if (!recipientAddress) return;
-
-  const webhooks = await fetchWebhooksForAddress(prisma, poolGetFn, recipientAddress);
-  if (!webhooks.length) return;
-
-  const payload = buildPaymentWebhookPayload(payment, recipientAddress);
-
-  const subscribedWebhooks = webhooks.filter((webhook) => {
-    if (!webhookEventMatches(webhook, payload.event)) {
-      logger.info(`[webhook-worker] Skipping webhook id=${webhook.id} url=${webhook.url} for event=${payload.event} due to subscription filter`);
-      return false;
-    }
-    return true;
-  });
-
-  if (!subscribedWebhooks.length) return;
-
-  // ── Transactional outbox ────────────────────────────────────────────────
-  // Persist the domain event in the same transaction as the domain change so
-  // it is never lost if the process crashes before the queue enqueue.
-  let outboxEvent = null;
-  if (prisma) {
-    try {
-      outboxEvent = await enqueueOutboxEvent(prisma, {
-        eventType: payload.event,
-        aggregateType: 'payment',
-        aggregateId: payment.id || payment.transaction_hash || payload.event_id,
-        payload: {
-          ...payload,
-          webhook_ids: subscribedWebhooks.map((w) => w.id),
-        },
-        tx,
-      });
-      logger.info(
-        `[outbox] Persisted event=${payload.event_id} outbox_id=${outboxEvent?.id} version=${outboxEvent?.version}`,
-      );
-    } catch (error) {
-      logger.error(`[outbox] Failed to persist event=${payload.event_id}: ${error.message}`);
-      throw error;
+      return { ok: true, duplicate: true };
     }
   }
 
-  if (outboxOnly) return outboxEvent;
-
-  const deliveryQueue = queue || getWebhookQueue();
-  await Promise.all(subscribedWebhooks.map(async (webhook) => {
-    await enqueueWebhookDelivery(webhook, payload, deliveryQueue);
+  // ── Per-destination concurrency limit ─────────────────────────────────────
+  const releaseSlot = await acquireDestinationSlot(webhook, { connection });
+  if (!releaseSlot) {
     logger.info(
-      `[webhook-queue] Enqueued event=${payload.event_id} webhook=${webhook.id} recipient=${recipientAddress}`,
+      `[webhook-worker] Destination saturated webhook=${webhook.id}; deferring event=${providerEventId}`,
     );
-  }));
-
-  return outboxEvent;
-};
-
-/**
- * Process a single outbox row: deliver to every subscribed webhook and mark
- * the row processed. Redeliveries are idempotent because BullMQ job ids are
- * derived from (webhookId, eventId) and the outbox row is only marked
- * processed once all deliveries are enqueued.
- */
-const processOutboxEvent = async (prisma, poolRunFn, event, { queue } = {}) => {
-  if (!event) return { ok: false, error: 'missing outbox event' };
-  if (event.status === OUTBOX_STATUS.PROCESSED) {
-    logger.info(`[outbox] Skipping already-processed event=${event.id} version=${event.version}`);
-    return { ok: true, skipped: true };
+    // Defer rather than drop: requeue with a short delay.
+    if (typeof job.moveToDelayed === 'function') {
+      await job.moveToDelayed(Date.now() + WEBHOOK_DESTINATION_DEFER_MS, job.token);
+    }
+    throw Object.assign(new Error('Destination concurrency limit reached; deferred'), {
+      code: 'DESTINATION_SATURATED',
+      deferMs: WEBHOOK_DESTINATION_DEFER_MS,
+    });
   }
-
-  const payload = typeof event.payload === 'string' ? JSON.parse(event.payload) : event.payload;
-  const webhookIds = Array.isArray(payload?.webhook_ids) ? payload.webhook_ids : null;
 
   try {
-    const webhooks = await prisma.webhook.findMany({
-      where: webhookIds ? { id: { in: webhookIds } } : undefined,
-      select: { id: true, username: true, url: true, secret: true, events: true, failingSince: true },
-    });
+    const traceContext = extractTraceContext(job.data);
 
-    const deliveryQueue = queue || getWebhookQueue();
-    await Promise.all((webhooks || []).map(async (webhook) => {
-      if (!webhookEventMatches(webhook, payload.event)) return;
-      await enqueueWebhookDelivery(webhook, payload, deliveryQueue);
-    }));
-
-    await markOutboxProcessed(prisma, poolRunFn, event.id);
-    logger.info(`[outbox] Processed event=${event.id} version=${event.version}`);
-    return { ok: true };
-  } catch (error) {
-    await markOutboxFailed(prisma, poolRunFn, event.id, error.message);
-    logger.error(`[outbox] Failed event=${event.id} version=${event.version}: ${error.message}`);
-    return { ok: false, error: error.message };
-  }
-};
-
-/**
- * Drain a batch of pending outbox rows with bounded retries.
- */
-const dispatchPendingOutboxEvents = async (prisma, poolRunFn, { limit = 50, queue } = {}) => {
-  return dispatchOutboxBatch(prisma, poolRunFn, {
-    limit,
-    maxAttempts: MAX_OUTBOX_ATTEMPTS,
-    handler: (event) => processOutboxEvent(prisma, poolRunFn, event, { queue }),
-  });
-};
-
-/**
- * Reconciliation query: return outbox rows that are stuck (pending past the
- * threshold or failed after exhausting retries) so operators can replay them.
- */
-const getStuckOutboxEvents = async (prisma, poolRunFn, opts = {}) => {
-  return findStuckOutboxEvents(prisma, poolRunFn, opts);
-};
-
-/**
- * Gracefully drain and close the webhook worker, queue and Redis connections.
- *
- * Order of operations:
- *  1. Flip the draining flag so no new jobs are accepted or scheduled.
- *  2. Wait (bounded by `timeoutMs`) for in-flight jobs to settle.
- *  3. Close the Worker (stops fetching new jobs), then the Queue.
- *  4. Quit the underlying Redis connections.
- *
- * Idempotent: repeated calls return the same in-flight promise.
- *
- * @param {object} [options]
- * @param {number} [options.timeoutMs] max time to wait for in-flight jobs
- * @returns {Promise<{ drained: boolean, remaining: number }>}
- */
-const closeWebhookQueue = async ({ timeoutMs = 30_000 } = {}) => {
-  if (shutdownPromise) return shutdownPromise;
-
-  draining = true;
-
-  shutdownPromise = (async () => {
-    let drainResult = { drained: true, remaining: 0 };
     try {
-      drainResult = await awaitInFlightJobs(timeoutMs);
-      if (!drainResult.drained) {
-        logger.warn(
-          `[webhook-worker] Shutdown deadline reached with ${drainResult.remaining} job(s) still in flight`,
-        );
-      }
+      await sendWebhook(webhook.url, payload, webhook.secret, { traceContext });
     } catch (error) {
-      logger.error(`[webhook-worker] Error while draining in-flight jobs: ${error.message}`);
-    }
-
-    const resources = [webhookWorker, webhookQueue].filter(Boolean);
-    await Promise.all(
-      resources.map((resource) => resource.close().catch((error) => {
-        logger.error(`[webhook-worker] Error closing resource: ${error.message}`);
-      })),
-    );
-
-    const connections = [workerConnection, queueConnection].filter(Boolean);
-    await Promise.all(
-      connections.map((connection) => connection.quit().catch((error) => {
-        logger.error(`[webhook-worker] Error quitting Redis connection: ${error.message}`);
-      })),
-    );
-
-    webhookWorker = undefined;
-    webhookQueue = undefined;
-    workerConnection = undefined;
-    queueConnection = undefined;
-    inFlightJobs.clear();
-    inFlightDrainResolvers = [];
-
-    return drainResult;
-  })();
-
-  return shutdownPromise;
-};
-
-/**
- * Reset shutdown state. Intended for tests so a fresh worker can be started
- * after a previous shutdown.
- */
-const resetWebhookWorkerState = () => {
-  draining = false;
-  shutdownPromise = null;
-  inFlightJobs.clear();
-  inFlightDrainResolvers = [];
-  inFlightByDestination.clear();
-};
-
-// ── Dead Letter Queue (DLQ) ──────────────────────────────────────────────
-
-/**
- * Move a permanently-failed webhook delivery to the dead-letter queue.
- * The webhook row itself is left intact so the user can re-register if needed;
- * only the delivery record is preserved for manual replay.
- */
-const moveToDLQ = async (prisma, poolRunFn, webhook) => {
-  const payload = {
-    event: 'webhook.delivery_failed',
-    event_id: `dlq-${webhook.id}-${crypto.randomBytes(8).toString('hex')}`,
-    timestamp: new Date().toISOString(),
-    data: {
-      webhook_id: webhook.id,
-      webhook_url: webhook.url,
-      username: webhook.username,
-      failing_since: webhook.failingSince ? (webhook.failingSince instanceof Date
-        ? webhook.failingSince
-        : new Date(webhook.failingSince)
-      ).toISOString() : null,
-    },
-  };
-
-  const now = new Date();
-  try {
-    await prisma.webhookDLQ.create({
-      data: {
-        webhookId: webhook.id,
-        webhookUrl: webhook.url,
-        webhookSecret: webhook.secret,
-        username: webhook.username,
-        eventType: payload.event,
-        eventPayload: JSON.stringify(payload),
-        failureReason: `Delivery exhausted after ${MAX_WEBHOOK_ATTEMPTS} attempts`,
-        deliveryAttempts: 0,
-        movedAt: now,
-        replayed: false,
-      },
-    });
-  } catch (error) {
-    if (!shouldFallbackToLocalRegistry(error)) throw error;
-    await poolRunFn(
-      `INSERT INTO webhook_dlq
-         (id, webhook_id, webhook_url, webhook_secret, username,
-          event_type, event_payload, failure_reason, delivery_attempts, moved_at, replayed)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, FALSE)`,
-      [
-        `dlq-${webhook.id}-${crypto.randomBytes(8).toString('hex')}`,
-        webhook.id,
-        webhook.url,
-        webhook.secret,
-        webhook.username,
-        payload.event,
-        JSON.stringify(payload),
-        `Delivery exhausted after ${MAX_WEBHOOK_ATTEMPTS} attempts`,
-        now.toISOString(),
-      ],
-    );
-  }
-
-  // Clear failingSince on the webhook so it's not repeatedly moved to DLQ.
-  // The webhook stays registered; a new payment will retry fresh.
-  await markWebhookSuccess(prisma, poolRunFn, webhook.id, now);
-
-  logger.info(
-    `[webhook-worker] Moved to DLQ: webhookId=${webhook.id} username=${webhook.username} url=${webhook.url}`,
-  );
-};
-
-/**
- * List dead-letter-queue entries with optional username filter and pagination.
- */
-const listDLQEntries = async (prisma, poolAllFn, opts = {}) => {
-  const { username, limit = 50, offset = 0 } = opts;
-  try {
-    const where = username
-      ? { username: { equals: username, mode: 'insensitive' } }
-      : {};
-
-    const [entries, total] = await prisma.$transaction([
-      prisma.webhookDLQ.findMany({
-        where,
-        orderBy: { movedAt: 'desc' },
-        skip: offset,
-        take: limit,
-      }),
-      prisma.webhookDLQ.count({ where }),
-    ]);
-
-    return { entries, total };
-  } catch (error) {
-    if (!shouldFallbackToLocalRegistry(error)) throw error;
-    let rows;
-    let countRow;
-    if (username) {
-      rows = await poolAllFn(
-        `SELECT * FROM webhook_dlq WHERE username = $1
-         ORDER BY moved_at DESC LIMIT $2 OFFSET $3`,
-        [username, limit, offset],
-      );
-      countRow = await poolAllFn(
-        'SELECT COUNT(*) AS total FROM webhook_dlq WHERE username = $1',
-        [username],
-      );
-    } else {
-      rows = await poolAllFn(
-        `SELECT * FROM webhook_dlq ORDER BY moved_at DESC LIMIT $1 OFFSET $2`,
-        [limit, offset],
-      );
-      countRow = await poolAllFn(
-        'SELECT COUNT(*) AS total FROM webhook_dlq',
-        [],
-      );
-    }
-    return {
-      entries: (rows || []).map((r) => ({
-        ...r,
-        movedAt: r.moved_at ? new Date(r.moved_at) : null,
-        replayedAt: r.replayed_at ? new Date(r.replayed_at) : null,
-      })),
-      total: Number(countRow?.[0]?.total || 0),
-    };
-  }
-};
-
-/**
- * Replay a single DLQ entry.
- */
-const replayFromDLQ = async (prisma, poolRunFn, dqlId) => {
-  let entry;
-  try {
-    entry = await prisma.webhookDLQ.findUnique({
-      where: { id: dqlId },
-    });
-  } catch (error) {
-    if (!shouldFallbackToLocalRegistry(error)) throw error;
-    const rows = await poolRunFn(
-      'SELECT * FROM webhook_dlq WHERE id = $1 LIMIT 1',
-      [dqlId],
-    );
-    entry = rows?.[0] || null;
-  }
-
-  if (!entry) {
-    return { ok: false, error: 'DLQ entry not found' };
-  }
-  if (entry.replayed) {
-    return { ok: false, error: 'DLQ entry has already been replayed' };
-  }
-
-  const payload = typeof entry.eventPayload === 'string'
-    ? JSON.parse(entry.eventPayload)
-    : entry.eventPayload;
-  const secret = entry.webhookSecret;
-
-  try {
-    await sendWebhook(entry.webhookUrl, payload, secret);
-    const now = new Date();
-    try {
-      await prisma.webhookDLQ.update({
-        where: { id: dqlId },
-        data: { replayed: true, replayedAt: now },
-      });
-    } catch (err) {
-      if (!shouldFallbackToLocalRegistry(err)) throw err;
-      await poolRunFn(
-        'UPDATE webhook_dlq SET replayed = TRUE, replayed_at = $1 WHERE id = $2',
-        [now.toISOString(), dqlId],
-      );
-    }
-    logger.info(`[webhook-worker] DLQ entry ${dqlId} replayed successfully`);
-    return { ok: true };
-  } catch (err) {
-    try {
-      await prisma.webhookDLQ.update({
-        where: { id: dqlId },
-        data: { deliveryAttempts: (entry.deliveryAttempts || 0) + 1 },
-      });
-    } catch (dbErr) {
-      if (!shouldFallbackToLocalRegistry(dbErr)) {
-        logger.error(`[webhook-worker] Failed to update DLQ attempt count for ${dqlId}: ${dbErr.message}`);
-      } else {
-        await poolRunFn(
-          'UPDATE webhook_dlq SET delivery_attempts = delivery_attempts + 1 WHERE id = $1',
-          [dqlId],
+      try {
+        await markWebhookFailure(prisma, poolRunFn, webhook.id, now);
+      } catch (databaseError) {
+        logger.error(
+          `[webhook-worker] Failed to mark failure for webhook ${webhook.id}: ${databaseError.message}`,
         );
       }
-    }
-    logger.error(`[webhook-worker] DLQ replay failed for ${dqlId}: ${err.message}`);
-    return { ok: false, error: err.message };
-  }
-};
+      await safeRecordAttempt('failure');
 
-module.exports = {
-  dispatchPaymentWebhooks,
-  enqueueWebhookDelivery,
-  startWebhookWorker,
-  closeWebhookQueue,
-  resetWebhookWorkerState,
-  isDraining,
-  awaitInFlightJobs,
-  processWebhookJob,
-  applyWebhookPaymentIntentStatus,
-  processOutboxEvent,
-  dispatchPendingOutboxEvents,
-  getStuckOutboxEvents,
-  buildPaymentWebhookPayload,
-  sendWebhook,
-  computeSignature,
-  detectSsrfTarget,
-  computeRetryDelay,
-  WEBHOOK_TIMEOUT_MS,
-  WEBHOOK_QUEUE_NAME,
-  MAX_WEBHOOK_ATTEMPTS,
-  WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION,
-  WEBHOOK_DESTINATION_DEFER_MS,
-  normalizeDestination,
-  WEBHOOK_RETRY_BASE_MS,
-  WEBHOOK_RETRY_MAX_MS,
-  WEBHOOK_RETRY_FACTOR,
-  WEBHOOK_RETRY_JITTER,
-  WEBHOOK_SIGNATURE_ALIAS_HEADER,
-  WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION,
-  WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE,
-  WEBHOOK_JOB_OPTIONS,
-  MAX_RETRY_BACKLOG_DAYS,
-  MAX_OUTBOX_ATTEMPTS,
-  getWebhooksExhaustedRetries,
-  moveToDLQ,
-  listDLQEntries,
-  replayFromDLQ,
-};
+      // Honor Retry-After when the receiver provided one on a retryable
+      // response; otherwise fall back to exponential backoff with jitter.
+      const retryAfterMs = error?.retryable ? error.retryAfterMs : null;
+      const { delayMs, source } = computeNextRetryDelay(attemptNumber + 1, retryAfterMs);
+      error.retryDelayMs = delayMs;
+      error.retryDelaySource = source;
+
+      if (prisma && providerEventId) {
+        await persistNextAttemptAt(
+          prisma,
+          poolRunFn,
+          webhook.id,
+          providerEventId,
+          new Date(Date.now() + delayMs),
+        );
+      }
+
+      logger.warn(
+        `[webhook-worker] Delivery failed webhook=${webhook.id} attempt=${attemptNumber} ` +
+        `retryIn=${delayMs}ms source=${source}`,
+      );
+      throw error;
+    }
+
+    try {
+      await observeWebhookDeliveryLatency(Date.now() - startedAt);
+    } catch (metricError) {
+      logger.warn(`[webhook-worker] Failed to record latency metric: ${metricError.message}`);
+    }
+    await safeRecordAttempt('success');
+
+    try {
+      await markWebhookSuccess(prisma, poolRunFn, webhook.id, now);

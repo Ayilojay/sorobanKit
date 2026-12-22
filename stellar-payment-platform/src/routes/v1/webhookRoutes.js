@@ -81,6 +81,52 @@ const normalizeSignature = (value) => {
   return value.trim().replace(/^sha256=/i, '');
 };
 
+// ── Provider event ID extraction (idempotent ingestion, #634) ───────────────
+// Accepted sources, in priority order: explicit headers, then common fields in
+// the verified payload. Values are trimmed and bounded to 255 chars.
+const PROVIDER_EVENT_ID_MAX_LENGTH = 255;
+const PROVIDER_EVENT_ID_PATTERN = /^[A-Za-z0-9._:\-]{1,255}$/;
+
+const extractProviderEventId = (req, payload) => {
+  const headerCandidates = [
+    req.get ? req.get('X-Webhook-Event-Id') : undefined,
+    req.get ? req.get('X-Provider-Event-Id') : undefined,
+    req.get ? req.get('X-Event-Id') : undefined,
+  ];
+  const bodyCandidates = payload && typeof payload === 'object' && !Array.isArray(payload)
+    ? [payload.eventId, payload.event_id, payload.id]
+    : [];
+
+  for (const candidate of [...headerCandidates, ...bodyCandidates]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return '';
+};
+
+const isValidProviderEventId = (value) =>
+  typeof value === 'string' &&
+  value.length > 0 &&
+  value.length <= PROVIDER_EVENT_ID_MAX_LENGTH &&
+  PROVIDER_EVENT_ID_PATTERN.test(value);
+
+// ── Per-destination delivery concurrency override (#635) ────────────────────
+const MAX_DESTINATION_CONCURRENCY = 100;
+
+const parseConcurrencyOverride = (input) => {
+  if (input === undefined || input === null || input === '') return { provided: false, value: null };
+  const raw = typeof input === 'string' ? input.trim() : input;
+  if (typeof raw === 'string' && !/^\d+$/.test(raw)) {
+    return { provided: true, value: null, invalid: true };
+  }
+  const parsed = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_DESTINATION_CONCURRENCY) {
+    return { provided: true, value: null, invalid: true };
+  }
+  return { provided: true, value: parsed };
+};
+
 const getSigningPayloadBuffer = (payload) => {
   if (Buffer.isBuffer(payload)) return payload;
   if (typeof payload === 'string') return Buffer.from(payload, 'utf8');
@@ -190,6 +236,16 @@ router.post('/webhooks', asyncHandler(async (req, res, next) => {
       return next(new ApiError('INVALID_INPUT', 'Invalid webhook URL. Must be http or https.'));
     }
 
+    const concurrency = parseConcurrencyOverride(
+      req.body?.maxConcurrency ?? req.body?.max_concurrency ?? req.body?.concurrency,
+    );
+    if (concurrency.invalid) {
+      return next(new ApiError(
+        'INVALID_INPUT',
+        `Invalid maxConcurrency. Must be an integer between 1 and ${MAX_DESTINATION_CONCURRENCY}.`,
+      ));
+    }
+
     const secret = crypto.randomBytes(32).toString('hex');
     const id = uuidv4();
     const now = new Date();
@@ -204,6 +260,7 @@ router.post('/webhooks', asyncHandler(async (req, res, next) => {
           secret,
           events,
           createdAt: now,
+          ...(concurrency.provided ? { maxConcurrency: concurrency.value } : {}),
         },
       });
     } catch (error) {
@@ -242,6 +299,7 @@ router.post('/webhooks', asyncHandler(async (req, res, next) => {
         url: webhook.url,
         events: Array.isArray(webhook.events) ? webhook.events : normalizeWebhookEvents(webhook.events),
         secret,
+        max_concurrency: concurrency.provided ? concurrency.value : null,
         created_at: (webhook.createdAt instanceof Date
           ? webhook.createdAt
           : new Date(webhook.createdAt)
@@ -401,6 +459,158 @@ router.delete('/webhooks/:id', asyncHandler(async (req, res, next) => {
     return next(generic);
   }
 }));
+
+  /**
+   * @openapi
+   * /webhooks/ingest:
+   *   post:
+   *     tags:
+   *       - v1
+   *     description: >-
+   *       Ingest a signed provider webhook event. Ingestion is idempotent by
+   *       provider event ID (X-Webhook-Event-Id header or payload eventId /
+   *       event_id / id). Duplicate deliveries return the existing event
+   *       reference with 200 and do not re-enqueue deliveries.
+   *     responses:
+   *       200:
+   *         description: Duplicate delivery (idempotent replay)
+   *       201:
+   *         description: Event accepted
+   */
+  router.post('/webhooks/ingest', asyncHandler(async (req, res, next) => {
+    try {
+      if (!req.is('application/json')) {
+        return next(new ApiError('UNSUPPORTED_MEDIA_TYPE', 'Please send application/json'));
+      }
+
+      // Authorization + ownership check must run before any persistence.
+      const user = await authenticateWebhookCall(req);
+
+      const secret = getWebhookSecret(req);
+      if (!secret) {
+        return next(new ApiError('INVALID_INPUT', 'Missing required webhook secret. Provide it in the request body or X-Webhook-Secret header.'));
+      }
+
+      const signatureHeader = normalizeSignature(
+        req.get ? (req.get('X-Webhook-Signature') || req.get('X-Stellar-Tags-Signature') || req.body?.signature) : (req.body?.signature || ''),
+      );
+      if (!signatureHeader) {
+        return next(new ApiError('INVALID_INPUT', 'Missing required X-Webhook-Signature header.'));
+      }
+
+      const payload = getPayloadForVerification(req.body);
+      const rawPayload = getSigningPayloadBuffer(payload);
+      const expectedSignature = crypto.createHmac('sha256', secret).update(rawPayload).digest('hex');
+
+      const expectedBuffer = Buffer.from(expectedSignature, 'hex');
+      const receivedBuffer = Buffer.from(signatureHeader, 'hex');
+      if (expectedBuffer.length !== receivedBuffer.length || !crypto.timingSafeEqual(expectedBuffer, receivedBuffer)) {
+        return next(new ApiError('UNAUTHENTICATED', 'The provided signature is invalid.'));
+      }
+
+      // Only trust the provider event ID after signature verification.
+      const providerEventId = extractProviderEventId(req, payload);
+      if (!providerEventId) {
+        return next(new ApiError('INVALID_INPUT', 'Missing required provider event ID. Provide X-Webhook-Event-Id header or payload.eventId.'));
+      }
+      if (!isValidProviderEventId(providerEventId)) {
+        return next(new ApiError('INVALID_INPUT', 'Invalid provider event ID. Must be 1-255 characters of [A-Za-z0-9._:-].'));
+      }
+
+      const eventType = typeof payload?.type === 'string' && payload.type.trim()
+        ? payload.type.trim()
+        : (typeof req.body?.event === 'string' && req.body.event.trim() ? req.body.event.trim() : 'unknown');
+
+      const now = new Date();
+      const eventId = uuidv4();
+
+      let record;
+      let duplicate = false;
+      try {
+        record = await prisma.webhookEvent.create({
+          data: {
+            id: eventId,
+            username: user.username,
+            providerEventId,
+            eventType,
+            status: 'pending',
+            createdAt: now,
+          },
+        });
+      } catch (error) {
+        if (error?.code === 'P2002') {
+          // Concurrent or repeated delivery: resolve deterministically to the
+          // existing record and treat as an idempotent success.
+          duplicate = true;
+          record = await prisma.webhookEvent.findUnique({
+            where: { username_providerEventId: { username: user.username, providerEventId } },
+          });
+          if (!record) {
+            return next(new ApiError('CONFLICT', 'Duplicate webhook event could not be resolved. Retry the delivery.'));
+          }
+        } else if (shouldFallbackToLocalRegistry(error)) {
+          const inserted = await poolRun(
+            `INSERT INTO webhook_events (id, username, provider_event_id, event_type, status, created_at)
+             VALUES ($1, $2, $3, $4, 'pending', $5)
+             ON CONFLICT (username, provider_event_id) DO NOTHING`,
+            [eventId, user.username, providerEventId, eventType, now.toISOString()],
+          );
+          if (!inserted?.changes) {
+            duplicate = true;
+            const rows = await poolAll(
+              `SELECT id, username, provider_event_id, event_type, status, created_at
+               FROM webhook_events WHERE username = $1 AND provider_event_id = $2`,
+              [user.username, providerEventId],
+            );
+            record = rows[0]
+              ? {
+                id: rows[0].id,
+                username: rows[0].username,
+                providerEventId: rows[0].provider_event_id,
+                eventType: rows[0].event_type,
+                status: rows[0].status,
+                createdAt: rows[0].created_at,
+              }
+              : null;
+          } else {
+            record = { id: eventId, username: user.username, providerEventId, eventType, status: 'pending', createdAt: now.toISOString() };
+          }
+          if (!record) {
+            return next(new ApiError('CONFLICT', 'Duplicate webhook event could not be resolved. Retry the delivery.'));
+          }
+        } else {
+          throw error;
+        }
+      }
+
+      if (!duplicate) {
+        await recordActivity(prisma, {
+          username: user.username,
+          action: ACTIVITY_ACTIONS.WEBHOOK_EVENT_INGESTED,
+          metadata: { webhook_event_id: record.id, provider_event_id: providerEventId, event_type: eventType },
+          req,
+        });
+      }
+
+      return res.status(duplicate ? 200 : 201).json({
+        ok: true,
+        duplicate,
+        event: {
+          id: record.id,
+          provider_event_id: record.providerEventId,
+          event_type: record.eventType,
+          status: record.status,
+          created_at: (record.createdAt instanceof Date ? record.createdAt : new Date(record.createdAt)).toISOString(),
+        },
+      });
+    } catch (err) {
+      if (err.statusCode) return next(err);
+      logger.error('[webhooks] POST /webhooks/ingest failed:', err.message);
+      const generic = new Error('Failed to ingest webhook event');
+      generic.statusCode = 500;
+      return next(generic);
+    }
+  }));
 
   router.all('/webhooks', (req, res) => {
     if (req.method !== 'GET' && req.method !== 'POST') {
