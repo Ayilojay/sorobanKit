@@ -5,6 +5,10 @@ This document explains how to import and configure the Stellar Tags operational 
 - `StellarTagsDBPoolWaiting` — database connection pool saturation.
 - `StellarTagsLedgerConfirmationLag` — submission-to-finality latency above the documented objective.
 - `StellarTagsReconciliationBacklog` — oldest unreconciled intent age above the documented objective.
+- `StellarTagsStatsQueryDeadlineExceeded` — reporting/stats queries hitting their request deadline.
+- `StellarTagsWebhookDestinationThrottled` — webhook deliveries deferred because a destination hit its concurrency bound.
+- `StellarTagsRateLimitDenialSpike` — sustained spike in rate-limit denials.
+=======
 
 ## Operational Metrics and Alert Threshold Definitions
 
@@ -53,6 +57,32 @@ Alert labels are used for routing, grouping and silencing, and they are frequent
 
 Per-network series are distinguished by the `network` label only; the network value comes from configuration, not from request data. Any value that varies per user or per intent (e.g. the specific intent that is oldest) belongs in **annotations** (description/summary), not in labels, and annotations must be reviewed before being routed externally. If you add a label, confirm it is drawn from a fixed, documented set of values.
 
+## Actionable Runbooks for SLO Burn Alerts
+
+Every SLO burn alert must link to an actionable runbook so responders can move from detection to mitigation without guessing. Runbook links are carried in the alert's `runbook_url` annotation (never in labels, to keep label cardinality bounded and avoid leaking operational detail to third-party contact points).
+
+### Runbook mapping
+
+| Alert | Severity | Runbook |
+| --- | --- | --- |
+| `StellarTagsDBPoolWaiting` | `warning` | [`docs/runbooks/db-pool-saturation.md`](./runbooks/db-pool-saturation.md) |
+| `StellarTagsLedgerConfirmationLag` | `warning` | [`docs/runbooks/ledger-confirmation-lag.md`](./runbooks/ledger-confirmation-lag.md) |
+| `StellarTagsLedgerConfirmationLag` | `critical` | [`docs/runbooks/ledger-confirmation-lag.md`](./runbooks/ledger-confirmation-lag.md) |
+| `StellarTagsReconciliationBacklog` | `warning` | [`docs/runbooks/delayed-settlement.md`](./runbooks/delayed-settlement.md) |
+| `StellarTagsReconciliationBacklog` | `critical` | [`docs/runbooks/delayed-settlement.md`](./runbooks/delayed-settlement.md) |
+
+### Runbook annotation contract
+
+- **Success path:** each firing alert includes a non-empty `runbook_url` annotation pointing at the mapped runbook above. The URL is a stable, repository-relative documentation path (or the deployed docs base URL) and contains no credentials, tokens, or query parameters carrying user data.
+- **Boundary conditions:** the `runbook_url` annotation is present on both `warning` and `critical` variants of an alert; it is not required on resolved notifications, but must not be removed from the rule definition.
+- **Failure / recovery:** if a runbook link is missing or unreachable, the alert still fires and routes normally — the runbook is guidance, not a gating condition. Responders should treat a missing runbook link as a documentation defect and fall back to the alert's `summary`/`description` annotations, which must remain self-contained enough to identify the affected component and network. When the underlying metric recovers, the alert resolves automatically as described above.
+
+### Configuring runbook links
+
+- **Prometheus rules:** add the `runbook_url` annotation to each alert in [`docs/prometheus-alerts.yml`](./prometheus-alerts.yml).
+- **Grafana-managed rules:** add `runbook_url` under **Annotations** when creating the rule (see Option 2 below).
+- **Contact points:** notification templates may surface `{{ .Annotations.runbook_url }}` in the message body. Do not copy the runbook URL into labels.
+
 ## Alert Overview
 
 | Property | Value |
@@ -63,6 +93,7 @@ Per-network series are distinguished by the `network` label only; the network va
 | Duration (`for`) | `30s` |
 | Severity | `warning` |
 | Summary | DB pool saturation: queries are waiting for a free connection |
+| Runbook | [`docs/runbooks/db-pool-saturation.md`](./runbooks/db-pool-saturation.md) |
 
 The metric `stellar_tags_db_pool_queries_waiting` is a gauge that tracks the number of queries currently waiting for a free connection from the database pool. A sustained value above `5` indicates pool saturation and imminent query timeouts.
 
@@ -119,97 +150,4 @@ If you prefer Grafana to evaluate the alert directly (no Prometheus rule file re
 7. **Condition:** set the reducer to **Last** and the threshold to **Is above** `5`.
 8. **Pending period:** set to `30s` (equivalent to the Prometheus `for: 30s`).
 9. **Labels:** add `severity: warning` and `component: database`.
-10. **Annotations:**
-    - **Summary:** `DB pool saturation: queries are waiting for a free connection`
-    - **Description:** `stellar_tags_db_pool_queries_waiting is {{ $values.A.Value }} (threshold 5) for more than 30s.`
-11. Click **Save rule and exit**.
-
-### 2. Equivalent PromQL (for reference)
-
-The rule fires when the gauge exceeds `5` for more than `30s`:
-
-```promql
-stellar_tags_db_pool_queries_waiting > 5
-```
-
-## Alert: `StellarTagsLedgerConfirmationLag`
-
-This alert fires when the submission-to-finality latency (time from intent submission to ledger finality) exceeds the documented objective for a network. Percentiles are computed from the `stellar_tags_ledger_confirmation_seconds` histogram (submission-to-finality duration in seconds), labelled by `network`.
-
-| Property | Value |
-| --- | --- |
-| Alert name | `StellarTagsLedgerConfirmationLag` |
-| Metric | `stellar_tags_ledger_confirmation_seconds` (histogram) |
-| Condition | p95 submission-to-finality `> 30s` for `10m` |
-| Duration (`for`) | `10m` |
-| Severity | `warning` |
-| Summary | Ledger confirmation lag: p95 submission-to-finality exceeds the 30s objective |
-
-The thresholds are derived from the documented objectives: the p95 submission-to-finality objective is **30 seconds** per network, and the p99 objective is **60 seconds**. The warning alert tracks the p95 objective; the critical alert tracks the p99 objective. Both are evaluated per `network` so a single degraded network does not mask a healthy one.
-
-### PromQL
-
-```promql
-# Warning: p95 submission-to-finality above the 30s objective for 10m
-histogram_quantile(
-  0.95,
-  sum by (network, le) (rate(stellar_tags_ledger_confirmation_seconds_bucket[5m]))
-) > 30
-
-# Critical: p99 submission-to-finality above the 60s objective for 10m
-histogram_quantile(
-  0.99,
-  sum by (network, le) (rate(stellar_tags_ledger_confirmation_seconds_bucket[5m]))
-) > 60
-```
-
-### Grafana-managed rule
-
-1. **Rule name:** `StellarTagsLedgerConfirmationLag`
-2. **Folder:** `Stellar Tags`
-3. **Evaluation group:** `stellar-tags-ledger`, evaluation interval `1m`.
-4. **Query:** the warning PromQL above (or the critical variant, as a separate rule).
-5. **Condition:** **Is above** `30` (warning) or `60` (critical).
-6. **Pending period:** `10m`.
-7. **Labels:** `severity: warning` (or `critical`), `component: ledger`. Do **not** add per-network labels manually — the `network` label is produced by the query and is bounded to the configured networks.
-8. **Annotations:**
-   - **Summary:** `Ledger confirmation lag: p95 submission-to-finality exceeds the 30s objective`
-   - **Description:** `network={{ $labels.network }} p95 submission-to-finality is {{ $values.A.Value }}s (objective 30s) for more than 10m.`
-
-## Alert: `StellarTagsReconciliationBacklog`
-
-This alert fires when the oldest unreconciled intent is older than the documented reconciliation objective for a network. The gauge `stellar_tags_reconciliation_oldest_unreconciled_seconds` reports the age in seconds of the oldest intent that has not yet been reconciled, labelled by `network`.
-
-| Property | Value |
-| --- | --- |
-| Alert name | `StellarTagsReconciliationBacklog` |
-| Metric | `stellar_tags_reconciliation_oldest_unreconciled_seconds` (gauge) |
-| Condition | oldest unreconciled intent age `> 300s` for `10m` |
-| Duration (`for`) | `10m` |
-| Severity | `warning` |
-| Summary | Reconciliation backlog: oldest unreconciled intent exceeds the 5m objective |
-
-The threshold is derived from the documented objective: every intent should be reconciled within **5 minutes** (300 seconds) of finality. The warning alert fires at the objective; the critical alert fires at twice the objective (**10 minutes**), indicating a backlog that is not draining.
-
-### PromQL
-
-```promql
-# Warning: oldest unreconciled intent older than the 5m objective
-stellar_tags_reconciliation_oldest_unreconciled_seconds > 300
-
-# Critical: oldest unreconciled intent older than twice the 5m objective
-stellar_tags_reconciliation_oldest_unreconciled_seconds > 600
-```
-
-### Grafana-managed rule
-
-1. **Rule name:** `StellarTagsReconciliationBacklog`
-2. **Folder:** `Stellar Tags`
-3. **Evaluation group:** `stellar-tags-reconciliation`, evaluation interval `1m`.
-4. **Query:** the warning PromQL above (or the critical variant, as a separate rule).
-5. **Condition:** **Is above** `300` (warning) or `600` (critical).
-6. **Pending period:** `10m`.
-7. **Labels:** `severity: warning` (or `critical`), `component: reconciliation`. Do **not** add per-network labels manually — the `network` label is produced by the query and is bounded to the configured networks.
-8. **Annotations:**
-   - **Summary:** `Reconciliation backlog: oldest unreconciled intent exceeds the 5m objective`
-   - **Description:** `network={{ $labels.network }} oldest unreconciled intent age is {{ $values.A.Value }}s (objective 300s) for more than 10m.`
+10. **Annotations:** add `summary`, `description`, and `runbook_url: docs/runbooks/db-pool-saturation.md`.

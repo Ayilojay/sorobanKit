@@ -3,7 +3,7 @@
   "info": {
     "title": "Stellar Tags API",
     "version": "1.0.0",
-    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.",
+    "description": "OpenAPI specification for the Stellar Tags API. Covers the documented endpoints for tags, addresses, activity, and stats. API errors use a stable envelope with a machine-readable code and retryable flag; validation details contain only field names and safe messages.\n\n## Soft-delete, restore, and username reuse semantics\n\n- **Reservation window**: when a tag (username) is soft-deleted, its name is reserved for a fixed `SOFT_DELETE_RESERVATION_DAYS` (default 30 days) from `deletedAt`. During this window the name cannot be claimed by any other owner.\n- **Restoration proof**: restoring a soft-deleted tag requires the original owner's authenticated identity (bearer token whose subject matches the tag's `ownerId`). The restore request must reference the tag id and the `deletedAt` value observed at deletion time; a mismatch (stale or already-restored) is rejected with `409 Conflict`.\n- **Post-expiry reuse**: once the reservation window elapses, the name becomes reusable. A new registration may claim it; the prior soft-deleted record is retained for audit but can no longer be restored (`410 Gone`).\n- **Transactional transitions**: delete, restore, and registration are enforced transactionally (row-level lock on the name). Concurrent delete/restore/registration cannot produce multiple active owners; losers receive `409 Conflict`.\n\n## API versioning and backward compatibility\n\n- **Version negotiation**: clients may pin a published contract version with the `X-API-Version` request header (e.g. `1.0.0`). When the header is absent the server uses the current contract version. Unknown or unsupported versions are rejected with `400 INVALID_INPUT`.\n- **Compatibility policy**: within a major version, changes are additive only. Existing response fields, types, and status codes are never removed or narrowed; new optional fields may be added. Breaking changes require a new major version.\n- **Deprecation window**: deprecated fields and endpoints are announced via the `Deprecation` and `Sunset` response headers and remain functional for at least `API_DEPRECATION_WINDOW_DAYS` (default 90 days) before removal in the next major version.\n- **Compatibility testing**: released client contracts are checked into the repository and replayed against candidate server behavior in CI; any breaking response or request change fails the build with a diff.\n\n## Webhook delivery concurrency\n\n- **Per-destination bound**: outbound webhook deliveries are bounded per destination (configured by `WEBHOOK_MAX_CONCURRENCY_PER_DESTINATION`, default 5). At most that many deliveries may be in flight to a single destination at once; other destinations are unaffected.\n- **Deferral**: when a destination is at its concurrency bound, additional deliveries are deferred rather than dropped. Deferred deliveries remain queued and are retried with backoff; they are not counted as failures and do not consume retry attempts until an attempt actually starts.\n- **Isolation**: a slow or failing destination cannot starve deliveries to other destinations. Deferral state is observable through the delivery record (`status: deferred`, `deferredAt`, `attempts`) and the `X-Webhook-Deferred` response header on synchronous test deliveries.\n- **Rollout**: the bound is enforced by the worker; existing queued deliveries are drained under the new bound without migration. Operators may raise or lower the bound via configuration without a schema change.\n\n## Email verification challenges\n\n- **Single-use**: each email verification challenge can be consumed exactly once. A successful verification atomically marks the challenge consumed; concurrent or repeated submissions of the same challenge are rejected.\n- **Replay safety**: replaying a consumed challenge returns `409 Conflict` with code `VERIFICATION_CHALLENGE_REUSED`; an expired challenge returns `410 Gone` with code `VERIFICATION_CHALLENGE_EXPIRED`. Neither response reveals whether the challenge belonged to another account.\n- **Rollout**: challenges issued before this change are treated as single-use from the moment the server is upgraded; clients must request a new challenge rather than re-submitting an old one.\n\n## Reporting query deadlines\n\n- **Deadline**: reporting queries (`/api/stats`, `/api/admin/stats`) run under a request deadline (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms). When the deadline is exceeded the query is cancelled and the request fails with `504 Gateway Timeout` and code `QUERY_TIMEOUT` (`retryable: true`).\n- **Isolation**: a timed-out reporting query never blocks payment writes or other requests; the reporting read model remains the source of truth and clients may retry or fall back to the last known watermark.\n\n## Rate limiting\n\n- **Structured state**: rate-limited responses include `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers on every response, and a structured `429` body describing the limit, window, and retry delay. Clients should honor `Retry-After` and the `retryable` flag.\n- **Rollout**: headers are additive; clients that ignore them continue to work. The structured `429` body extends the standard error envelope with an optional `rateLimit` object.",
     "license": {
       "name": "MIT"
     }
@@ -281,7 +281,7 @@
         "tags": ["Tags"],
         "summary": "Create payment intents in bulk",
         "operationId": "createTagsBulk",
-        "description": "Creates multiple payment intents atomically. Each request carries a client-supplied `batchId` (stable batch identifier) and each item carries a client-supplied `externalId` (stable item identifier). Persistence is all-or-nothing: if any item fails validation, no items are written and the response is `400` with per-item validation details. Item ordering in the response matches the request order. Retries are safe: repeating a request with the same `batchId` and `externalId` values returns the previously created batch (`200`) instead of creating duplicates; reusing an `externalId` with different content is rejected with `409 Conflict`.",
+        "description": "Creates multiple payment intents atomically. Each request carries a client-supplied `batchId` (stable batch identifier) and each item carries a client-supplied `externalId` (stable item identifier). Persistence is all-or-nothing: if any item fails validation, no items are written and the response is `400` with per-item validation details. Item ordering in the response matches the request order. Retries are safe: repeating a request with the same `batchId` and `externalId` values returns the previously created batch (`200`) instead of creating duplicates; reusing an `externalId` with different content is rejected with `409 Conflict`.\n\nBefore any transfer is submitted, the batch is preflighted for size and resource cost: the item count, the aggregate transfer amount, and the estimated resource cost of the whole batch are checked against the configured limits. A batch that exceeds a limit is rejected atomically before any transfer is attempted, with `400 INVALID_INPUT` (or `413 PAYLOAD_TOO_LARGE` when the batch exceeds the maximum item count) and `error.details` naming the offending field and the limit. No partial batch is ever submitted, and a rejected batch can be retried unchanged after the caller reduces its size or cost.",
         "security": [{ "bearerAuth": [] }],
         "requestBody": {
           "required": true,
@@ -316,7 +316,13 @@
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": {
+            "description": "Batch exceeds the maximum item count or resource-cost limit; rejected before any transfer is attempted",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
         }
       }
     },
@@ -515,7 +521,7 @@
       "get": {
         "tags": ["Stats"],
         "summary": "Get platform statistics",
-        "description": "Returns aggregate statistics served from the refreshable reporting read model. The response includes the source watermark and refresh status so clients can reason about staleness. Reporting refreshes run asynchronously and never block payment writes.",
+        "description": "Returns aggregate statistics served from the refreshable reporting read model. The response includes the source watermark and refresh status so clients can reason about staleness. Reporting refreshes run asynchronously and never block payment writes. Reporting queries run under a request deadline (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms); when the deadline is exceeded the query is cancelled and the request fails with `504 Gateway Timeout` and error code `QUERY_TIMEOUT` (`retryable: true`). Clients may retry with backoff or fall back to the last known watermark.",
         "operationId": "getStats",
         "responses": {
           "200": {
@@ -525,7 +531,8 @@
                 "schema": { "$ref": "#/components/schemas/Stats" }
               }
             }
-          }
+          },
+          "504": { "$ref": "#/components/responses/QueryTimeout" }
         }
       }
     },
@@ -533,7 +540,7 @@
       "get": {
         "tags": ["Admin"],
         "summary": "Get admin statistics",
-        "description": "Requires the `admin:read` permission.",
+        "description": "Requires the `admin:read` permission. Runs under the same reporting query deadline as `/api/stats` (`REPORTING_QUERY_TIMEOUT_MS`, default 5000 ms); exceeding it yields `504 Gateway Timeout` with code `QUERY_TIMEOUT` (`retryable: true`).",
         "operationId": "getAdminStats",
         "security": [{ "bearerAuth": [] }],
         "x-required-permission": "admin:read",
@@ -547,7 +554,8 @@
             }
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/Forbidden" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "504": { "$ref": "#/components/responses/QueryTimeout" }
         }
       }
     },
@@ -669,8 +677,175 @@
         }
       }
     },
+    "/api/webhooks/events": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Ingest a provider webhook event",
+        "description": "Ingests a webhook event delivered by a payment provider. Ingestion is idempotent by provider event ID: the provider event ID is taken from the `providerEventId` body field, or from the `X-Webhook-Event-Id` header when the body field is absent. Re-delivering an event with an already-ingested provider event ID does not create a second event or re-trigger processing; the server responds `200 OK` with the original ingestion record and sets `X-Idempotent-Replay: true`. A first-time ingestion responds `202 Accepted`. Reusing a provider event ID with a different payload digest is rejected with `409 Conflict`. The request signature is verified before any state is read or written; signature material is never echoed in responses or diagnostics. The server honors an incoming W3C `traceparent`/`tracestate` header pair and propagates the resulting trace context to downstream processing; the response carries the `traceparent` header for the accepted event.",
+        "operationId": "ingestWebhookEvent",
+        "parameters": [
+          {
+            "name": "X-Webhook-Event-Id",
+            "in": "header",
+            "required": false,
+            "description": "Provider-assigned event identifier. Used as the idempotency key when the request body does not carry `providerEventId`. When both are present they must match, otherwise the request is rejected with `400 INVALID_INPUT`.",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 255 }
+          },
+          { "$ref": "#/components/parameters/TraceParentParam" },
+          { "$ref": "#/components/parameters/TraceStateParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookEventInput" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Event accepted for processing",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" },
+              "traceparent": { "$ref": "#/components/headers/TraceParentHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookEventIngestion" }
+              }
+            }
+          },
+          "200": {
+            "description": "Duplicate delivery of an already-ingested provider event; the original ingestion record is returned and no new processing is triggered",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" },
+              "traceparent": { "$ref": "#/components/headers/TraceParentHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookEventIngestion" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "500": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "503": { "$ref": "#/components/responses/ApiErrorResponse" }
+        }
+      }
+    },
+    "/api/webhooks/destinations": {
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "List webhook destinations",
+        "description": "Lists the webhook destinations owned by the authenticated caller. Requires the `webhooks:read` permission.",
+        "operationId": "listWebhookDestinations",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:read",
+        "responses": {
+          "200": {
+            "description": "Webhook destinations owned by the caller",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestinationList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Create a webhook destination",
+        "description": "Creates a webhook destination owned by the authenticated caller. `maxConcurrency` bounds the number of in-flight deliveries to this destination; when the limit is reached, further deliveries for the destination wait in the queue rather than being dropped. When omitted, the server default (`WEBHOOK_DEFAULT_MAX_CONCURRENCY`) applies. Requires the `webhooks:configure` permission.",
+        "operationId": "createWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookDestinationInput" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Webhook destination created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/webhooks/destinations/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/WebhookDestinationIdParam" }
+      ],
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "Get a webhook destination",
+        "description": "Returns a webhook destination. Only the destination owner may read it; other authenticated callers receive `403 Forbidden`. Requires the `webhooks:read` permission.",
+        "operationId": "getWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:read",
+        "responses": {
+          "200": {
+            "description": "Webhook destination details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Webhooks"],
+        "summary": "Update a webhook destination",
+        "description": "Updates a webhook destination, including its per-destination delivery concurrency limit (`maxConcurrency`). Lowering the limit takes effect for new deliveries; deliveries already in flight are allowed to finish. Only the destination owner may update it. Requires the `webhooks:configure` permission.",
+        "operationId": "updateWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookDestinationInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook destination updated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
     "/api/admin/stats/refresh": {
-=======
       "post": {
         "tags": ["Admin"],
         "summary": "Trigger a reporting read model refresh",
@@ -715,6 +890,83 @@
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/api/admin/api-keys/{id}/rate-limit-policy": {
+      "parameters": [
+        { "$ref": "#/components/parameters/ApiKeyIdParam" }
+      ],
+      "get": {
+        "tags": ["Admin"],
+        "summary": "Get the rate-limit policy for an API key",
+        "description": "Returns the effective rate-limit policy for the API key. When no explicit policy has been configured the key inherits the server default policy (`RATE_LIMIT_DEFAULT_REQUESTS_PER_WINDOW` requests per `RATE_LIMIT_DEFAULT_WINDOW_SECONDS`), and `source` is `default`. Requires the `admin:read` permission.",
+        "operationId": "getApiKeyRateLimitPolicy",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:read",
+        "responses": {
+          "200": {
+            "description": "Effective rate-limit policy for the key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicy" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "tags": ["Admin"],
+        "summary": "Set the rate-limit policy for an API key",
+        "description": "Replaces the explicit rate-limit policy for the API key. Values are validated against server-side bounds: `requestsPerWindow` must be between 1 and `RATE_LIMIT_MAX_REQUESTS_PER_WINDOW` (default 10000), and `windowSeconds` must be between 1 and `RATE_LIMIT_MAX_WINDOW_SECONDS` (default 3600). Out-of-range values are rejected with `400 INVALID_INPUT` and the policy is left unchanged. The write is idempotent: repeating the same policy returns `200` with the stored policy. Requires the `admin:configure` permission. Changes take effect for subsequent requests; in-flight requests are not retroactively rejected.",
+        "operationId": "putApiKeyRateLimitPolicy",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicyInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored rate-limit policy for the key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicy" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["Admin"],
+        "summary": "Reset an API key to the default rate-limit policy",
+        "description": "Removes any explicit policy so the key inherits the server default policy again. Idempotent: resetting a key that already uses the default policy returns `200` with `source` set to `default`. Requires the `admin:configure` permission.",
+        "operationId": "deleteApiKeyRateLimitPolicy",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "admin:configure",
+        "responses": {
+          "200": {
+            "description": "Effective policy after reset (the server default)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiKeyRateLimitPolicy" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
     },
@@ -926,6 +1178,14 @@
       "VaryHeader": {
         "description": "Response varies on these request headers",
         "schema": { "type": "string", "example": "Accept, Accept-Encoding" }
+      },
+      "IdempotentReplayHeader": {
+        "description": "Set to `true` when the response replays the outcome of a previously processed request (for example a duplicate webhook delivery or a replayed idempotency key).",
+        "schema": { "type": "boolean" }
+      },
+      "TraceParentHeader": {
+        "description": "W3C Trace Context `traceparent` header for the trace that handled the request. Safe to log and forward; contains no credentials or payload data.",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
       }
     },
     "parameters": {
@@ -972,7 +1232,7 @@
         "name": "token",
         "in": "path",
         "required": true,
-        "description": "Token identifier (asset code or contract address)",
+        "description": "Token identifier (asset code or contract address). The token must implement the supported SEP-41 token interface (`transfer`, `transfer_from`, `approve`, `allowance`, `balance`, `decimals`) before it can be enabled for routing; unsupported tokens are rejected with `UNSUPPORTED_TOKEN`.",
         "schema": { "type": "string" }
       },
       "IdempotencyKeyParam": {
@@ -981,6 +1241,27 @@
         "required": false,
         "description": "Client-generated idempotency key scoped to the authenticated principal and operation. Reusing the key for retries of the same logical operation returns the original outcome and sets `X-Idempotent-Replay: true`. Generate a fresh key per logical operation; keys expire.",
         "schema": { "type": "string", "minLength": 8, "maxLength": 255 }
+      },
+      "TraceParentParam": {
+        "name": "traceparent",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context `traceparent` header (`version-traceId-parentId-flags`). When present and well-formed, the server continues the incoming trace; malformed values are ignored and a new trace is started rather than failing the request.",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
+      },
+      "TraceStateParam": {
+        "name": "tracestate",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context `tracestate` header carrying vendor-specific trace state. Propagated unchanged when the incoming `traceparent` is accepted.",
+        "schema": { "type": "string", "maxLength": 512 }
+      },
+      "WebhookDestinationIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Webhook destination identifier",
+        "schema": { "type": "string" }
       }
     },
     "responses": {
@@ -1051,6 +1332,24 @@
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
         }
       },
+      "UnsupportedToken": {
+        "description": "The token does not implement the supported token interface and cannot be enabled for routing (`UNSUPPORTED_TOKEN`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "FeeOverflow": {
+        "description": "Fee-total accumulation would overflow the token's integer range; the operation failed atomically with no state change (`FEE_OVERFLOW`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
+      "RecoveryExceedsRefundLiability": {
+        "description": "Recovery would move tokens backing user refunds; recovery may not exceed the outstanding refund liability (`RECOVERY_EXCEEDS_REFUND_LIABILITY`)",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+        }
+      },
       "NotModified": {
         "description": "The `If-None-Match` validator matched the current ETag; the representation is unchanged",
         "headers": {
@@ -1059,7 +1358,13 @@
         }
       },
       "TooManyRequests": {
-        "description": "Connection limit exceeded for this client",
+        "description": "Rate limit exceeded for the calling API key (or the per-client connection limit was exceeded). The response carries `Retry-After` (seconds until the current window resets) and `X-RateLimit-*` headers describing the effective policy. Clients should wait at least `Retry-After` seconds before retrying; the error code is `RATE_LIMITED` with `retryable: true`.",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/RetryAfterHeader" },
+          "X-RateLimit-Limit": { "$ref": "#/components/headers/RateLimitLimitHeader" },
+          "X-RateLimit-Remaining": { "$ref": "#/components/headers/RateLimitRemainingHeader" },
+          "X-RateLimit-Reset": { "$ref": "#/components/headers/RateLimitResetHeader" }
+        },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
         }
@@ -1077,6 +1382,22 @@
       "Sunset": {
         "description": "Present when the endpoint or a field in the response is deprecated. Value is the RFC 8594 sunset timestamp after which removal may occur (at least API_DEPRECATION_WINDOW_DAYS after Deprecation).",
         "schema": { "type": "string" }
+      },
+      "RetryAfterHeader": {
+        "description": "Seconds the client should wait before retrying. Present on `429` responses.",
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "RateLimitLimitHeader": {
+        "description": "Effective request limit for the calling API key within its rate-limit window.",
+        "schema": { "type": "integer", "minimum": 1 }
+      },
+      "RateLimitRemainingHeader": {
+        "description": "Requests remaining in the current rate-limit window for the calling API key.",
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "RateLimitResetHeader": {
+        "description": "Unix timestamp (seconds) at which the current rate-limit window resets.",
+        "schema": { "type": "integer", "minimum": 0 }
       }
     },
     "schemas": {
@@ -1254,7 +1575,9 @@
                   "STEP_UP_REQUIRED",
                   "STEP_UP_CHALLENGE_EXPIRED",
                   "STEP_UP_CHALLENGE_REUSED",
-                  "STEP_UP_CHALLENGE_MISMATCH"
+                  "STEP_UP_CHALLENGE_MISMATCH",
+                  "BATCH_TOO_LARGE",
+                  "RESOURCE_COST_EXCEEDED"
                 ]
               },
               "message": {
@@ -1432,6 +1755,40 @@
         "type": "string",
         "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`)."
       },
+      "RefundCreatedEvent": {
+        "type": "object",
+        "description": "Contract event emitted when a refund is created. Topic name: `refund_created`. Emitted exactly once per refund, in the same transaction that records the refund, so observers can reconstruct refund totals from the event stream alone. Additive: new payload fields may be appended within the same major version.",
+        "required": ["refundId", "paymentId", "amount", "createdAt"],
+        "properties": {
+          "refundId": { "type": "string", "description": "Stable identifier of the created refund" },
+          "paymentId": { "type": "string", "description": "Payment the refund applies to" },
+          "amount": { "type": "string", "description": "Refund amount in the token's smallest unit, as a decimal string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string", "description": "Optional operator-supplied reason; never contains credentials or private payloads" }
+        }
+      },
+      "RefundWithdrawnEvent": {
+        "type": "object",
+        "description": "Contract event emitted when a refund is withdrawn (recovered) back to the treasury. Topic name: `refund_withdrawn`. Emitted exactly once per withdrawal in the same transaction that moves the tokens, so fee and refund totals remain reconcilable from events. Additive: new payload fields may be appended within the same major version.",
+        "required": ["refundId", "amount", "withdrawnAt"],
+        "properties": {
+          "refundId": { "type": "string", "description": "Refund that was withdrawn" },
+          "amount": { "type": "string", "description": "Withdrawn amount in the token's smallest unit, as a decimal string" },
+          "withdrawnAt": { "type": "string", "format": "date-time" },
+          "recipient": { "type": "string", "description": "Treasury address that received the recovered tokens" }
+        }
+      },
+      "RecoveryAccountingGuarantee": {
+        "type": "object",
+        "description": "Operator-visible guarantee for token recovery paths: fee and refund totals are protected across recovery. Recovery moves only the recoverable balance; accrued fee and refund totals are never reduced, overwritten, or double-counted by a recovery path. Each recovery emits `refund_withdrawn` (or the corresponding recovery event) in the same transaction as the token movement, so totals can be reconciled from events and on-chain state. A recovery that would violate these invariants fails atomically and leaves state unchanged.",
+        "required": ["feeTotalsPreserved", "refundTotalsPreserved", "atomic"],
+        "properties": {
+          "feeTotalsPreserved": { "type": "boolean", "const": true },
+          "refundTotalsPreserved": { "type": "boolean", "const": true },
+          "atomic": { "type": "boolean", "const": true },
+          "reconcilableFromEvents": { "type": "boolean", "const": true }
+        }
+      },
       "RestoreTagInput": {
         "type": "object",
         "required": ["deletedAt"],
@@ -1494,6 +1851,40 @@
             "description": "Raw key material. Returned exactly once at rotation time and never again; later reads are redacted."
           },
           "overlapEndsAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ApiKeyRateLimitPolicyInput": {
+        "type": "object",
+        "required": ["requestsPerWindow", "windowSeconds"],
+        "properties": {
+          "requestsPerWindow": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "Maximum number of requests allowed per window. Upper bound is capped by the server-side `RATE_LIMIT_MAX_REQUESTS_PER_WINDOW` setting."
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600,
+            "description": "Length of the fixed rate-limit window in seconds. Upper bound is capped by the server-side `RATE_LIMIT_MAX_WINDOW_SECONDS` setting."
+          }
+        }
+      },
+      "ApiKeyRateLimitPolicy": {
+        "type": "object",
+        "required": ["apiKeyId", "requestsPerWindow", "windowSeconds", "source"],
+        "properties": {
+          "apiKeyId": { "type": "string" },
+          "requestsPerWindow": { "type": "integer", "minimum": 1 },
+          "windowSeconds": { "type": "integer", "minimum": 1 },
+          "source": {
+            "type": "string",
+            "enum": ["explicit", "default"],
+            "description": "`explicit` when a policy is stored for this key; `default` when the key inherits the server default policy."
+          },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "updatedBy": { "type": "string", "description": "Actor that last changed the policy" }
         }
       },
       "RevokeApiKeyInput": {
@@ -1562,6 +1953,87 @@
           "wasmHash": { "type": "string" },
           "status": { "type": "string", "enum": ["accepted", "in_progress", "succeeded", "failed"] },
           "auditId": { "type": "string", "description": "Audit record correlating actor, action, payload hash, and challenge id" }
+        }
+      },
+      "WebhookEventInput": {
+        "type": "object",
+        "required": ["type", "data"],
+        "properties": {
+          "providerEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Provider-assigned event identifier used as the idempotency key for ingestion. When omitted, the `X-Webhook-Event-Id` header is used; when both are present they must match."
+          },
+          "type": {
+            "type": "string",
+            "description": "Provider event type (e.g. `payment.succeeded`)"
+          },
+          "data": {
+            "type": "object",
+            "description": "Provider event payload. Never echoed back in error responses or diagnostics.",
+            "additionalProperties": true
+          }
+        }
+      },
+      "WebhookEventIngestion": {
+        "type": "object",
+        "required": ["providerEventId", "status", "receivedAt"],
+        "properties": {
+          "providerEventId": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["accepted", "duplicate"],
+            "description": "`accepted` for a first-time ingestion, `duplicate` when the provider event ID was already ingested"
+          },
+          "receivedAt": { "type": "string", "format": "date-time" },
+          "traceId": {
+            "type": "string",
+            "description": "W3C trace id of the trace that handled the ingestion; safe to display and log"
+          }
+        }
+      },
+      "WebhookDestinationInput": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "HTTPS endpoint that receives webhook deliveries"
+          },
+          "description": { "type": "string", "maxLength": 500 },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Maximum number of concurrent in-flight deliveries to this destination. Deliveries beyond the limit wait in the queue. Omit to use the server default (`WEBHOOK_DEFAULT_MAX_CONCURRENCY`)."
+          }
+        }
+      },
+      "WebhookDestination": {
+        "type": "object",
+        "required": ["id", "url", "maxConcurrency", "createdAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "description": { "type": "string" },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Effective per-destination delivery concurrency limit"
+          },
+          "ownerId": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WebhookDestinationList": {
+        "type": "object",
+        "required": ["data"],
+        "properties": {
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/WebhookDestination" } }
         }
       }
     }

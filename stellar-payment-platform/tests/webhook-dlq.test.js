@@ -31,6 +31,8 @@ const {
   listDLQEntries,
   replayFromDLQ,
   emitQueueHealthMetrics,
+  promoteExhaustedOutboxEvents,
+  replayOutboxEvent,
 } = webhookWorker;
 
 const metrics = require('../src/metrics');
@@ -623,5 +625,109 @@ describe('outbox integration with DLQ (#391)', () => {
     expect(result.ok).toBe(false);
     expect(result.error).toBe('DLQ entry not found');
     expect(prisma.outboxEvent.updateMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('DLQ interaction with Retry-After, concurrency limits and provider idempotency (#633, #634, #635)', () => {
+  const buildOutboxEvent = (overrides = {}) => ({
+    id: 'ob-ra-1',
+    eventType: 'payment.received',
+    aggregateType: 'payment',
+    aggregateId: 'pay-ra-1',
+    payload: JSON.stringify({ event: 'payment.received', amount: '10.00' }),
+    version: 1,
+    status: 'PENDING',
+    attempts: 5,
+    maxAttempts: 5,
+    nextAttemptAt: new Date(Date.now() - 60 * 1000),
+    lastError: 'Webhook responded with HTTP 429',
+    processedAt: null,
+    ...overrides,
+  });
+
+  it('does not promote an exhausted outbox event to the DLQ while its Retry-After delay is still pending', async () => {
+    const futureRetry = new Date(Date.now() + 60 * 1000);
+    const event = buildOutboxEvent({ nextAttemptAt: futureRetry });
+
+    prisma.outboxEvent.findMany.mockResolvedValue([event]);
+    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-ra-1', outboxEventId: event.id });
+    prisma.outboxEvent.update.mockResolvedValue({ ...event, status: 'DEAD_LETTERED' });
+
+    const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
+
+    // The promotion query must only consider events whose retry window has elapsed.
+    const findManyArgs = prisma.outboxEvent.findMany.mock.calls[0][0];
+    expect(findManyArgs.where).toEqual(
+      expect.objectContaining({
+        nextAttemptAt: expect.objectContaining({ lte: expect.any(Date) }),
+      }),
+    );
+    // A future nextAttemptAt must not be promoted even if the mock returns it.
+    expect(result.promoted).toBe(0);
+    expect(prisma.webhookDLQ.create).not.toHaveBeenCalled();
+    expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
+  });
+
+  it('promotes an exhausted outbox event to the DLQ once its Retry-After delay has elapsed', async () => {
+    const pastRetry = new Date(Date.now() - 1000);
+    const event = buildOutboxEvent({ nextAttemptAt: pastRetry });
+
+    prisma.outboxEvent.findMany.mockResolvedValue([event]);
+    prisma.webhookDLQ.create.mockResolvedValue({ id: 'dlq-ra-2', outboxEventId: event.id });
+    prisma.outboxEvent.update.mockResolvedValue({ ...event, status: 'DEAD_LETTERED' });
+
+    const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
+
+    expect(result.promoted).toBe(1);
+    expect(prisma.webhookDLQ.create).toHaveBeenCalledTimes(1);
+    expect(prisma.webhookDLQ.create.mock.calls[0][0].data.outboxEventId).toBe(event.id);
+  });
+
+  it('does not exhaust attempts or create DLQ entries when delivery is deferred by the per-destination concurrency limit', async () => {
+    const event = buildOutboxEvent({ attempts: 2, maxAttempts: 5, status: 'PENDING' });
+
+    // A concurrency deferral leaves the event PENDING with attempts unchanged.
+    prisma.outboxEvent.findMany.mockResolvedValue([]);
+    prisma.outboxEvent.update.mockResolvedValue({ ...event });
+
+    const result = await promoteExhaustedOutboxEvents(prisma, async () => {});
+
+    expect(result.promoted).toBe(0);
+    expect(prisma.webhookDLQ.create).not.toHaveBeenCalled();
+    expect(prisma.outboxEvent.update).not.toHaveBeenCalled();
+  });
+
+  it('does not create duplicate DLQ entries for the same provider event ID', async () => {
+    const providerEventId = 'evt_provider_dup_1';
+    const dlqStore = new Map();
+
+    prisma.webhookDLQ.create.mockImplementation(async ({ data }) => {
+      const key = data.providerEventId || data.outboxEventId || data.id;
+      if (dlqStore.has(key)) {
+        const err = new Error('Unique constraint failed');
+        err.code = 'P2002';
+        throw err;
+      }
+      const record = { id: `dlq-${dlqStore.size + 1}`, ...data };
+      dlqStore.set(key, record);
+      return record;
+    });
+    prisma.webhookDLQ.findUnique.mockImplementation(async ({ where }) => {
+      const key = where.providerEventId || where.id;
+      return dlqStore.get(key) || null;
+    });
+    prisma.outboxEvent.findMany.mockResolvedValue([
+      buildOutboxEvent({ id: 'ob-dup-1', providerEventId }),
+      buildOutboxEvent({ id: 'ob-dup-2', providerEventId }),
+    ]);
+    prisma.outboxEvent.update.mockResolvedValue({});
+
+    const first = await promoteExhaustedOutboxEvents(prisma, async () => {});
+    const second = await promoteExhaustedOutboxEvents(prisma, async () => {});
+
+    expect(first.promoted).toBe(1);
+    expect(second.promoted).toBe(0);
+    expect(dlqStore.size).toBe(1);
+    expect(prisma.webhookDLQ.create).toHaveBeenCalledTimes(2);
   });
 });

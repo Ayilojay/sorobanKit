@@ -224,3 +224,111 @@ describe('API key scope policy', () => {
     expect(res.body.error.code).toBe('UNAUTHENTICATED');
   });
 });
+
+describe('API key rate-limit policy exposure', () => {
+  const captureApiKey = async (record) => {
+    mockValidateApiKey.mockResolvedValue(record);
+
+    let observed;
+    const app = express();
+    app.use(apiKeyAuthentication);
+    app.get('/api/v1/federation', (req, res) => {
+      observed = req.apiKey;
+      res.json({ ok: true });
+    });
+    app.use(buildErrorHandler(() => false));
+
+    const res = await request(app)
+      .get('/api/v1/federation')
+      .set('X-Api-Key', 'read-key');
+
+    return { res, observed };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    delete process.env.ADMIN_API_KEY;
+  });
+
+  test('exposes an explicit rate-limit policy on the authenticated request', async () => {
+    const { res, observed } = await captureApiKey({
+      id: 'key-1',
+      scopes: ['read'],
+      rateLimitPolicy: {
+        windowSeconds: 60,
+        maxRequests: 120,
+        burst: 20,
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(observed).toMatchObject({
+      id: 'key-1',
+      rateLimitPolicy: {
+        windowSeconds: 60,
+        maxRequests: 120,
+        burst: 20,
+      },
+    });
+  });
+
+  test('applies safe default rate-limit policy when the key has none configured', async () => {
+    const { res, observed } = await captureApiKey({
+      id: 'key-1',
+      scopes: ['read'],
+    });
+
+    expect(res.status).toBe(200);
+    expect(observed.rateLimitPolicy).toEqual(
+      expect.objectContaining({
+        windowSeconds: expect.any(Number),
+        maxRequests: expect.any(Number),
+      })
+    );
+    expect(observed.rateLimitPolicy.windowSeconds).toBeGreaterThan(0);
+    expect(observed.rateLimitPolicy.maxRequests).toBeGreaterThan(0);
+  });
+
+  test('applies safe defaults when the stored policy is partial or invalid', async () => {
+    const { res, observed } = await captureApiKey({
+      id: 'key-1',
+      scopes: ['read'],
+      rateLimitPolicy: { windowSeconds: -5, maxRequests: 'not-a-number' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(observed.rateLimitPolicy.windowSeconds).toBeGreaterThan(0);
+    expect(observed.rateLimitPolicy.maxRequests).toBeGreaterThan(0);
+  });
+
+  test('does not leak rate-limit policy details in error responses', async () => {
+    mockValidateApiKey.mockResolvedValue({
+      id: 'key-1',
+      scopes: ['read'],
+      rateLimitPolicy: { windowSeconds: 60, maxRequests: 120 },
+    });
+
+    const res = await request(buildApp())
+      .post('/api/v1/register')
+      .set('X-Api-Key', 'read-key');
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('FORBIDDEN');
+    expect(JSON.stringify(res.body)).not.toContain('maxRequests');
+  });
+
+  test('preserves scope enforcement for keys carrying a rate-limit policy', async () => {
+    mockValidateApiKey.mockResolvedValue({
+      id: 'key-1',
+      scopes: ['read'],
+      rateLimitPolicy: { windowSeconds: 60, maxRequests: 120 },
+    });
+
+    const res = await request(buildApp())
+      .get('/api/v1/admin/stats')
+      .set('X-Api-Key', 'read-key');
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.details[0].message).toContain('admin scope');
+  });
+});

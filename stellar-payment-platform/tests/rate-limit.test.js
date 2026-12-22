@@ -405,4 +405,191 @@ describe('Rate Limiting — express-rate-limit', () => {
       });
     });
   });
+
+  // ── Structured rate-limit decisions ──────────────────────────────────────
+
+  describe('structured rate-limit decisions', () => {
+    const ANONYMOUS_LIMIT = 100;
+    const AUTHENTICATED_LIMIT = 1000;
+    const VALID_API_KEY = 'valid-api-key';
+
+    const getDecision = (res) => {
+      const raw = res.headers['ratelimit-policy'] || res.headers['ratelimit'];
+      if (!raw) return null;
+      const parts = String(raw).split(';').map((p) => p.trim());
+      const decision = {};
+      for (const part of parts) {
+        const [k, v] = part.split('=');
+        if (k && v !== undefined) decision[k.trim()] = v.trim();
+      }
+      return decision;
+    };
+
+    beforeEach(() => {
+      const { prisma } = require('../prismaClient');
+      const keyHash = crypto.createHash('sha256').update(VALID_API_KEY).digest('hex');
+      prisma.apiKey = {
+        findUnique: jest.fn(({ where }) =>
+          Promise.resolve(
+            where && where.keyHash === keyHash
+              ? {
+                  id: 'key-1',
+                  keyHash,
+                  scopes: ['read'],
+                  revokedAt: null,
+                  expiresAt: null,
+                }
+              : null,
+          ),
+        ),
+        findFirst: jest.fn(({ where }) =>
+          Promise.resolve(
+            where && where.key === VALID_API_KEY
+              ? { id: 'key-1', key: VALID_API_KEY, revoked: false }
+              : null,
+          ),
+        ),
+      };
+    });
+
+    it('exposes an allowed decision at the start of the window', async () => {
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-limit']).toBe(String(ANONYMOUS_LIMIT));
+      expect(Number(res.headers['ratelimit-remaining'])).toBe(ANONYMOUS_LIMIT - 1);
+
+      const decision = getDecision(res);
+      expect(decision).not.toBeNull();
+      expect(decision.allowed).toBe('true');
+      expect(Number(decision.limit)).toBe(ANONYMOUS_LIMIT);
+      expect(Number(decision.remaining)).toBe(ANONYMOUS_LIMIT - 1);
+      expect(Number(decision.reset)).toBeGreaterThan(0);
+    });
+
+    it('allows the request that exactly reaches the limit', async () => {
+      for (let i = 0; i < ANONYMOUS_LIMIT - 1; i++) {
+        await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' });
+      }
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-remaining']).toBe('0');
+
+      const decision = getDecision(res);
+      expect(decision).not.toBeNull();
+      expect(decision.allowed).toBe('true');
+      expect(Number(decision.remaining)).toBe(0);
+    });
+
+    it('denies the request after the limit with Retry-After and reset', async () => {
+      for (let i = 0; i < ANONYMOUS_LIMIT; i++) {
+        await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' });
+      }
+
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(429);
+      expect(res.headers).toHaveProperty('retry-after');
+      expect(Number(res.headers['retry-after'])).toBeGreaterThan(0);
+      expect(res.headers['ratelimit-remaining']).toBe('0');
+      expect(Number(res.headers['ratelimit-reset'])).toBeGreaterThan(0);
+
+      const decision = getDecision(res);
+      expect(decision).not.toBeNull();
+      expect(decision.allowed).toBe('false');
+      expect(Number(decision.remaining)).toBe(0);
+      expect(Number(decision.reset)).toBeGreaterThan(0);
+    });
+
+    it('reports the authenticated decision with the higher limit', async () => {
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', VALID_API_KEY);
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-limit']).toBe(String(AUTHENTICATED_LIMIT));
+
+      const decision = getDecision(res);
+      expect(decision).not.toBeNull();
+      expect(decision.allowed).toBe('true');
+      expect(Number(decision.limit)).toBe(AUTHENTICATED_LIMIT);
+      expect(Number(decision.remaining)).toBe(AUTHENTICATED_LIMIT - 1);
+    });
+
+    it('resets the decision state when the window elapses', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      try {
+        for (let i = 0; i < ANONYMOUS_LIMIT; i++) {
+          await request(app)
+            .get('/api/v1/federation')
+            .query({ q: 'client*localhost' });
+        }
+
+        const denied = await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' });
+        expect(denied.status).toBe(429);
+
+        // Advance past the rate-limit window (default 15 minutes).
+        jest.advanceTimersByTime(16 * 60 * 1000);
+
+        const afterReset = await request(app)
+          .get('/api/v1/federation')
+          .query({ q: 'client*localhost' });
+
+        expect(afterReset.status).toBe(200);
+        expect(Number(afterReset.headers['ratelimit-remaining'])).toBe(
+          ANONYMOUS_LIMIT - 1,
+        );
+
+        const decision = getDecision(afterReset);
+        expect(decision).not.toBeNull();
+        expect(decision.allowed).toBe('true');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('handles a missing API key header as anonymous without error', async () => {
+      const res = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' });
+
+      expect(res.status).toBe(200);
+      expect(res.headers['ratelimit-limit']).toBe(String(ANONYMOUS_LIMIT));
+      expect(getDecision(res).allowed).toBe('true');
+    });
+
+    it('handles an empty or malformed API key header safely', async () => {
+      const emptyRes = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', '');
+
+      expect(emptyRes.status).toBe(200);
+      expect(emptyRes.headers['ratelimit-limit']).toBe(String(ANONYMOUS_LIMIT));
+
+      const malformedRes = await request(app)
+        .get('/api/v1/federation')
+        .query({ q: 'client*localhost' })
+        .set('X-Api-Key', '   ');
+
+      expect(malformedRes.status).toBe(200);
+      expect(malformedRes.headers['ratelimit-limit']).toBe(String(ANONYMOUS_LIMIT));
+      expect(malformedRes.body).not.toHaveProperty('error');
+    });
+  });
 });
