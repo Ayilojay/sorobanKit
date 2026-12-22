@@ -675,6 +675,174 @@
         }
       }
     },
+    "/api/webhooks/events": {
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Ingest a provider webhook event",
+        "description": "Ingests a webhook event delivered by a payment provider. Ingestion is idempotent by provider event ID: the provider event ID is taken from the `providerEventId` body field, or from the `X-Webhook-Event-Id` header when the body field is absent. Re-delivering an event with an already-ingested provider event ID does not create a second event or re-trigger processing; the server responds `200 OK` with the original ingestion record and sets `X-Idempotent-Replay: true`. A first-time ingestion responds `202 Accepted`. Reusing a provider event ID with a different payload digest is rejected with `409 Conflict`. The request signature is verified before any state is read or written; signature material is never echoed in responses or diagnostics. The server honors an incoming W3C `traceparent`/`tracestate` header pair and propagates the resulting trace context to downstream processing; the response carries the `traceparent` header for the accepted event.",
+        "operationId": "ingestWebhookEvent",
+        "parameters": [
+          {
+            "name": "X-Webhook-Event-Id",
+            "in": "header",
+            "required": false,
+            "description": "Provider-assigned event identifier. Used as the idempotency key when the request body does not carry `providerEventId`. When both are present they must match, otherwise the request is rejected with `400 INVALID_INPUT`.",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 255 }
+          },
+          { "$ref": "#/components/parameters/TraceParentParam" },
+          { "$ref": "#/components/parameters/TraceStateParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookEventInput" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Event accepted for processing",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" },
+              "traceparent": { "$ref": "#/components/headers/TraceParentHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookEventIngestion" }
+              }
+            }
+          },
+          "200": {
+            "description": "Duplicate delivery of an already-ingested provider event; the original ingestion record is returned and no new processing is triggered",
+            "headers": {
+              "X-Idempotent-Replay": { "$ref": "#/components/headers/IdempotentReplayHeader" },
+              "traceparent": { "$ref": "#/components/headers/TraceParentHeader" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookEventIngestion" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "500": { "$ref": "#/components/responses/ApiErrorResponse" },
+          "503": { "$ref": "#/components/responses/ApiErrorResponse" }
+        }
+      }
+    },
+    "/api/webhooks/destinations": {
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "List webhook destinations",
+        "description": "Lists the webhook destinations owned by the authenticated caller. Requires the `webhooks:read` permission.",
+        "operationId": "listWebhookDestinations",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:read",
+        "responses": {
+          "200": {
+            "description": "Webhook destinations owned by the caller",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestinationList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "post": {
+        "tags": ["Webhooks"],
+        "summary": "Create a webhook destination",
+        "description": "Creates a webhook destination owned by the authenticated caller. `maxConcurrency` bounds the number of in-flight deliveries to this destination; when the limit is reached, further deliveries for the destination wait in the queue rather than being dropped. When omitted, the server default (`WEBHOOK_DEFAULT_MAX_CONCURRENCY`) applies. Requires the `webhooks:configure` permission.",
+        "operationId": "createWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookDestinationInput" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Webhook destination created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/api/webhooks/destinations/{id}": {
+      "parameters": [
+        { "$ref": "#/components/parameters/WebhookDestinationIdParam" }
+      ],
+      "get": {
+        "tags": ["Webhooks"],
+        "summary": "Get a webhook destination",
+        "description": "Returns a webhook destination. Only the destination owner may read it; other authenticated callers receive `403 Forbidden`. Requires the `webhooks:read` permission.",
+        "operationId": "getWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:read",
+        "responses": {
+          "200": {
+            "description": "Webhook destination details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["Webhooks"],
+        "summary": "Update a webhook destination",
+        "description": "Updates a webhook destination, including its per-destination delivery concurrency limit (`maxConcurrency`). Lowering the limit takes effect for new deliveries; deliveries already in flight are allowed to finish. Only the destination owner may update it. Requires the `webhooks:configure` permission.",
+        "operationId": "updateWebhookDestination",
+        "security": [{ "bearerAuth": [] }],
+        "x-required-permission": "webhooks:configure",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/WebhookDestinationInput" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook destination updated",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/WebhookDestination" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
     "/api/admin/stats/refresh": {
 =======
       "post": {
@@ -932,6 +1100,14 @@
       "VaryHeader": {
         "description": "Response varies on these request headers",
         "schema": { "type": "string", "example": "Accept, Accept-Encoding" }
+      },
+      "IdempotentReplayHeader": {
+        "description": "Set to `true` when the response replays the outcome of a previously processed request (for example a duplicate webhook delivery or a replayed idempotency key).",
+        "schema": { "type": "boolean" }
+      },
+      "TraceParentHeader": {
+        "description": "W3C Trace Context `traceparent` header for the trace that handled the request. Safe to log and forward; contains no credentials or payload data.",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
       }
     },
     "parameters": {
@@ -987,6 +1163,27 @@
         "required": false,
         "description": "Client-generated idempotency key scoped to the authenticated principal and operation. Reusing the key for retries of the same logical operation returns the original outcome and sets `X-Idempotent-Replay: true`. Generate a fresh key per logical operation; keys expire.",
         "schema": { "type": "string", "minLength": 8, "maxLength": 255 }
+      },
+      "TraceParentParam": {
+        "name": "traceparent",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context `traceparent` header (`version-traceId-parentId-flags`). When present and well-formed, the server continues the incoming trace; malformed values are ignored and a new trace is started rather than failing the request.",
+        "schema": { "type": "string", "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
+      },
+      "TraceStateParam": {
+        "name": "tracestate",
+        "in": "header",
+        "required": false,
+        "description": "W3C Trace Context `tracestate` header carrying vendor-specific trace state. Propagated unchanged when the incoming `traceparent` is accepted.",
+        "schema": { "type": "string", "maxLength": 512 }
+      },
+      "WebhookDestinationIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Webhook destination identifier",
+        "schema": { "type": "string" }
       }
     },
     "responses": {
@@ -1604,6 +1801,87 @@
           "wasmHash": { "type": "string" },
           "status": { "type": "string", "enum": ["accepted", "in_progress", "succeeded", "failed"] },
           "auditId": { "type": "string", "description": "Audit record correlating actor, action, payload hash, and challenge id" }
+        }
+      },
+      "WebhookEventInput": {
+        "type": "object",
+        "required": ["type", "data"],
+        "properties": {
+          "providerEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Provider-assigned event identifier used as the idempotency key for ingestion. When omitted, the `X-Webhook-Event-Id` header is used; when both are present they must match."
+          },
+          "type": {
+            "type": "string",
+            "description": "Provider event type (e.g. `payment.succeeded`)"
+          },
+          "data": {
+            "type": "object",
+            "description": "Provider event payload. Never echoed back in error responses or diagnostics.",
+            "additionalProperties": true
+          }
+        }
+      },
+      "WebhookEventIngestion": {
+        "type": "object",
+        "required": ["providerEventId", "status", "receivedAt"],
+        "properties": {
+          "providerEventId": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["accepted", "duplicate"],
+            "description": "`accepted` for a first-time ingestion, `duplicate` when the provider event ID was already ingested"
+          },
+          "receivedAt": { "type": "string", "format": "date-time" },
+          "traceId": {
+            "type": "string",
+            "description": "W3C trace id of the trace that handled the ingestion; safe to display and log"
+          }
+        }
+      },
+      "WebhookDestinationInput": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "HTTPS endpoint that receives webhook deliveries"
+          },
+          "description": { "type": "string", "maxLength": 500 },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Maximum number of concurrent in-flight deliveries to this destination. Deliveries beyond the limit wait in the queue. Omit to use the server default (`WEBHOOK_DEFAULT_MAX_CONCURRENCY`)."
+          }
+        }
+      },
+      "WebhookDestination": {
+        "type": "object",
+        "required": ["id", "url", "maxConcurrency", "createdAt"],
+        "properties": {
+          "id": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "description": { "type": "string" },
+          "maxConcurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Effective per-destination delivery concurrency limit"
+          },
+          "ownerId": { "type": "string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "WebhookDestinationList": {
+        "type": "object",
+        "required": ["data"],
+        "properties": {
+          "data": { "type": "array", "items": { "$ref": "#/components/schemas/WebhookDestination" } }
         }
       }
     }

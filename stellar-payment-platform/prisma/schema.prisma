@@ -341,11 +341,30 @@ model StreamCursor {
 // promotion. The worker polls by status on every cycle (pending → delivered /
 // failed / dead_letter), so @@index([status]) prevents a full table scan
 // that would grow linearly with event volume.
+//
+// #634 — Idempotent ingestion by provider event ID. `providerEventId` is the
+// stable identifier assigned by the upstream provider (e.g. the Horizon
+// operation/transaction id or the payment provider's event id) and
+// `providerSource` names the provider that issued it (e.g. "horizon",
+// "stripe"). Together with `merchantId` they form the dedupe key: a repeated
+// delivery of the same provider event for the same merchant resolves to the
+// existing row instead of inserting a duplicate.
+//
+// Both columns are nullable so pre-existing rows (and events ingested without
+// a provider id) remain valid; Postgres treats NULLs as distinct, so the
+// unique constraint only applies to rows that actually carry a provider id.
+// The migration adds the columns first, leaves existing rows NULL, and then
+// creates the unique index, so it is safe to apply on a populated table.
 model WebhookEvent {
   id              String    @id @default(uuid())
   eventType       String    @map("event_type")
   payload         String    // JSON-serialised event payload
   merchantId      String?   @map("merchant_id")
+  // #634 — Provider-assigned event identifier used for ingestion dedupe.
+  providerEventId String?   @map("provider_event_id")
+  // #634 — Provider that issued `providerEventId`; scopes the dedupe key so
+  // ids from different providers cannot collide.
+  providerSource  String?   @map("provider_source")
   // Lifecycle: pending → delivered | failed → dead_letter
   status          String    @default("pending")
   attemptCount    Int       @default(0) @map("attempt_count")
@@ -359,6 +378,11 @@ model WebhookEvent {
   // The worker's polling query is always WHERE status = <value>, so a single
   // index on status keeps those scans efficient regardless of table size.
   @@index([status])
+  // #634 — Dedupe key for idempotent ingestion: one row per provider event
+  // per merchant. NULL provider ids are exempt (Postgres NULLs are distinct).
+  @@unique([merchantId, providerSource, providerEventId])
+  // Lookup path for "has this provider event already been ingested?".
+  @@index([providerSource, providerEventId])
   @@map("webhook_events")
 }
 
