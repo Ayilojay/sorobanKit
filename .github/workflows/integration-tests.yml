@@ -98,7 +98,36 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Derive isolated integration-test schema name
+        id: schema
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          JOB_NAME: integration-tests
+        run: |
+          set -euo pipefail
+
+          # Build a unique, safe schema name per workflow run/attempt.
+          # Only lowercase alphanumerics and underscores are permitted so the
+          # value is safe to interpolate into SQL identifiers and env vars.
+          raw="it_${RUN_ID}_${RUN_ATTEMPT}_${JOB_NAME}"
+          schema="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_' '_' | cut -c1-63)"
+
+          if [ -z "$schema" ]; then
+            echo "Failed to derive integration-test schema name: empty value" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$schema" | grep -Eq '^[a-z][a-z0-9_]{0,62}$'; then
+            echo "Failed to derive integration-test schema name: invalid value '$schema'" >&2
+            exit 1
+          fi
+
+          echo "schema=$schema" >> "$GITHUB_OUTPUT"
+          echo "Using isolated integration-test schema: $schema"
+
       - name: Start local Stellar network
+        env:
+          INTEGRATION_DB_SCHEMA: ${{ steps.schema.outputs.schema }}
         run: docker compose --profile integration up -d
 
       - name: Wait for Stellar network to be ready
@@ -117,7 +146,17 @@ jobs:
           exit 1
 
       - name: Run integration tests
+        env:
+          INTEGRATION_DB_SCHEMA: ${{ steps.schema.outputs.schema }}
         run: |
+          if [ -z "${INTEGRATION_DB_SCHEMA:-}" ]; then
+            echo "INTEGRATION_DB_SCHEMA is not set; refusing to run integration tests" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$INTEGRATION_DB_SCHEMA" | grep -Eq '^[a-z][a-z0-9_]{0,62}$'; then
+            echo "INTEGRATION_DB_SCHEMA is invalid; refusing to run integration tests" >&2
+            exit 1
+          fi
           chmod +x tests/integration/run.sh
           tests/integration/run.sh
 

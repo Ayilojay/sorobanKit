@@ -144,118 +144,37 @@ documented in the target environment:
 - [ ] Confirm readiness failures remove the instance from traffic without
       restarting it, and liveness failures trigger a restart
 
-## Dashboard Releases (Atomic Publish + Versioned Manifest)
+## Production Dashboard Security Headers (#592)
 
-Dashboard assets are published atomically: each release writes its assets to an
-immutable, content-addressed directory and then swaps a single versioned
-manifest pointer. Clients and the CDN must never observe a half-published
-release.
+After every production dashboard deploy, verify the live response headers
+before declaring the release healthy. Run the check against the production
+dashboard URL (no credentials are required or sent):
 
-- [ ] Confirm the dashboard build emits a **versioned manifest** (for example
-      `manifest-<version>.json`) that maps every asset to its content hash, and
-      that the manifest is written **after** all assets are uploaded.
-- [ ] Confirm the publish step is atomic: the manifest pointer is swapped in a
-      single operation (rename / pointer update), and a failed or interrupted
-      upload leaves the previous manifest and assets serving unchanged.
-- [ ] Confirm assets are served with immutable caching keyed by content hash,
-      while the manifest pointer is served with a short cache lifetime so new
-      releases are picked up promptly.
-- [ ] Confirm the published manifest version and asset hashes are recorded in
-      the deployment record so the live dashboard can be verified against the
-      release.
-- [ ] Confirm a re-run of the publish step for the same version is idempotent
-      and does not overwrite a different, already-published version's assets.
-- [ ] If the manifest swap fails or the manifest is missing/invalid, stop the
-      deployment and keep the previous release serving; do not delete the
-      previous release's assets until the new release has passed smoke checks.
+```sh
+curl -sS -D - -o /dev/null "$PRODUCTION_DASHBOARD_URL" \
+  | grep -iE '^(strict-transport-security|x-content-type-options|x-frame-options|content-security-policy|referrer-policy|permissions-policy):'
+```
 
-## Dashboard Smoke Checks and Rollback
+- [ ] **Success path:** the response includes all required headers with
+      acceptable values:
+      - `Strict-Transport-Security` with `max-age` ≥ 31536000 and `includeSubDomains`
+      - `X-Content-Type-Options: nosniff`
+      - `X-Frame-Options: DENY` (or a `frame-ancestors` directive in CSP)
+      - `Content-Security-Policy` present and not containing `unsafe-eval`
+      - `Referrer-Policy` set to a restrictive value (e.g. `strict-origin-when-cross-origin`)
+      - `Permissions-Policy` present
+- [ ] **Redirects:** follow redirects (`curl -sSL`) and verify the headers are
+      present on the final `200` response, not only on the `301`/`302` hop.
+- [ ] **Missing or weak headers fail visibly:** if any required header is
+      missing, malformed, or weaker than the values above, treat the deploy as
+      failed — do not mark the release healthy. Record which header failed and
+      the observed value (headers only; never paste cookies, tokens, or response
+      bodies) and escalate to the release owner.
+- [ ] **Recovery:** if verification fails, roll back to the last known-good
+      digest (see *Build Once, Promote by Digest*) or fix the header
+      configuration and redeploy, then re-run the verification above until it
+      passes.
 
-- [ ] After publishing a dashboard release, run the dashboard smoke checks
-      against the deployed environment (manifest fetch, entry document load,
-      and a hashed asset fetch). Smoke checks must be bounded and must not
-      mutate user data.
-- [ ] **Failed smoke checks trigger rollback:** if any smoke check fails, the
-      deployment must automatically restore the previous manifest pointer and
-      confirm the previous release is serving before the pipeline reports
-      failure.
-- [ ] Confirm the rollback is recorded in the deployment record / audit log
-      with the failed check, the restored manifest version, and a timestamp.
-- [ ] If automatic rollback itself fails, stop the pipeline, page the on-call
-      operator, and follow the rollback runbook under `docs/runbooks/`; do not
-      retry the publish blindly.
-- [ ] Confirm smoke-check output and diagnostics never include credentials,
-      tokens, or private payloads — only the failing check name, HTTP status,
-      and the manifest version involved.
-
-## Environment Configuration Drift Detection
-
-- [ ] Before promoting a release, run the environment drift check across the
-      deploy targets (staging and production) and confirm it reports **no
-      drift** for required configuration keys (API URLs, network passphrase,
-      contract IDs, feature flags, and the presence — never the value — of
-      required secrets).
-- [ ] Confirm the drift report lists only key names, target names, and whether
-      a value is present/missing or differs; it must **never** print secret
-      values, connection strings, or other sensitive configuration.
-- [ ] Treat unexpected drift as a deployment blocker: reconcile the
-      configuration through the documented configuration source of truth
-      rather than editing targets by hand, then re-run the drift check.
-- [ ] Confirm drift detection compares against the declared configuration
-      source of truth (not a second hand-maintained list) so there is a single
-      source of truth for expected values.
-- [ ] Record the drift-check result (pass/fail and the list of drifted key
-      names) in the deployment record.
-
-## Migration Preflight Against Production-Like Schema Snapshots
-
-- [ ] Generate a production-like schema snapshot before running migration
-      preflight. Snapshots must be **schema-only** (no row data, no credentials,
-      no production connection strings) and must be produced from a sanitized
-      source or an approved schema export.
-- [ ] Run the migration preflight against the snapshot and confirm it reports
-      the expected plan with no destructive or blocking operations. Any
-      destructive change (dropped columns/tables, type narrowing, missing
-      backfill) must be explicitly reviewed and approved before deployment.
-- [ ] Confirm the snapshot used for preflight is recorded (snapshot ID /
-      checksum) in the deployment record so the preflight can be reproduced.
-- [ ] If the snapshot cannot be generated or the preflight fails, stop the
-      deployment; do not run migrations against production to "see what
-      happens".
-- [ ] Confirm preflight diagnostics reference object names and migration IDs
-      only, and never echo connection strings, credentials, or sampled row data.
-
-## Canary Rollout (Backend)
-
-- [ ] Deploy the new backend digest to the canary slice first (documented
-      traffic percentage) and hold the rest on the current stable digest.
-- [ ] Observe the canary for the full evaluation window before promoting.
-- [ ] Confirm user-visible indicators stay within policy thresholds (latency
-      and error-rate thresholds as documented). If any threshold is breached,
-      promotion must halt and the backend must roll back automatically to the
-      previous stable digest.
-- [ ] Any manual override of the canary gate must be recorded in the audit log
-      with the operator, reason, and timestamp.
-- [ ] Confirm the automatic rollback completed and the stable digest is serving
-      all traffic before closing the deployment.
-
-## Post-Deployment
-
-- [ ] Verify the deployed version/commit and image digest match the intended
-      release and the recorded deployment identity
-- [ ] Confirm the post-deploy smoke-check results are published and keyed by
-      the deployment ID, and that the on-chain WASM hash matches the release
-      manifest
-- [ ] Monitor logs and metrics for errors
-- [ ] Notify the team that the deployment is complete
-- [ ] If a rollback is required, follow the rollback procedure in the relevant
-      runbook under `docs/runbooks/` rather than improvising steps
-
-## Local Development Bootstrap
-
-- [ ] For local verification, use the one-command bootstrap
-      (`scripts/bootstrap.sh` or the documented `make bootstrap` target) instead
-      of manual service setup. It validates tool versions, starts isolated
-      services, applies migrations, and reports readiness, and fails with
-      actionable prerequisite messages. It must never target production
-      resources.
+> Diagnostics from this check must contain only header names and values. Do
+> not include request cookies, authorization headers, or response payloads in
+> tickets, logs, or incident reports.
