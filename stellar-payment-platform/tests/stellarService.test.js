@@ -66,6 +66,8 @@ const {
   getConfirmationLagSnapshot,
   resetConfirmationLagMetrics,
   CONFIRMATION_LAG_OBJECTIVE_MS,
+  getInFlightAccountLookupsSnapshot,
+  MAX_IN_FLIGHT_ACCOUNT_LOOKUPS,
 } = require('../src/services/stellarService');
 
 describe('StellarService — Circuit Breaker', () => {
@@ -218,6 +220,58 @@ describe('StellarService — Circuit Breaker', () => {
 
       await expect(fetchTransaction('abc123')).rejects.toThrow('timeout');
     });
+
+    it('annotates the returned transaction with the resolved network identity', async () => {
+      const mockTx = { hash: 'abc123', ledger: 12345, created_at: '2024-01-01T00:00:00Z' };
+      __mockTransactionCall.mockResolvedValue(mockTx);
+
+      const result = await fetchTransaction('abc123', { network: 'testnet' });
+
+      expect(result.network).toBe('testnet');
+      expect(result.ledger).toBe(12345);
+      expect(result.hash).toBe('abc123');
+    });
+
+    it('rejects an invalid network identifier without calling Horizon', async () => {
+      __mockTransactionCall.mockClear();
+
+      await expect(
+        fetchTransaction('abc123', { network: 'not-a-network' })
+      ).rejects.toThrow();
+
+      expect(__mockTransactionCall).not.toHaveBeenCalled();
+    });
+
+    it('rejects an ambiguous network identifier without leaking it in the error', async () => {
+      const ambiguous = 'testnet/mainnet';
+
+      let caught;
+      try {
+        await fetchTransaction('abc123', { network: ambiguous });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeDefined();
+      expect(String(caught.message)).not.toContain(ambiguous);
+      expect(JSON.stringify(caught)).not.toContain(ambiguous);
+    });
+
+    it('rejects a transaction whose ledger sequence is missing or invalid', async () => {
+      __mockTransactionCall.mockResolvedValue({ hash: 'abc123', ledger: 'not-a-number' });
+
+      await expect(
+        fetchTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
+    });
+
+    it('rejects a transaction whose ledger sequence is not a positive integer', async () => {
+      __mockTransactionCall.mockResolvedValue({ hash: 'abc123', ledger: 0 });
+
+      await expect(
+        fetchTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
+    });
   });
 
   describe('fetchPaymentsForTransaction', () => {
@@ -227,6 +281,64 @@ describe('StellarService — Circuit Breaker', () => {
 
       const result = await fetchPaymentsForTransaction('abc123');
       expect(result).toEqual(mockPayments);
+    });
+
+    it('annotates returned payments with the resolved network identity', async () => {
+      const mockPayments = {
+        records: [{ id: 1, ledger: 12345, type: 'payment' }],
+      };
+      __mockCallFn.mockResolvedValue(mockPayments);
+
+      const result = await fetchPaymentsForTransaction('abc123', { network: 'mainnet' });
+
+      expect(result.network).toBe('mainnet');
+      expect(result.records[0].network).toBe('mainnet');
+      expect(result.records[0].ledger).toBe(12345);
+    });
+
+    it('rejects an invalid network identifier without calling Horizon', async () => {
+      __mockCallFn.mockClear();
+
+      await expect(
+        fetchPaymentsForTransaction('abc123', { network: 'bogus' })
+      ).rejects.toThrow();
+
+      expect(__mockCallFn).not.toHaveBeenCalled();
+    });
+
+    it('rejects an ambiguous network identifier without leaking it in the error', async () => {
+      const ambiguous = 'mainnet,testnet';
+
+      let caught;
+      try {
+        await fetchPaymentsForTransaction('abc123', { network: ambiguous });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeDefined();
+      expect(String(caught.message)).not.toContain(ambiguous);
+      expect(JSON.stringify(caught)).not.toContain(ambiguous);
+    });
+
+    it('rejects payments with a missing or invalid ledger sequence', async () => {
+      __mockCallFn.mockResolvedValue({
+        records: [{ id: 1, ledger: undefined, type: 'payment' }],
+      });
+
+      await expect(
+        fetchPaymentsForTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
+    });
+
+    it('rejects payments with a non-integer ledger sequence', async () => {
+      __mockCallFn.mockResolvedValue({
+        records: [{ id: 1, ledger: 12.5, type: 'payment' }],
+      });
+
+      await expect(
+        fetchPaymentsForTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
     });
   });
 
@@ -691,5 +803,174 @@ describe('StellarService — fault injection (Horizon outages)', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(__mockServer.loadAccount).toHaveBeenCalled();
     });
+  });
+});
+
+describe('StellarService — in-flight account lookup coalescing (#628)', () => {
+  const ACCOUNT_A = 'GACCOUNTCOALESCEA';
+  const ACCOUNT_B = 'GACCOUNTCOALESCEB';
+
+  const makeAccount = (id) => ({
+    id,
+    signers: [],
+    thresholds: {},
+    sequence: '1',
+    balances: [],
+  });
+
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    __mockServer.loadAccount.mockReset();
+  });
+
+  it('performs a single upstream lookup for a single caller', async () => {
+    const account = makeAccount(ACCOUNT_A);
+    __mockServer.loadAccount.mockResolvedValue(account);
+
+    const result = await loadAccount(ACCOUNT_A);
+
+    expect(result).toEqual(account);
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(1);
+    expect(__mockServer.loadAccount).toHaveBeenCalledWith(ACCOUNT_A);
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+  });
+
+  it('coalesces N concurrent identical lookups into one upstream call', async () => {
+    const account = makeAccount(ACCOUNT_A);
+    const gate = deferred();
+    __mockServer.loadAccount.mockReturnValue(gate.promise);
+
+    const waiters = Array.from({ length: 10 }, () => loadAccount(ACCOUNT_A));
+
+    // All callers are in flight before the upstream resolves.
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(1);
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(1);
+
+    gate.resolve(account);
+
+    const results = await Promise.all(waiters);
+    for (const result of results) {
+      expect(result).toEqual(account);
+    }
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(1);
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+  });
+
+  it('does not coalesce lookups for different accounts', async () => {
+    const gateA = deferred();
+    const gateB = deferred();
+    __mockServer.loadAccount.mockImplementation((id) =>
+      id === ACCOUNT_A ? gateA.promise : gateB.promise
+    );
+
+    const pendingA = loadAccount(ACCOUNT_A);
+    const pendingB = loadAccount(ACCOUNT_B);
+
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(2);
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(2);
+
+    gateA.resolve(makeAccount(ACCOUNT_A));
+    gateB.resolve(makeAccount(ACCOUNT_B));
+
+    const [resA, resB] = await Promise.all([pendingA, pendingB]);
+    expect(resA.id).toBe(ACCOUNT_A);
+    expect(resB.id).toBe(ACCOUNT_B);
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+  });
+
+  it('propagates a rejection to every coalesced waiter', async () => {
+    const gate = deferred();
+    __mockServer.loadAccount.mockReturnValue(gate.promise);
+
+    const waiters = Array.from({ length: 5 }, () => loadAccount(ACCOUNT_A));
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(1);
+
+    const upstreamError = new Error('Horizon unavailable');
+    gate.reject(upstreamError);
+
+    const settled = await Promise.allSettled(waiters);
+    expect(settled).toHaveLength(5);
+    for (const outcome of settled) {
+      expect(outcome.status).toBe('rejected');
+      expect(outcome.reason).toBe(upstreamError);
+    }
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(1);
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+  });
+
+  it('retries against the network after a failed lookup', async () => {
+    __mockServer.loadAccount
+      .mockRejectedValueOnce(new Error('transient failure'))
+      .mockResolvedValueOnce(makeAccount(ACCOUNT_A));
+
+    await expect(loadAccount(ACCOUNT_A)).rejects.toThrow('transient failure');
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+
+    const result = await loadAccount(ACCOUNT_A);
+    expect(result.id).toBe(ACCOUNT_A);
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(2);
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+  });
+
+  it('cleans up the in-flight entry after a successful lookup', async () => {
+    __mockServer.loadAccount.mockResolvedValue(makeAccount(ACCOUNT_A));
+
+    await loadAccount(ACCOUNT_A);
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+
+    // A subsequent lookup must hit the network again rather than reuse a stale entry.
+    await loadAccount(ACCOUNT_A);
+    expect(__mockServer.loadAccount).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds the number of tracked in-flight lookups', async () => {
+    expect(typeof MAX_IN_FLIGHT_ACCOUNT_LOOKUPS).toBe('number');
+    expect(MAX_IN_FLIGHT_ACCOUNT_LOOKUPS).toBeGreaterThan(0);
+
+    const gates = [];
+    __mockServer.loadAccount.mockImplementation(() => {
+      const gate = deferred();
+      gates.push(gate);
+      return gate.promise;
+    });
+
+    const total = MAX_IN_FLIGHT_ACCOUNT_LOOKUPS + 5;
+    const pending = [];
+    for (let i = 0; i < total; i++) {
+      pending.push(loadAccount(`GACCOUNTBOUND${i}`));
+    }
+
+    const snapshot = getInFlightAccountLookupsSnapshot();
+    expect(snapshot.size).toBeLessThanOrEqual(MAX_IN_FLIGHT_ACCOUNT_LOOKUPS);
+    expect(snapshot.size).toBeGreaterThan(0);
+
+    gates.forEach((gate, i) => gate.resolve(makeAccount(`GACCOUNTBOUND${i}`)));
+    await Promise.all(pending);
+
+    expect(getInFlightAccountLookupsSnapshot().size).toBe(0);
+  });
+
+  it('does not expose account identifiers in the in-flight snapshot', async () => {
+    const gate = deferred();
+    __mockServer.loadAccount.mockReturnValue(gate.promise);
+
+    const pending = loadAccount(ACCOUNT_A);
+    const snapshot = getInFlightAccountLookupsSnapshot();
+
+    expect(JSON.stringify(snapshot)).not.toContain(ACCOUNT_A);
+    expect(Object.keys(snapshot).sort()).toEqual(['max', 'size']);
+
+    gate.resolve(makeAccount(ACCOUNT_A));
+    await pending;
   });
 });

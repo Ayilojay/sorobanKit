@@ -192,89 +192,10 @@ issuer:
 
 ```sh
 cosign verify ghcr.io/stellar-tags/backend@sha256:<digest> \
-  --certificate-identity-regexp '^https://github.com/Stellar-Tags/Stellar-Tags/.github/workflows/release.yml@refs/heads/main$' \
+  --certificate-identity-regexp '^https://github.com/Stellar-Tags/Stellar-Tags/.github/workflows/release\.yml@refs/tags/.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-A successful verification prints the signature payload and the certificate
-identity. If verification fails, or the reported identity/issuer does not match
-the values above, treat the image as untrusted and do not deploy it.
-
-### Deploy-time enforcement
-
-Deployments pull images by digest and verify the signature before rollout. A
-missing, invalid, or identity-mismatched signature fails the deployment closed;
-there is no override that deploys an unverified image.
-
-### Recovery when signing is unavailable
-
-If Sigstore or the OIDC identity provider is unavailable during a release, the
-pipeline **does not publish unsigned images as if they were signed**. Instead:
-
-1. The release is halted and the affected images are not promoted to
-   production tags.
-2. Operators may continue running the last previously verified digest; no new
-   digest is deployed without a valid signature.
-3. Once signing is restored, the release is re-run from the same source commit
-   so the published digest is signed by the release workflow identity.
-4. If an emergency deploy of an already-built digest is unavoidable, it must be
-   approved through the step-up verification process described below, recorded
-   in the audit log with the digest and approver, and followed by a normal
-   signed release as soon as signing is available.
-
-Under no circumstances should a long-lived signing key be generated as a
-workaround; doing so breaks the keyless trust model and will be treated as a
-security incident.
-
-## Bug Bounties
-
-We do **not** currently operate a paid bug bounty programme. We are grateful for
-responsible disclosures and will publicly credit reporters (with permission),
-but we cannot offer monetary rewards at this time.
-
-## Administrative Security Model
-
-Administrative operations are protected by three layered controls. Reports that
-show a bypass of any of these controls are treated as high severity.
-
-### API-key rotation and revocation
-
-- Replacement API keys are issued with a bounded overlap window. During the
-  overlap, both the predecessor and successor key are valid; after the window
-  closes, the predecessor is rejected immediately.
-- Each key carries predecessor/successor metadata so operators can trace the
-  rotation chain.
-- Raw key material is displayed exactly once at issuance. It is redacted from
-  all subsequent API responses, logs, and audit records.
-- Revocation takes effect immediately and is recorded as an auditable event
-  (who revoked, when, and which key). Revoked keys cannot be reinstated.
-
-### Policy-based administrative roles
-
-- Administrative capability is split into centralized read, operational, and
-  configuration-changing permissions rather than a single broad admin flag.
-- Every administrative route declares the permission it requires, and requests
-  are authorized against that declaration.
-- Sensitive administrative decisions are audited with the acting identity, the
-  permission exercised, the target, and the outcome.
-
-### Step-up verification for high-impact actions
-
-- Contract upgrades, treasury changes, and bulk exports require a short-lived,
-  single-use second confirmation bound to both the action and a hash of the
-  request payload.
-- Step-up confirmations expire quickly, cannot be replayed, and fail closed if
-  the payload hash does not match the action being performed.
-- Audit evidence for step-up decisions (challenge issuance, success, expiry, and
-  failure) is retained so that sensitive actions can be reconstructed after the
-  fact.
-
-### Reporting notes for these controls
-
-When reporting an issue in this area, please include the affected route or
-operation, the role or key involved, and any step-up challenge identifiers or
-timestamps you observed. Do not include raw API key material or other live
-secrets in your report; redacted identifiers are sufficient.
 
 ## Scope
 
@@ -314,3 +235,53 @@ conditions required is sufficient. We will coordinate any proof-of-concept
 details privately through the advisory.
 
 Thank you for helping keep Stellar Tags and its users safe.
+A successful verification prints the signature payload and exits `0`. Any
+non-zero exit, or a payload whose identity/issuer does not match the values
+above, means the image must not be trusted.
+
+### Environment-specific behavior and assumptions
+
+Provenance and signature verification depend on the environment you verify
+from. Keep the following in mind:
+
+- **Network access.** `gh attestation verify` and `cosign verify` contact
+  GitHub's attestation API and the Sigstore transparency log / Fulcio / Rekor
+  endpoints. Verification cannot succeed in an air-gapped environment without a
+  local mirror or cached trust root; treat an unreachable verifier as a failed
+  verification, never as a pass.
+- **Registry authentication.** Verifying a container image by digest requires
+  read access to the registry (`ghcr.io`). Anonymous pulls work for public
+  images; private images require an authenticated `docker login` or `cosign`
+  credential before verification.
+- **Tooling versions.** Use a recent `gh` CLI (with the `attestation` command
+  group) and `cosign` v2 or later. Older tooling may not understand the
+  attestation or keyless verification flags and will fail closed.
+- **Digest vs. tag.** Always verify by immutable digest. Tags are mutable and
+  can be re-pointed; a signature or attestation that verifies for a tag today
+  may not describe the bytes you pull tomorrow.
+- **Clock and trust root.** Keyless verification validates the short-lived
+  certificate against the current time and Sigstore's trust root. A host with a
+  skewed clock or a stale trust root can produce false failures; fix the
+  environment and re-verify rather than bypassing the check.
+- **Fork and mirror builds.** Attestations and signatures are bound to the
+  `Stellar-Tags/Stellar-Tags` repository and release workflow identity. Artifacts
+  built from forks or mirrors will not verify against these identities and must
+  not be treated as official releases.
+
+### Failure and recovery behavior
+
+Verification is designed to **fail closed**. If any step fails — a digest
+mismatch, an unexpected signer identity or issuer, an unreachable verifier, or a
+missing attestation — stop and treat the artifact as untrusted. Do not deploy
+it. Re-download the artifact from the official release, confirm you are using
+an immutable digest, and re-run verification. If verification still fails,
+report the artifact to us privately using the process above rather than working
+around the check.
+
+## Reporting Provenance or Signature Issues
+
+If you find an artifact whose provenance attestation or image signature does
+not verify, or you suspect a release artifact has been tampered with, please
+report it privately using the vulnerability reporting process above. Include
+the artifact name, digest, release tag, and the exact verification command and
+output (redacting any credentials) so we can investigate.

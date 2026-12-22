@@ -1,5 +1,6 @@
 const cron = require('node-cron');
 const { logger } = require('./logger');
+const { purgeExpiredIdempotencyRecords } = require('./idempotency-retention');
 
 /**
  * Number of days after which a registration is considered stale.
@@ -70,6 +71,9 @@ async function runCleanup(prisma) {
     where: { movedAt: { lt: dlqCutoff } },
   });
 
+  // 3. Purge expired idempotency records in bounded batches.
+  const idempotencyPurged = await purgeExpiredIdempotencyRecords(prisma);
+
   const pruned = pruneResult.count;
   const flagged = flagResult.count;
   const dlqPruned = dlqPruneResult.count;
@@ -77,8 +81,9 @@ async function runCleanup(prisma) {
   logger.info('Purge completed', { table: 'User', operation: 'deleteMany', count: pruned });
   logger.info('Purge completed', { table: 'User', operation: 'updateMany', count: flagged });
   logger.info('[cleanup-cron] Pruned old webhook DLQ entries', { count: dlqPruned });
+  logger.info('[cleanup-cron] Purged expired idempotency records', { count: idempotencyPurged });
 
-  return { pruned, flagged, dlqPruned };
+  return { pruned, flagged, dlqPruned, idempotencyPurged };
 }
 
 /**
@@ -120,9 +125,15 @@ function scheduleCleanupJob(prisma) {
     logger.info('[cleanup-cron] Starting stale-account sweep…');
     const run = (async () => {
       try {
-        const { pruned, flagged, dlqPruned } = await runCleanup(prisma);
-        const total = pruned + flagged + dlqPruned;
-        logger.info('[cleanup-cron] Sweep complete', { pruned, flagged, dlqPruned, total });
+        const { pruned, flagged, dlqPruned, idempotencyPurged } = await runCleanup(prisma);
+        const total = pruned + flagged + dlqPruned + idempotencyPurged;
+        logger.info('[cleanup-cron] Sweep complete', {
+          pruned,
+          flagged,
+          dlqPruned,
+          idempotencyPurged,
+          total,
+        });
       } catch (err) {
         logger.error('[cleanup-cron] Sweep failed:', err.message);
       }

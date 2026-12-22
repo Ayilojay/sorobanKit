@@ -14,14 +14,47 @@ const {
   refreshOldestUnreconciledIntentAge,
 } = require('../../services/ledgerLagMetrics');
 
+// ── Shared 202 Accepted helper ──────────────────────────────────────────────
+// Standardizes responses for routes that enqueue asynchronous payment work.
+// Emits a stable JSON body `{ ok: true, data: { id, status } }` plus a
+// `Location` header pointing at the payment intent resource so clients can
+// poll or subscribe for the eventual outcome. Synchronous 200/201 paths are
+// intentionally left untouched.
+const sendAccepted = (res, { id, status = 'queued', location } = {}) => {
+  const resourceLocation = location || `/v1/payments/intents/${encodeURIComponent(id)}`;
+  res.setHeader('Location', resourceLocation);
+  return res.status(202).json({
+    ok: true,
+    data: { id, status },
+  });
+};
+
 module.exports = (redisClient) => {
+  module.exports.sendAccepted = sendAccepted;
+=======
   const router = express.Router();
   
   // ── Idempotency protection for payment intent creation (POST /payments/bulk).
   // Duplicate submissions within 24h (including from other browser tabs) return
   // the originally created intents. Registered once so the Idempotency-Key
-  // header is honored exactly once per request. ──
-  router.use(idempotencyMiddleware(redisClient));
+  // header is honored exactly once per request.
+  //
+  // Contract (see docs/idempotency-and-safe-retries.md):
+  //   - Only POST /payments/bulk is idempotency-protected. Other routes on this
+  //     router (e.g. GET /payments/:id/events, POST /payments/intents/:id/status)
+  //     are not, so the middleware is mounted on the route itself rather than
+  //     with router.use().
+  //   - A missing Idempotency-Key header is allowed; the request proceeds
+  //     without replay protection.
+  //   - A malformed key is rejected with 400 INVALID_IDEMPOTENCY_KEY before the
+  //     handler runs.
+  //   - A replay with the same key and identical payload returns the stored
+  //     response (201) with `Idempotent-Replayed: true`.
+  //   - A replay with the same key and a different payload returns
+  //     409 IDEMPOTENCY_KEY_CONFLICT.
+  //   - A failed request (5xx) does not poison the key; the client may retry.
+  // ──
+  const bulkIdempotency = idempotencyMiddleware(redisClient);
 
   // POST /payments/bulk
 
@@ -36,7 +69,7 @@ module.exports = (redisClient) => {
  *       200:
  *         description: Success
  */
-  router.post('/payments/bulk', requireJson, validateSchema({ body: bulkPaymentSchema }), asyncHandler(async (req, res, next) => {
+  router.post('/payments/bulk', bulkIdempotency, requireJson, validateSchema({ body: bulkPaymentSchema }), asyncHandler(async (req, res, next) => {
     const intents = req.body;
 
   // Additional per-item validation that requires runtime logic
@@ -132,11 +165,12 @@ module.exports = (redisClient) => {
         return created;
       });
 
-      return res.status(201).json({
-        ok: true,
-        batch_id: batchId,
-        count: result.length,
-        data: result.map((c) => ({ id: c.id, item_id: c.itemId, external_id: c.externalId })),
+      // Bulk creation enqueues asynchronous payment work; respond with 202 and
+      // a Location header pointing at the batch resource.
+      return sendAccepted(res, {
+        id: batchId,
+        status: 'queued',
+        location: `/v1/payments/batches/${encodeURIComponent(batchId)}`,
       });
     } catch (error) {
       logger.error('Bulk payment registration failed:', error);
@@ -210,7 +244,16 @@ module.exports = (redisClient) => {
       await refreshOldestUnreconciledIntentAge(prisma, network);
     }
 
-    return res.status(201).json({ ok: true, count: created.length, data: created.map((c) => ({ id: c.id, external_id: c.externalId })) });
+    // Async submission path: enqueue work and return 202 with a Location
+    // header pointing at the first created intent resource.
+    const primaryId = created.length > 0 ? created[0].id : undefined;
+    return sendAccepted(res, {
+      id: primaryId,
+      status: 'queued',
+      location: primaryId
+        ? `/v1/payments/intents/${encodeURIComponent(primaryId)}`
+        : '/v1/payments/bulk',
+    });
   } catch (error) {
     logger.error('Bulk payment registration failed:', error);
     const dbErr = new Error('Failed to register payment intents');
@@ -222,6 +265,8 @@ module.exports = (redisClient) => {
   // POST /payments/intents/:id/status
   // Transitions a payment intent and records submission-to-finality latency
   // when the intent reaches a terminal (finality) state.
+  // Not idempotency-protected: transitions are guarded by the state machine,
+  // which rejects invalid or repeated transitions with a 4xx status.
   router.post('/payments/intents/:id/status', requireJson, asyncHandler(async (req, res, next) => {
     const { id } = req.params;
     const { status } = req.body || {};
@@ -249,6 +294,18 @@ module.exports = (redisClient) => {
         await refreshOldestUnreconciledIntentAge(prisma, updated.network || 'unknown');
       }
 
+      // Status transitions that enqueue asynchronous work (e.g. submission)
+      // return 202; terminal/synchronous transitions keep 200.
+      const isAsyncTransition = ['submitted', 'pending', 'queued'].includes(
+        String(updated.status || '').toLowerCase()
+      );
+      if (isAsyncTransition) {
+        return sendAccepted(res, {
+          id: updated.id,
+          status: updated.status,
+          location: `/v1/payments/intents/${encodeURIComponent(updated.id)}`,
+        });
+      }
       return res.status(200).json({ ok: true, data: { id: updated.id, status: updated.status } });
     } catch (error) {
       logger.error('Payment intent status transition failed:', error);
@@ -262,3 +319,4 @@ module.exports = (redisClient) => {
 };
 
 module.exports.paymentEvents = paymentEvents;
+module.exports.idempotencyProtectedRoutes = ['POST /payments/bulk'];

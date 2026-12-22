@@ -45,8 +45,35 @@ import {
   isPaymentCoordinationStale,
   createPaymentOperationId,
 } from '../paymentCoordination';
+import { getStatusToken } from '../statusTokens';
 
 const ACTIVE_NETWORK = networks.testnet.networkPassphrase;
+
+/**
+ * Renders a status message using the centralized color-vision-safe status
+ * tokens. Each status pairs an icon and a text label with color so the state
+ * is never conveyed by color alone. Unrecognized tones fall back to the
+ * `unknown` token.
+ *
+ * @param {{ text: string, tone?: string, testId?: string }} props
+ */
+function StatusMessage({ text, tone, testId }) {
+  const token = getStatusToken(tone);
+  return (
+    <p
+      className={`status-message status-message--${token.name}`}
+      style={{ color: token.color, backgroundColor: token.bgColor }}
+      data-status-tone={token.name}
+      data-testid={testId}
+    >
+      <span className="status-message-icon" aria-hidden="true">
+        {token.icon}
+      </span>
+      <span className="status-message-label">{token.label}</span>
+      <span className="status-message-text">{text}</span>
+    </p>
+  );
+}
 
 /**
  * @typedef {Object} DashboardProps
@@ -118,15 +145,14 @@ function Dashboard({
   const [receiveTag, setReceiveTag] = useState('')
   const [receiveStatus, setReceiveStatus] = useState({
     text: '',
-    color: '#1F2937',
-    bgColor: '#F3F4F6',
+    tone: 'unknown',
   })
   const [status, setStatus] = useState({
     text: "",
-    color: "#1F2937",
-    bgColor: "#F3F4F6",
+    tone: 'unknown',
   });
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
 
   // Centralized focus + live-region announcements. Background refreshes pass
   // `{ background: true }` so they never steal focus from the user.
@@ -223,26 +249,24 @@ function Dashboard({
     setAmount('');
     setDraftRestored(false);
     setDraftExpired(false);
-    displayMessage('Draft cleared.', '#1F2937', '#F3F4F6');
+    displayMessage('Draft cleared.', 'neutral');
     recipientRef.current?.focus();
   }, []);
 
   /**
    * @param {string} text
-   * @param {string} color
-   * @param {string} bgColor
+   * @param {string} tone
    */
-  const displayMessage = (text, color, bgColor) => {
-    setStatus({ text, color, bgColor });
+  const displayMessage = (text, tone) => {
+    setStatus({ text, tone });
   };
 
   /**
    * @param {string} text
-   * @param {string} color
-   * @param {string} bgColor
+   * @param {string} tone
    */
-  const displayReceiveMessage = (text, color, bgColor) => {
-    setReceiveStatus({ text, color, bgColor });
+  const displayReceiveMessage = (text, tone) => {
+    setReceiveStatus({ text, tone });
   };
 
   useEffect(() => {
@@ -258,8 +282,7 @@ function Dashboard({
       setReceiveError('');
       displayReceiveMessage(
         "Loading your receive details...",
-        "#1F2937",
-        "#F3F4F6",
+        "neutral",
       );
 
       try {
@@ -272,8 +295,7 @@ function Dashboard({
           setReceiveTag(data.username);
           displayReceiveMessage(
             "Share your username or wallet address.",
-            "#059669",
-            "#D1FAE5",
+            "success",
           );
           onRegistrationStateChange("existing");
           return;
@@ -284,8 +306,7 @@ function Dashboard({
           setReceiveTag("");
           displayReceiveMessage(
             "No username found. Register to claim one.",
-            "#D97706",
-            "#FEF3C7",
+            "warning",
           );
           // Change "new" to "skipped" to break the infinite redirect loop
           onRegistrationStateChange("skipped"); 
@@ -303,8 +324,7 @@ function Dashboard({
         )
         displayReceiveMessage(
           error instanceof Error ? error.message : 'Unable to load receive details.',
-          '#DC2626',
-          '#FEE2E2',
+          'error',
         )
         onRegistrationStateChange('unknown')
       } finally {
@@ -394,13 +414,12 @@ function Dashboard({
     if (!result.ok) {
       displayMessage(
         result.error || "Wallet connection failed.",
-        "#DC2626",
-        "#FEE2E2",
+        "error",
       );
       return;
     }
 
-    displayMessage("Wallet connected.", "#059669", "#D1FAE5");
+    displayMessage("Wallet connected.", "success");
   };
 
   const handleLookup = () => {
@@ -508,7 +527,7 @@ function Dashboard({
       }
 
       toast.success("Payment submitted.", { id: toastId });
-      displayMessage("Payment submitted successfully.", "#059669", "#D1FAE5");
+      displayMessage("Payment submitted successfully.", "success");
       announce("Payment submitted successfully.", 'polite');
       clearPaymentCoordination();
       coordinationChannelRef.current?.postMessage({
@@ -518,7 +537,7 @@ function Dashboard({
     } catch (error) {
       const message = error instanceof Error ? error.message : "Payment failed.";
       toast.error(message, { id: toastId });
-      displayMessage(message, "#DC2626", "#FEE2E2");
+      displayMessage(message, "error");
       announce(message, 'assertive');
       clearPaymentCoordination();
       coordinationChannelRef.current?.postMessage({
@@ -658,6 +677,41 @@ function Dashboard({
           Enter an amount with up to 7 decimal places.
         </p>
 
+        <div className="advanced-options">
+          <button
+            type="button"
+            className="advanced-options-toggle"
+            aria-expanded={showAdvancedOptions}
+            aria-controls="advanced-payment-options"
+            onClick={() => setShowAdvancedOptions((prev) => !prev)}
+            data-testid="dashboard-advanced-options-toggle"
+          >
+            {showAdvancedOptions ? "Hide" : "Show"} advanced payment options
+          </button>
+          {showAdvancedOptions && (
+            <div
+              id="advanced-payment-options"
+              className="advanced-options-panel"
+              data-testid="dashboard-advanced-options-panel"
+            >
+              <dl className="confirm-details">
+                <dt>Network</dt>
+                <dd>Stellar Testnet</dd>
+                <dt>Asset</dt>
+                <dd>
+                  XLM routed through contract {TOKEN_ADDRESS.slice(0, 6)}…{TOKEN_ADDRESS.slice(-4)}
+                </dd>
+                <dt>Fee</dt>
+                <dd>0.4% of the amount, capped at 30 XLM.</dd>
+              </dl>
+              <p className="field-hint">
+                If a payment fails, no funds are sent. Check History before you
+                try again so you do not pay twice.
+              </p>
+            </div>
+          )}
+        </div>
+
         {draftRestored && (
           <PartialDataNotice
             message="Restored a saved draft for this account and network."
@@ -713,12 +767,11 @@ function Dashboard({
         </Dialog>
 
         {status.text && (
-          <p
-            className="status-message"
-            style={{ color: status.color, backgroundColor: status.bgColor }}
-          >
-            {status.text}
-          </p>
+          <StatusMessage
+            text={status.text}
+            tone={status.tone}
+            testId="dashboard-status-message"
+          />
         )}
       </section>
 
@@ -745,15 +798,11 @@ function Dashboard({
               />
             )}
             {receiveStatus.text && (
-              <p
-                className="status-message"
-                style={{
-                  color: receiveStatus.color,
-                  backgroundColor: receiveStatus.bgColor,
-                }}
-              >
-                {receiveStatus.text}
-              </p>
+              <StatusMessage
+                text={receiveStatus.text}
+                tone={receiveStatus.tone}
+                testId="dashboard-receive-status-message"
+              />
             )}
           </>
         )}

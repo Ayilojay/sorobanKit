@@ -63,15 +63,50 @@ const bulkPaymentRequestSchema = z.object({
   items: bulkPaymentSchema,
 });
 
+/**
+ * Asynchronous acceptance contract (HTTP 202).
+ *
+ * When a payment intent is accepted for asynchronous processing, the API
+ * responds with `202 Accepted` and a body matching `acceptedResponseSchema`.
+ * The `Location` header points at the canonical resource URL for the intent
+ * (see `buildAcceptedLocation`), so clients can poll the intent's status
+ * endpoint instead of re-submitting the request. The body is intentionally
+ * minimal: it carries only the intent identifier and its initial status, and
+ * never echoes request payloads, credentials, or signing material.
+ */
+const ACCEPTED_STATUS = 'accepted';
+const ACCEPTED_HTTP_STATUS = 202;
+const ACCEPTED_LOCATION_PREFIX = '/api/payments/';
+
+const acceptedResponseSchema = z.object({
+  id: z.string({ error: 'id is required' }).trim().min(1),
+  status: z.literal(ACCEPTED_STATUS),
+});
+
+/**
+ * Build the `Location` header value for a 202 accepted payment intent.
+ * The identifier is URL-encoded so callers cannot inject path segments.
+ */
+function buildAcceptedLocation(id) {
+  if (typeof id !== 'string' || id.trim().length === 0) {
+    throw new TypeError('id must be a non-empty string');
+  }
+  return `${ACCEPTED_LOCATION_PREFIX}${encodeURIComponent(id.trim())}`;
+}
+
 module.exports = {
   paymentIntentSchema,
   bulkPaymentItemSchema,
   bulkPaymentSchema,
   bulkPaymentRequestSchema,
+  acceptedResponseSchema,
+  buildAcceptedLocation,
   amountSchema,
   metadataSchema,
-  amountSchema,
   MAX_METADATA_BYTES,
   MAX_AMOUNT_DECIMALS,
   AMOUNT_PATTERN,
+  ACCEPTED_STATUS,
+  ACCEPTED_HTTP_STATUS,
+  ACCEPTED_LOCATION_PREFIX,
 };

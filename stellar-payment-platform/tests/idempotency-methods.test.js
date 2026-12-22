@@ -129,6 +129,68 @@ describe('idempotency middleware — mutating methods', () => {
     expect(calls).toBe(2);
   });
 
+  test('never protects HEAD or OPTIONS requests', async () => {
+    let headCalls = 0;
+    let optionsCalls = 0;
+
+    const app = express();
+    app.use(express.json());
+    app.use(idempotencyMiddleware(null));
+    app.head('/things', (req, res) => {
+      headCalls += 1;
+      res.status(200).end();
+    });
+    app.options('/things', (req, res) => {
+      optionsCalls += 1;
+      res.status(204).end();
+    });
+
+    const headFirst = await request(app).head('/things').set(IDEMPOTENCY_HEADER, 'head-key');
+    const headSecond = await request(app).head('/things').set(IDEMPOTENCY_HEADER, 'head-key');
+    const optionsFirst = await request(app).options('/things').set(IDEMPOTENCY_HEADER, 'opt-key');
+    const optionsSecond = await request(app).options('/things').set(IDEMPOTENCY_HEADER, 'opt-key');
+
+    expect(headFirst.status).toBe(200);
+    expect(headSecond.status).toBe(200);
+    expect(headSecond.headers['x-idempotent-replay']).toBeUndefined();
+    expect(optionsFirst.status).toBe(204);
+    expect(optionsSecond.status).toBe(204);
+    expect(optionsSecond.headers['x-idempotent-replay']).toBeUndefined();
+    expect(headCalls).toBe(2);
+    expect(optionsCalls).toBe(2);
+  });
+
+  test('protects PUT and PATCH requests as mutating methods', async () => {
+    let putCalls = 0;
+    let patchCalls = 0;
+
+    const app = express();
+    app.use(express.json());
+    app.use(idempotencyMiddleware(null));
+    app.put('/things/:id', (req, res) => {
+      putCalls += 1;
+      res.status(200).json({ updated: putCalls });
+    });
+    app.patch('/things/:id', (req, res) => {
+      patchCalls += 1;
+      res.status(200).json({ patched: patchCalls });
+    });
+
+    const putFirst = await request(app).put('/things/1').set(IDEMPOTENCY_HEADER, 'put-key').send({});
+    const putSecond = await request(app).put('/things/1').set(IDEMPOTENCY_HEADER, 'put-key').send({});
+    const patchFirst = await request(app).patch('/things/1').set(IDEMPOTENCY_HEADER, 'patch-key').send({});
+    const patchSecond = await request(app).patch('/things/1').set(IDEMPOTENCY_HEADER, 'patch-key').send({});
+
+    expect(putFirst.status).toBe(200);
+    expect(putSecond.headers['x-idempotent-replay']).toBe('true');
+    expect(putSecond.body).toEqual(putFirst.body);
+    expect(patchFirst.status).toBe(200);
+    expect(patchSecond.headers['x-idempotent-replay']).toBe('true');
+    expect(patchSecond.body).toEqual(patchFirst.body);
+    expect(putCalls).toBe(1);
+    expect(patchCalls).toBe(1);
+  });
+
   test('different keys are treated as distinct requests', async () => {
     let calls = 0;
     const handler = (req, res) => {
@@ -144,7 +206,11 @@ describe('idempotency middleware — mutating methods', () => {
   });
 
   test('rejects overly long idempotency keys', async () => {
-    const handler = (req, res) => res.status(201).json({ ok: true });
+    let calls = 0;
+    const handler = (req, res) => {
+      calls += 1;
+      res.status(201).json({ ok: true });
+    };
     const app = buildApp('post', '/things', handler);
 
     const res = await request(app)
@@ -153,6 +219,26 @@ describe('idempotency middleware — mutating methods', () => {
       .send({});
 
     expect(res.status).toBe(400);
+    // The handler must not run when the key is rejected.
+    expect(calls).toBe(0);
+  });
+
+  test('accepts a key at the maximum allowed length', async () => {
+    let calls = 0;
+    const handler = (req, res) => {
+      calls += 1;
+      res.status(201).json({ created: calls });
+    };
+    const app = buildApp('post', '/things', handler);
+
+    const key = 'k'.repeat(128);
+    const first = await request(app).post('/things').set(IDEMPOTENCY_HEADER, key).send({});
+    const second = await request(app).post('/things').set(IDEMPOTENCY_HEADER, key).send({});
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    expect(second.headers['x-idempotent-replay']).toBe('true');
+    expect(calls).toBe(1);
   });
 });
 
@@ -221,6 +307,57 @@ describe('idempotency store — DB-backed fallback', () => {
     expect(fulfilled.length).toBeGreaterThanOrEqual(1);
     expect(store.records.size).toBe(1);
     expect(store.find('hashed-key-3')).toMatchObject({ fingerprint: 'fp-3' });
+  });
+
+  test('a losing concurrent insert rolls back and leaves the winner intact', async () => {
+    const store = createFakeStore();
+    const winner = {
+      fingerprint: 'fp-winner',
+      status: 201,
+      body: { created: true },
+      expiresAt: Date.now() + 60_000,
+    };
+    store.insert('hashed-key-race', winner);
+
+    await expect(
+      store.transaction(async (tx) => {
+        tx.insert('hashed-key-race', {
+          fingerprint: 'fp-loser',
+          status: 201,
+          body: { created: false },
+          expiresAt: Date.now() + 60_000,
+        });
+      })
+    ).rejects.toThrow(/unique constraint/);
+
+    expect(store.state.rollbacks).toBe(1);
+    expect(store.records.size).toBe(1);
+    expect(store.find('hashed-key-race')).toMatchObject({ fingerprint: 'fp-winner' });
+  });
+
+  test('a failed business command leaves no record for a later retry to replay', async () => {
+    const store = createFakeStore();
+    const record = {
+      fingerprint: 'fp-retry',
+      status: 201,
+      body: { created: true },
+      expiresAt: Date.now() + 60_000,
+    };
+
+    await expect(
+      store.transaction(async (tx) => {
+        tx.insert('hashed-key-retry', record);
+        throw new Error('payment provider timeout');
+      })
+    ).rejects.toThrow('payment provider timeout');
+
+    expect(store.find('hashed-key-retry')).toBeNull();
+
+    // A retry with the same key must be able to succeed and persist the record.
+    const result = await store.transaction(async (tx) => tx.insert('hashed-key-retry', record));
+    expect(result).toMatchObject({ fingerprint: 'fp-retry', status: 201 });
+    expect(store.state.commits).toBe(1);
+    expect(store.state.rollbacks).toBe(1);
   });
 
   test('rejects a second insert for the same hashed key with a unique violation', async () => {

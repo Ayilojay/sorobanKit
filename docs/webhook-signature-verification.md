@@ -4,6 +4,14 @@ Every webhook POST sent by Stellar Tags includes an HMAC-SHA256 signature so
 merchants can confirm the request genuinely came from the platform and has not
 been tampered with in transit.
 
+> **Related documentation**
+> - [Webhook Events and Versioning](./webhook-events-and-versioning.md) — the
+>   canonical reference for event schemas, payload fields, retry and dead-letter
+>   queue (DLQ) behavior, and versioning rules.
+> - This document is the single source of truth for HMAC signature computation
+>   and verification. Event schemas and versioning rules live in the events doc
+>   linked above.
+
 ## Headers
 
 | Header | Description |
@@ -49,6 +57,107 @@ and per-destination concurrency limits. The contract is:
   your logs with Stellar Tags' traces. These headers are informational and are
   not covered by the signature; do not reject deliveries based on them.
 
+### Delivery ordering
+
+Ordering is **per destination and per event stream**, not global:
+
+- Events for the same destination are dispatched in the order they were
+  created. A destination is a single registered webhook URL; two URLs on the
+  same account are independent streams and may observe events in different
+  orders relative to each other.
+- **Ordering is best-effort once a retry occurs.** When an attempt fails and is
+  scheduled for retry, later events for that destination are not blocked behind
+  it. This means a receiver can observe event `B` before a retried event `A`.
+  Ordering is therefore only guaranteed for deliveries that succeed on their
+  first attempt.
+- **Deferred deliveries preserve enqueue order.** When a destination is at its
+  concurrency limit, queued deliveries are attempted in the order they were
+  enqueued, subject to the retry caveat above.
+- **Do not rely on arrival order for correctness.** Use the event's
+  `created_at` (or the provider event ID when ordering is not meaningful) to
+  reconcile state, and treat out-of-order arrival as a normal condition.
+
+### Retry and backoff schedule
+
+Retryable outcomes are network errors, timeouts, `408`, `429`, and any `5xx`
+response. All other `4xx` responses are treated as permanent failures and are
+not retried.
+
+| Attempt | Delay before attempt (default) |
+|---|---|
+| 1 | immediate |
+| 2 | ~30 seconds |
+| 3 | ~2 minutes |
+| 4 | ~10 minutes |
+| 5 | ~1 hour |
+| 6 | ~6 hours (final attempt) |
+
+- Delays are exponential with jitter, so the actual delay for a given attempt
+  varies within a window around the values above.
+- A valid `Retry-After` header on a `429` or `503` response overrides the
+  computed delay for the next attempt, clamped to the platform maximum of
+  1 hour and never shorter than the minimum backoff.
+- The default schedule is 6 attempts over roughly 7 hours. Attempts stop early
+  on any `2xx` response or on a permanent `4xx` failure.
+- A delivery that exhausts all attempts is marked **failed** and moved to the
+  dead-letter queue (see below).
+
+### Dead-letter queue (DLQ) and recovery
+
+Deliveries that exhaust their retry budget, or that fail permanently, are
+recorded in the destination's dead-letter queue rather than discarded.
+
+- **Inspection.** Failed deliveries appear in the delivery log with the last
+  response status, the last error (for example `connection refused` or
+  `timeout after 10s`), the attempt count, and the provider event ID. Error
+  details never include your webhook secret or the full signed string.
+- **Replay.** An operator can replay a dead-lettered delivery from the delivery
+  log. Replay re-enqueues the original payload with a **fresh**
+  `X-Webhook-Timestamp` and a newly computed signature, so the receiver's
+  replay-attack guard accepts it. The provider event ID is unchanged, so
+  receivers that deduplicate on it will not reprocess an event they already
+  accepted.
+- **Retention.** Dead-lettered deliveries are retained for 30 days by default;
+  after that they are purged. Replay after the retention window is not
+  possible and the event must be reconciled from the API.
+- **Recovery after an outage.** If your endpoint is down for longer than the
+  retry window, expect a burst of replayed deliveries once it recovers. Because
+  replays are not ordered relative to each other, receivers must be idempotent
+  and order-tolerant (see above).
+
+### Duplicate delivery and consumer idempotency
+
+Duplicates are expected and are not an error condition:
+
+- A duplicate occurs whenever a previous attempt did not receive a `2xx`
+  acknowledgement — for example a timeout after your endpoint already processed
+  the event, or a `2xx` that was lost in transit.
+- Deduplicate on the provider event ID (`X-Webhook-Event-Id`, also the payload
+  `id`). Record the ID durably **before** acknowledging, and return `2xx` for
+  any ID you have already recorded.
+- Deduplication records should be retained at least as long as the delivery
+  retry window plus the DLQ retention period (30 days by default), since a
+  replay can arrive well after the original attempt.
+- A `2xx` response is the only signal that stops retries. Returning `2xx`
+  before the event is durably accepted will cause the event to be lost.
+
+### Environment-specific behavior
+
+The defaults above describe the hosted production environment. Other
+environments differ:
+
+| Environment | Retry schedule | Max attempts | DLQ retention | Notes |
+|---|---|---|---|---|
+| Production | exponential with jitter, `Retry-After` honored | 6 | 30 days | Defaults documented in this guide. |
+| Staging | same as production | 6 | 7 days | Deliveries are signed with staging secrets; never reuse production secrets. |
+| Local / self-hosted development | short fixed backoff (seconds) | 3 | not retained | Intended for fast feedback; ordering and DLQ guarantees do not apply. |
+
+- Environment limits are configuration, not part of the public contract. Read
+  the effective values from the delivery log or the webhook settings endpoint
+  rather than hard-coding them.
+- Signatures are computed identically in every environment; only the secret
+  and the retry/DLQ settings differ.
+
 ### Recommended receiver behavior
 
 1. Verify the signature and timestamp as described above.
@@ -58,6 +167,35 @@ and per-destination concurrency limits. The contract is:
    steer the retry schedule; return `4xx` (other than `429`) for permanent
    failures so Stellar Tags does not retry.
 4. Return `2xx` only after the event has been durably accepted.
+5. Do not assume arrival order; reconcile using `created_at` and the event ID.
+
+### Verifying delivery behavior without exposing secrets
+
+To confirm your endpoint's retry and idempotency handling, exercise it with a
+locally generated signature rather than a real secret. The example below
+computes a signature from a placeholder secret and prints only non-sensitive
+values:
+
+```bash
+# Build a signed test request locally. The secret stays in the shell variable
+# and is never echoed or logged.
+TEST_SECRET='test-webhook-secret'
+TS=$(date +%s)
+BODY='{"id":"evt_test_123","event":"payment.created","created_at":"2026-01-01T00:00:00Z"}'
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$TEST_SECRET" -hex | awk '{print $NF}')
+
+curl -i -X POST http://localhost:3000/webhook \
+  -H 'Content-Type: application/json' \
+  -H "X-Webhook-Timestamp: $TS" \
+  -H "X-Webhook-Signature: $SIG" \
+  -H 'X-Webhook-Event-Id: evt_test_123' \
+  -d "$BODY"
+```
+
+Re-send the same command to confirm your receiver returns `2xx` for the
+duplicate event ID without reprocessing. To confirm retry handling, have the
+endpoint return `503` with `Retry-After: 5` and check that the next attempt
+arrives no earlier than five seconds later.
 =======
 
 ## How the signature is computed
@@ -297,3 +435,18 @@ encrypted format in place; the migration is idempotent and safe to re-run.
 When the KMS key is rotated, Stellar Tags re-wraps each stored data key under the
 new key version without changing the underlying signing secret, so previously
 issued signatures continue to verify.
+
+## Event schemas, retries, and versioning
+
+This document covers **signature verification only**. For everything else about
+webhook deliveries, see
+[Webhook Events and Versioning](./webhook-events-and-versioning.md), which is the
+canonical reference for:
+
+- Event type names and payload schemas (including required and optional fields).
+- Retry schedule, backoff behavior, and dead-letter queue (DLQ) handling.
+- Versioning rules, backward-compatibility guarantees, and deprecation policy.
+
+Signature verification is independent of event versioning: the HMAC is computed
+over the raw body bytes exactly as delivered, so the verification steps above
+apply unchanged to every event version documented in the events reference.

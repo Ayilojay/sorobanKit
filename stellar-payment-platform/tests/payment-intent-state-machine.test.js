@@ -28,6 +28,10 @@ const {
   getLedgerMetricSamples,
 } = require('../src/observability/ledgerMetrics');
 
+const {
+  reconcilePaymentIntent,
+} = require('../src/services/paymentIntentReconciler');
+
 const ALL_STATUSES = ['PENDING', 'PROCESSING', 'COMPLETED', 'FAILED', 'CANCELLED'];
 
 /**
@@ -218,6 +222,129 @@ describe('payment intent state machine', () => {
       expect(rejected[0].reason.code).toBe('CONFLICT');
       expect(rejected[0].reason.status).toBe(409);
     });
+  });
+});
+
+/**
+ * Build a minimal in-memory Prisma-like mock for reconciliation.
+ * The intent carries the network identity it was created for; the
+ * reconciler must compare it against the identity of the ledger event.
+ */
+function createReconciliationMockPrisma({
+  status = 'PROCESSING',
+  network = 'testnet',
+  networkPassphrase = 'Test SDF Network ; September 2015',
+  ledgerSequence = 100,
+  reconciledAt = null,
+} = {}) {
+  const store = {
+    id: 'pi_reconcile_1',
+    status,
+    network,
+    networkPassphrase,
+    ledgerSequence,
+    reconciledAt,
+    lastReconciledLedgerSequence: null,
+  };
+
+  return {
+    store,
+    paymentIntent: {
+      async findUnique({ where }) {
+        if (where.id !== store.id) return null;
+        return { ...store };
+      },
+      async update({ where, data }) {
+        if (where.id !== store.id) {
+          throw new Error('Record not found');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        Object.assign(store, data);
+        return { ...store };
+      },
+    },
+  };
+}
+
+describe('payment intent reconciliation with network-specific ledger identity', () => {
+  const matchingEvent = {
+    intentId: 'pi_reconcile_1',
+    network: 'testnet',
+    networkPassphrase: 'Test SDF Network ; September 2015',
+    ledgerSequence: 100,
+    status: 'COMPLETED',
+  };
+
+  it('reconciles the intent when network passphrase and ledger sequence match', async () => {
+    const prisma = createReconciliationMockPrisma();
+    const result = await reconcilePaymentIntent(prisma, matchingEvent);
+
+    expect(result.reconciled).toBe(true);
+    expect(result.status).toBe('COMPLETED');
+    expect(prisma.store.status).toBe('COMPLETED');
+    expect(prisma.store.lastReconciledLedgerSequence).toBe(100);
+  });
+
+  it('flags a cross-network mismatch and leaves the intent untouched', async () => {
+    const prisma = createReconciliationMockPrisma();
+    const result = await reconcilePaymentIntent(prisma, {
+      ...matchingEvent,
+      network: 'mainnet',
+      networkPassphrase: 'Public Global Stellar Network ; September 2015',
+    });
+
+    expect(result.reconciled).toBe(false);
+    expect(result.reason).toBe('NETWORK_MISMATCH');
+    expect(prisma.store.status).toBe('PROCESSING');
+    expect(prisma.store.lastReconciledLedgerSequence).toBeNull();
+  });
+
+  it('flags a passphrase mismatch even when the network name matches', async () => {
+    const prisma = createReconciliationMockPrisma();
+    const result = await reconcilePaymentIntent(prisma, {
+      ...matchingEvent,
+      networkPassphrase: 'Public Global Stellar Network ; September 2015',
+    });
+
+    expect(result.reconciled).toBe(false);
+    expect(result.reason).toBe('NETWORK_MISMATCH');
+    expect(prisma.store.status).toBe('PROCESSING');
+  });
+
+  it('rejects an event with missing network identity', async () => {
+    const prisma = createReconciliationMockPrisma();
+    await expect(
+      reconcilePaymentIntent(prisma, { ...matchingEvent, networkPassphrase: undefined }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', status: 400 });
+    expect(prisma.store.status).toBe('PROCESSING');
+  });
+
+  it('rejects an event with missing ledger sequence', async () => {
+    const prisma = createReconciliationMockPrisma();
+    await expect(
+      reconcilePaymentIntent(prisma, { ...matchingEvent, ledgerSequence: undefined }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR', status: 400 });
+    expect(prisma.store.status).toBe('PROCESSING');
+  });
+
+  it('is idempotent when the same event is reconciled repeatedly', async () => {
+    const prisma = createReconciliationMockPrisma();
+
+    const first = await reconcilePaymentIntent(prisma, matchingEvent);
+    const second = await reconcilePaymentIntent(prisma, matchingEvent);
+
+    expect(first.reconciled).toBe(true);
+    expect(second.reconciled).toBe(true);
+    expect(second.idempotent).toBe(true);
+    expect(prisma.store.status).toBe('COMPLETED');
+    expect(prisma.store.lastReconciledLedgerSequence).toBe(100);
+  });
+
+  it('returns NOT_FOUND for an unknown intent', async () => {
+    const prisma = createReconciliationMockPrisma();
+    await expect(
+      reconcilePaymentIntent(prisma, { ...matchingEvent, intentId: 'does_not_exist' }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
   });
 });
 

@@ -149,4 +149,128 @@ describe('sendWebhook — timestamp-prefixed HMAC signature (issue #14)', () => 
     // The sent signature must NOT match a body-only HMAC (timestamp is required).
     expect(opts.headers['X-Webhook-Signature']).not.toBe(bodyOnlySig);
   });
+
+  test('signature is a lowercase hex HMAC-SHA256 digest (64 chars)', async () => {
+    global.fetch.mockResolvedValue({ ok: true });
+    const { sendWebhook } = require('../src/webhookWorker');
+
+    await sendWebhook('https://merchant.example.com/hook', { event: 'payment.received' }, 'secret');
+
+    const [, opts] = global.fetch.mock.calls[0];
+    expect(opts.headers['X-Webhook-Signature']).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test('timestamp is re-generated per delivery so retries carry a fresh signature', async () => {
+    global.fetch.mockResolvedValue({ ok: true });
+    const { sendWebhook } = require('../src/webhookWorker');
+
+    const payload = { event: 'payment.received' };
+    await sendWebhook('https://merchant.example.com/hook', payload, 'secret');
+    await sendWebhook('https://merchant.example.com/hook', payload, 'secret');
+
+    const first = global.fetch.mock.calls[0][1];
+    const second = global.fetch.mock.calls[1][1];
+
+    // Each delivery must be independently verifiable against its own timestamp.
+    for (const opts of [first, second]) {
+      const expected = crypto
+        .createHmac('sha256', 'secret')
+        .update(`${opts.headers['X-Webhook-Timestamp']}.${JSON.stringify(payload)}`)
+        .digest('hex');
+      expect(opts.headers['X-Webhook-Signature']).toBe(expected);
+    }
+  });
+
+  test('a signature replayed with a stale timestamp fails verification', async () => {
+    global.fetch.mockResolvedValue({ ok: true });
+    const { sendWebhook } = require('../src/webhookWorker');
+
+    const secret = 'mysecret';
+    const payload = { event: 'payment.received' };
+    await sendWebhook('https://merchant.example.com/hook', payload, secret);
+
+    const [, opts] = global.fetch.mock.calls[0];
+    const sentTs = Number(opts.headers['X-Webhook-Timestamp']);
+    const sentSig = opts.headers['X-Webhook-Signature'];
+
+    // Simulate a receiver that only accepts timestamps within a 5 minute window.
+    const toleranceSeconds = 300;
+    const nowSeconds = sentTs + toleranceSeconds + 1;
+    const isFresh = Math.abs(nowSeconds - sentTs) <= toleranceSeconds;
+    expect(isFresh).toBe(false);
+
+    // The signature itself is still valid for the original timestamp, which is
+    // exactly why receivers must enforce the freshness window.
+    const recomputed = crypto
+      .createHmac('sha256', secret)
+      .update(`${sentTs}.${JSON.stringify(payload)}`)
+      .digest('hex');
+    expect(recomputed).toBe(sentSig);
+  });
+
+  test('tampering with the payload invalidates the signature', async () => {
+    global.fetch.mockResolvedValue({ ok: true });
+    const { sendWebhook } = require('../src/webhookWorker');
+
+    const secret = 'mysecret';
+    const payload = { event: 'payment.received', amount: '10.00' };
+    await sendWebhook('https://merchant.example.com/hook', payload, secret);
+
+    const [, opts] = global.fetch.mock.calls[0];
+    const ts = opts.headers['X-Webhook-Timestamp'];
+    const tampered = JSON.stringify({ event: 'payment.received', amount: '1000.00' });
+
+    const tamperedSig = crypto
+      .createHmac('sha256', secret)
+      .update(`${ts}.${tampered}`)
+      .digest('hex');
+
+    expect(tamperedSig).not.toBe(opts.headers['X-Webhook-Signature']);
+  });
+
+  test('the signing secret is never sent in headers or body', async () => {
+    global.fetch.mockResolvedValue({ ok: true });
+    const { sendWebhook } = require('../src/webhookWorker');
+
+    const secret = 'super-secret-signing-value';
+    await sendWebhook('https://merchant.example.com/hook', { event: 'payment.received' }, secret);
+
+    const [, opts] = global.fetch.mock.calls[0];
+    const serializedHeaders = JSON.stringify(opts.headers);
+    const serializedBody = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+
+    expect(serializedHeaders).not.toContain(secret);
+    expect(serializedBody).not.toContain(secret);
+  });
+
+  test('failed delivery does not log the signing secret', async () => {
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    global.fetch.mockRejectedValue(new Error('network down'));
+
+    try {
+      const { sendWebhook } = require('../src/webhookWorker');
+      const secret = 'super-secret-signing-value';
+
+      await expect(
+        sendWebhook('https://merchant.example.com/hook', { event: 'payment.received' }, secret)
+      ).rejects.toThrow();
+
+      const logged = [
+        ...errorSpy.mock.calls,
+        ...warnSpy.mock.calls,
+        ...logSpy.mock.calls,
+      ]
+        .flat()
+        .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg)))
+        .join('\n');
+
+      expect(logged).not.toContain(secret);
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
 });

@@ -144,6 +144,69 @@ documented in the target environment:
 - [ ] Confirm readiness failures remove the instance from traffic without
       restarting it, and liveness failures trigger a restart
 
+## Dashboard Asset Cache-Control
+
+The dashboard deploy script sets an explicit cache-control policy on every
+uploaded asset. Verify the policy is applied in the target environment:
+
+- [ ] **Hashed assets are immutable long-cache:** files whose names contain a
+      content hash (e.g. `app.<hash>.js`, `styles.<hash>.css`) are served with
+      `Cache-Control: public, max-age=31536000, immutable`. Confirm a sample
+      hashed asset returns that header from the CDN / origin.
+- [ ] **`index.html` is revalidated:** the entry document is served with
+      `Cache-Control: no-cache` (revalidate on every request) so clients pick up
+      new asset references immediately after a deploy. Confirm `index.html`
+      returns the revalidation header and is never long-cached.
+- [ ] **Unhashed assets fail the deploy:** the deploy script refuses to upload
+      and exits non-zero if any asset other than `index.html` lacks a content
+      hash in its filename. Do not bypass this check; fix the build so asset
+      names are hashed instead.
+- [ ] After a deploy, confirm a hard reload of the dashboard loads the new
+      `index.html` and the referenced hashed assets, and that a normal reload
+      does not serve a stale entry document.
+
+## Failed Deployment Diagnostics
+
+When a deployment job fails, a redacted diagnostics artifact is published to
+the workflow run so the failure can be reproduced locally.
+
+- [ ] Locate the artifact on the failed run: Actions → the failed workflow run
+      → *Artifacts* → `deploy-diagnostics-<run-id>`. Download it and inspect
+      `diagnostics/summary.txt` first for the failing step and exit code.
+- [ ] The artifact contains the failing step's logs, toolchain versions,
+      resolved configuration keys (values redacted), and the promoted digest.
+      It must **never** contain secrets, tokens, signing material, or private
+      payloads; if you find any, stop, treat it as an incident, and rotate the
+      affected credential.
+- [ ] Reproduce locally by following `diagnostics/reproduce.sh` in the
+      artifact (or the equivalent commands in `diagnostics/summary.txt`). The
+      script replays the failing step against the recorded inputs without
+      contacting production.
+- [ ] Attach the artifact reference (run ID and artifact name) to the incident
+      or PR so the failure can be traced back to the exact run.
+
+## Non-Production Credential Rotation Exercise
+
+A scheduled credential rotation exercise runs against **non-production**
+environments only to keep rotation procedures tested and current.
+
+- [ ] **Cadence:** the exercise is scheduled on a recurring basis (see the
+      rotation workflow schedule) and must run at least once per quarter.
+      Confirm the scheduled run is enabled and has completed within the
+      expected window.
+- [ ] **Scope:** the exercise rotates only non-production (staging / preview /
+      testnet) credentials. It must refuse to run against production and must
+      fail visibly if a production target is detected. Confirm the run's
+      target environment is non-production before it starts.
+- [ ] **Recovery:** if the exercise fails mid-rotation, follow the recovery
+      steps in the rotation runbook: restore the previous non-production
+      credential from the secret store, re-run the exercise, and record the
+      failure and recovery in the exercise log. Never copy a production
+      credential into a non-production environment as a workaround.
+- [ ] Confirm the exercise log records the rotated credential identifiers
+      (not their values), the target environment, timestamps, and outcome, and
+      that no credential material appears in logs or artifacts.
+
 ## Production Dashboard Security Headers (#592)
 
 After every production dashboard deploy, verify the live response headers

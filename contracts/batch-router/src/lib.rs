@@ -103,13 +103,16 @@ impl BatchRouter {
     /// events are emitted unless every validation check passes, preserving
     /// atomicity.
     pub fn route_batch(env: Env, items: Vec<u32>) -> Result<u32, BatchError> {
-        let limit = Self::load_limit(&env);
+        let limits = Self::load_limits(&env);
         let count = items.len();
 
         if count == 0 {
             return Err(BatchError::EmptyBatch);
         }
-        if count > limit {
+        if count < limits.min_batch_items {
+            return Err(BatchError::BatchTooSmall);
+        }
+        if count > limits.max_batch_items {
             return Err(BatchError::BatchTooLarge);
         }
 
@@ -123,9 +126,6 @@ impl BatchRouter {
         for item in items.iter() {
             processed = processed.saturating_add(item);
         }
-        env.storage()
-            .instance()
-            .set(&DataKey::MaxBatchItems, &limit);
 
         // Emit events only after all validation and state changes succeed.
         for item in items.iter() {
@@ -216,6 +216,28 @@ impl BatchRouter {
             .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
 
         Ok(processed)
+    }
+
+    /// Single source of truth for the min/max routing-limit invariant.
+    /// Rejects zero bounds and inverted ranges (`min > max`).
+    fn validate_limits(min_batch_items: u32, max_batch_items: u32) -> Result<RoutingLimits, BatchError> {
+        if min_batch_items == 0 || max_batch_items == 0 {
+            return Err(BatchError::InvalidLimit);
+        }
+        if min_batch_items > max_batch_items {
+            return Err(BatchError::InvalidLimitRange);
+        }
+        Ok(RoutingLimits {
+            min_batch_items,
+            max_batch_items,
+        })
+    }
+
+    fn load_limits(env: &Env) -> RoutingLimits {
+        RoutingLimits {
+            min_batch_items: Self::load_min_limit(env),
+            max_batch_items: Self::load_limit(env),
+        }
     }
 
     fn load_limit(env: &Env) -> u32 {
