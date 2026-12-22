@@ -12,6 +12,10 @@
     "answer": "Wallet connection issues are usually caused by an unsupported network, a locked wallet extension, or a pending connection request. Make sure your wallet is unlocked, connected to the correct network, and that you have approved the connection prompt."
   },
   {
+    "question": "What is the difference between a primary username and an alias?",
+    "answer": "Your primary username is the main identifier for your account and is the one recipients see by default when you send a payment. An alias is an additional name you can attach to the same account so people can find or pay you using a name they recognize. Both resolve to the same recipient identity and the same account balance, so payments sent to either reach you. If you change or remove an alias, payments sent to that alias may no longer resolve, so keep your primary username current and update any alias you rely on for recovery or incoming payments."
+  },
+  {
     "question": "What are your support hours?",
     "answer": "Our support team is available Monday through Friday, 9:00 AM to 5:00 PM (local time). Requests submitted outside these hours will be addressed on the next business day."
   },

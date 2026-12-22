@@ -20,7 +20,19 @@ const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_BATCH_SIZE = 50;
 const DEFAULT_STUCK_AFTER_MS = 5 * 60 * 1000;
 
+// W3C Trace Context header names (https://www.w3.org/TR/trace-context/).
+const TRACEPARENT_HEADER = 'traceparent';
+const TRACESTATE_HEADER = 'tracestate';
+
+// traceparent: version(2 hex) - trace-id(32 hex) - parent-id(16 hex) - flags(2 hex)
+const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+const TRACE_ID_RE = /^[0-9a-f]{32}$/;
+const SPAN_ID_RE = /^[0-9a-f]{16}$/;
+const ZERO_TRACE_ID = '0'.repeat(32);
+const ZERO_SPAN_ID = '0'.repeat(16);
+
 const OUTBOX_STATUS = Object.freeze({
+=======
   PENDING: 'pending',
   PROCESSING: 'processing',
   PROCESSED: 'processed',
@@ -43,6 +55,84 @@ function nowIso(clock) {
 }
 
 /**
+ * Parse and validate a W3C `traceparent` header value.
+ * Returns { traceId, parentId, flags } or null when invalid.
+ * Version `ff` is forbidden by the spec; all-zero trace/parent ids are invalid.
+ */
+function parseTraceparent(value) {
+  if (typeof value !== 'string') return null;
+  const match = TRACEPARENT_RE.exec(value.trim().toLowerCase());
+  if (!match) return null;
+  const [, version, traceId, parentId, flags] = match;
+  if (version === 'ff') return null;
+  if (traceId === ZERO_TRACE_ID || parentId === ZERO_SPAN_ID) return null;
+  return { traceId, parentId, flags };
+}
+
+/**
+ * Validate a W3C `tracestate` header value. Returns the trimmed string or null.
+ * Bounded to the spec's 512-byte limit to avoid unbounded storage.
+ */
+function normalizeTracestate(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  return trimmed;
+}
+
+/**
+ * Extract W3C trace context from a carrier (e.g. HTTP headers or an active
+ * tracing context object). Accepts either `traceparent`/`tracestate` keys or
+ * a pre-parsed `{ traceId, parentId, flags, tracestate }` shape.
+ * Returns { traceparent, tracestate } with nulls for missing/invalid parts.
+ */
+function extractTraceContext(carrier) {
+  if (!carrier || typeof carrier !== 'object') {
+    return { traceparent: null, tracestate: null };
+  }
+  let traceparent = null;
+  if (typeof carrier.traceparent === 'string') {
+    traceparent = carrier.traceparent.trim().toLowerCase();
+  } else if (typeof carrier[TRACEPARENT_HEADER] === 'string') {
+    traceparent = carrier[TRACEPARENT_HEADER].trim().toLowerCase();
+  } else if (typeof carrier.traceId === 'string' && typeof carrier.parentId === 'string') {
+    const flags = typeof carrier.flags === 'string' ? carrier.flags : '01';
+    traceparent = `00-${carrier.traceId}-${carrier.parentId}-${flags}`;
+  }
+  if (!parseTraceparent(traceparent)) traceparent = null;
+
+  const rawState = carrier.tracestate !== undefined
+    ? carrier.tracestate
+    : carrier[TRACESTATE_HEADER];
+  const tracestate = normalizeTracestate(rawState);
+
+  return { traceparent, tracestate };
+}
+
+/**
+ * Build a W3C traceparent string from parts. Returns null if invalid.
+ */
+function formatTraceparent({ traceId, parentId, flags = '01' } = {}) {
+  if (typeof traceId !== 'string' || !TRACE_ID_RE.test(traceId)) return null;
+  if (typeof parentId !== 'string' || !SPAN_ID_RE.test(parentId)) return null;
+  if (traceId === ZERO_TRACE_ID || parentId === ZERO_SPAN_ID) return null;
+  const safeFlags = typeof flags === 'string' && /^[0-9a-f]{2}$/.test(flags) ? flags : '01';
+  return `00-${traceId}-${parentId}-${safeFlags}`;
+}
+
+/**
+ * Parse the stored trace context columns on an outbox row into a carrier
+ * suitable for restoring an active trace in the dispatcher.
+ */
+function traceContextFromRow(row) {
+  if (!row || typeof row !== 'object') return null;
+  const traceparent = typeof row.traceparent === 'string' ? row.traceparent : null;
+  if (!parseTraceparent(traceparent)) return null;
+  const tracestate = normalizeTracestate(row.tracestate);
+  return { traceparent, tracestate };
+}
+
+/**
  * Enqueue a domain event into the outbox.
  *
  * MUST be called with the same transaction/client used for the domain
@@ -56,6 +146,10 @@ function nowIso(clock) {
  * @param {object} [params.payload]
  * @param {number} [params.version]  Aggregate/event version (defaults to 1).
  * @param {string} [params.idempotencyKey] Optional dedupe key.
+ * @param {object} [params.traceContext]  W3C trace context carrier
+ *   (`traceparent`/`tracestate` or `{ traceId, parentId, flags, tracestate }`)
+ *   captured from the originating request so background dispatch continues
+ *   the same trace.
  * @param {Function} [params.clock]
  * @returns {Promise<object>} the inserted outbox row
  */
@@ -67,6 +161,7 @@ async function enqueueOutboxEvent({
   payload = {},
   version = 1,
   idempotencyKey = null,
+  traceContext = null,
   clock,
 }) {
   if (!client || typeof client.query !== 'function') {
@@ -80,11 +175,13 @@ async function enqueueOutboxEvent({
   }
 
   const createdAt = nowIso(clock);
+  const { traceparent, tracestate } = extractTraceContext(traceContext);
   const result = await client.query(
     `INSERT INTO outbox_events
        (aggregate_type, aggregate_id, event_type, payload, version,
-        idempotency_key, status, attempts, next_attempt_at, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $8, $8)
+        idempotency_key, status, attempts, next_attempt_at, created_at, updated_at,
+        traceparent, tracestate)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $8, $8, $9, $10)
      ON CONFLICT (idempotency_key) DO NOTHING
      RETURNING *`,
     [
@@ -96,6 +193,8 @@ async function enqueueOutboxEvent({
       idempotencyKey,
       OUTBOX_STATUS.PENDING,
       createdAt,
+      traceparent,
+      tracestate,
     ],
   );
 
@@ -127,6 +226,10 @@ class OutboxDispatcher {
    * @param {Function} [deps.clock]
    * @param {Function} [deps.sleep]  Injectable for tests.
    * @param {object} [deps.logger]
+   * @param {Function} [deps.runWithTraceContext]  Optional tracing hook:
+   *   `(carrier, fn) => Promise`. When provided, the handler runs inside the
+   *   restored W3C trace context so downstream spans continue the originating
+   *   trace. Defaults to invoking `fn` directly.
    */
   constructor({
     db,
@@ -138,6 +241,7 @@ class OutboxDispatcher {
     clock,
     sleep,
     logger = console,
+    runWithTraceContext,
   }) {
     if (!db || typeof db.query !== 'function') {
       throw new TypeError('OutboxDispatcher requires a db with .query');
@@ -154,6 +258,9 @@ class OutboxDispatcher {
     this.clock = clock;
     this.sleep = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.logger = logger;
+    this.runWithTraceContext = typeof runWithTraceContext === 'function'
+      ? runWithTraceContext
+      : (carrier, fn) => fn();
   }
 
   /**
@@ -185,8 +292,9 @@ class OutboxDispatcher {
    */
   async dispatchEvent(event) {
     const attempts = (event.attempts || 0) + 1;
+    const traceContext = traceContextFromRow(event);
     try {
-      await this.handler({
+      const handlerEvent = {
         id: event.id,
         eventId: event.id,
         version: event.version,
@@ -195,7 +303,9 @@ class OutboxDispatcher {
         eventType: event.event_type,
         payload: typeof event.payload === 'string' ? JSON.parse(event.payload) : event.payload,
         attempts,
-      });
+        traceContext,
+      };
+      await this.runWithTraceContext(traceContext, () => this.handler(handlerEvent));
 
       const processedAt = nowIso(this.clock);
       await this.db.query(
@@ -344,6 +454,11 @@ module.exports = {
   DEFAULT_BATCH_SIZE,
   DEFAULT_STUCK_AFTER_MS,
   computeBackoffDelay,
+  parseTraceparent,
+  normalizeTracestate,
+  extractTraceContext,
+  formatTraceparent,
+  traceContextFromRow,
   enqueueOutboxEvent,
   OutboxDispatcher,
   reconcileOutbox,

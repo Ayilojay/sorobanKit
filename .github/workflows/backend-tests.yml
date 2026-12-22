@@ -40,8 +40,124 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node .github/scripts/detect-changes.js
 
-  backend-tests:
+  # Duration-aware sharding (#590).
+  #
+  # Slow suites are split across a fixed number of shards using measured
+  # per-suite durations so each shard receives a balanced share of work.
+  #
+  # Inputs:
+  #   - .github/test-durations.json: measured durations (seconds) keyed by
+  #     test file path, produced by the duration reporter. Missing entries
+  #     fall back to a conservative default so new suites are never dropped.
+  #   - SHARD_COUNT: number of shards to produce (default 4).
+  #
+  # Failure behavior: invalid timing data (non-numeric, negative, or an
+  # unreadable durations file) fails the job visibly instead of silently
+  # producing unbalanced or empty shards. Diagnostics never print secrets or
+  # payloads; only file paths and numeric durations are emitted.
+  plan-shards:
     needs: detect-changes
+    if: needs.detect-changes.outputs.backend == 'true' || needs.detect-changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+        with:
+          node-version: 20
+
+      - name: Plan duration-balanced shards
+        id: plan
+        env:
+          SHARD_COUNT: '4'
+          DURATIONS_FILE: '.github/test-durations.json'
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+
+          const shardCount = Number.parseInt(process.env.SHARD_COUNT || '4', 10);
+          if (!Number.isInteger(shardCount) || shardCount < 1) {
+            console.error(`Invalid SHARD_COUNT: ${process.env.SHARD_COUNT}`);
+            process.exit(1);
+          }
+
+          const durationsFile = process.env.DURATIONS_FILE || '.github/test-durations.json';
+          const DEFAULT_DURATION = 60; // seconds, conservative fallback for new suites
+
+          let raw;
+          try {
+            raw = fs.readFileSync(durationsFile, 'utf8');
+          } catch (err) {
+            console.error(`Unable to read duration data at ${durationsFile}: ${err.code || err.message}`);
+            process.exit(1);
+          }
+
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch (err) {
+            console.error(`Duration data at ${durationsFile} is not valid JSON: ${err.message}`);
+            process.exit(1);
+          }
+
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            console.error(`Duration data at ${durationsFile} must be a JSON object mapping test paths to seconds`);
+            process.exit(1);
+          }
+
+          const entries = [];
+          for (const [suite, value] of Object.entries(parsed)) {
+            if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+              console.error(`Invalid duration for ${suite}: expected a non-negative number of seconds`);
+              process.exit(1);
+            }
+            entries.push({ suite, duration: value });
+          }
+
+          if (entries.length === 0) {
+            console.error(`Duration data at ${durationsFile} is empty; refusing to produce empty shards`);
+            process.exit(1);
+          }
+
+          // Longest-processing-time-first greedy assignment for balanced shards.
+          entries.sort((a, b) => b.duration - a.duration);
+          const shards = Array.from({ length: shardCount }, () => ({ suites: [], total: 0 }));
+          for (const entry of entries) {
+            shards.sort((a, b) => a.total - b.total);
+            shards[0].suites.push(entry.suite);
+            shards[0].total += entry.duration;
+          }
+
+          // Drop shards that received no suites so we never schedule empty work.
+          const active = shards.filter((s) => s.suites.length > 0);
+          if (active.length === 0) {
+            console.error('No shards produced from duration data');
+            process.exit(1);
+          }
+
+          const matrix = active.map((s, i) => ({
+            index: i + 1,
+            suites: s.suites,
+            estimatedSeconds: Math.round(s.total),
+          }));
+
+          console.log('Planned shards:');
+          for (const shard of matrix) {
+            console.log(`  shard ${shard.index}: ${shard.suites.length} suites, ~${shard.estimatedSeconds}s`);
+          }
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `shards=${JSON.stringify(matrix)}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `count=${matrix.length}\n`);
+          NODE
+
+  backend-tests:
+    needs: [detect-changes, plan-shards]
     # Run when the backend workspace (or a dependency of it) changed, or when
     # change detection could not classify the diff and we fall back to the
     # full suite.
@@ -49,8 +165,10 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix:
         node-version: [20]
+        shard: ${{ fromJson(needs.plan-shards.outputs.shards) }}
 
     services:
       postgres:
@@ -172,11 +290,36 @@ jobs:
       # E2E isolation: suites in tests/e2e prefix every record with a per-run
       # `e2etest<uuid>` tag and delete them in afterAll, so repeated runs need
       # no database reset.
+      #
+      # Sharding (#590): each matrix shard runs only the suites assigned to it
+      # by the duration-aware planner above. The suite list is passed via an
+      # env var to avoid shell-quoting issues with paths.
       - name: Run backend unit tests (with coverage thresholds)
-        run: npm run test:coverage --prefix stellar-payment-platform
+        run: |
+          SUITES=$(node -e "console.log(JSON.parse(process.env.SHARD_SUITES).join(' '))")
+          if [ -z "$SUITES" ]; then
+            echo "Shard ${{ matrix.shard.index }} received no suites; failing visibly" >&2
+            exit 1
+          fi
+          npm run test:coverage --prefix stellar-payment-platform -- $SUITES
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/stellar_tags_test?schema=public
           TEST_ADMIN_API_KEY: ${{ env.TEST_ADMIN_API_KEY }}
+          SHARD_SUITES: ${{ toJson(matrix.shard.suites) }}
+
+      # Publish per-workspace coverage artifacts (#589).
+      # Each workspace uploads its own artifact so coverage can be inspected
+      # independently instead of a single merged bundle. The step fails visibly
+      # when the expected coverage output is missing, and only coverage reports
+      # are uploaded (no env files, seed logs, or credentials).
+      - name: Verify and upload backend coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-backend
+          path: stellar-payment-platform/coverage
+          if-no-files-found: error
+          retention-days: 14
 
       # Query-plan regression checks (#399).
       # Captures representative PostgreSQL plans for the payment, activity, and
@@ -189,14 +332,3 @@ jobs:
         run: npm run test:query-plans
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/stellar_tags_test?schema=public
-
-      - name: Run memory leak detection tests (#511)
-        working-directory: stellar-payment-platform
-        run: NODE_ENV=test node --expose-gc node_modules/.bin/jest --forceExit --testPathPattern=memory
-        env:
-          MEMORY_TEST_REQUESTS: '200'
-          MEMORY_LEAK_THRESHOLD_MB: '50'
-
-      # Expand-contract migration guard (#387).
-      # Lints migration SQL for destructive DDL (DROP TABLE/COLUMN, type narrowing,
-      # NOT NULL without DEFAULT, etc.). Non

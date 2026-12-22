@@ -11,8 +11,54 @@ been tampered with in transit.
 | `X-Webhook-Signature` | Hex-encoded HMAC-SHA256 of `"<unix_ts>.<raw JSON body>"`, signed with the webhook secret. |
 | `X-Stellar-Tags-Signature` | Alias for `X-Webhook-Signature` — kept for backward compatibility. |
 | `X-Webhook-Timestamp` | Unix timestamp (seconds since epoch) of the delivery. Included in the signed string to prevent replay attacks. |
+| `traceparent` | W3C Trace Context header (`00-<trace-id>-<parent-id>-<flags>`) for the delivery attempt. Not part of the signed string. |
+| `tracestate` | W3C Trace Context vendor state, forwarded when present. Not part of the signed string. |
 
 > Prefer `X-Webhook-Signature` for new integrations.
+
+## Delivery, retries, and concurrency
+
+Stellar Tags delivers each webhook event to your endpoint with bounded retries
+and per-destination concurrency limits. The contract is:
+
+- **Retry-After is honored.** When your endpoint responds with a retryable
+  failure (`429 Too Many Requests`, or `503 Service Unavailable`) and includes a
+  `Retry-After` header, the next attempt is scheduled no earlier than the
+  indicated delay. Both forms are supported: delay-seconds (e.g. `Retry-After: 30`)
+  and an HTTP-date (e.g. `Retry-After: Wed, 21 Oct 2026 07:28:00 GMT`).
+- **Retry delays are bounded.** `Retry-After` values are clamped to the platform
+  maximum (currently 1 hour) and never shorten the platform's minimum backoff.
+  Missing, malformed, or negative values fall back to the standard exponential
+  backoff schedule. Retries stop after the configured maximum attempt count; the
+  delivery is then marked as failed and surfaced in the delivery log.
+- **Per-destination concurrency limits.** Each destination (webhook URL) has a
+  bounded number of in-flight delivery attempts. When the limit is reached,
+  additional deliveries for that destination are **deferred** (queued), not
+  dropped, and are attempted as capacity frees up. Other destinations are not
+  affected. Deferred deliveries still count against the retry/expiry window.
+- **Idempotent ingestion by provider event ID.** Every event carries a stable
+  provider event ID (the `id` field in the payload, also sent as the
+  `X-Webhook-Event-Id` header). Receivers should treat this ID as the
+  idempotency key: if the same event ID is delivered more than once (for example
+  after a timeout where your endpoint already processed the event), acknowledge
+  it with `2xx` and do not reprocess it. Stellar Tags treats a `2xx` response as
+  success and will not retry; duplicate deliveries only occur when a previous
+  attempt did not receive a `2xx` acknowledgement.
+- **Trace context propagation.** Each delivery attempt includes W3C Trace Context
+  headers (`traceparent`, and `tracestate` when present) so you can correlate
+  your logs with Stellar Tags' traces. These headers are informational and are
+  not covered by the signature; do not reject deliveries based on them.
+
+### Recommended receiver behavior
+
+1. Verify the signature and timestamp as described above.
+2. Look up the provider event ID (`X-Webhook-Event-Id` / payload `id`). If it has
+   already been processed, return `200` without reprocessing.
+3. On transient failure, return `429` or `503` with a `Retry-After` header to
+   steer the retry schedule; return `4xx` (other than `429`) for permanent
+   failures so Stellar Tags does not retry.
+4. Return `2xx` only after the event has been durably accepted.
+=======
 
 ## How the signature is computed
 

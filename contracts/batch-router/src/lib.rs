@@ -1,9 +1,20 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Env, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 /// Default maximum number of items allowed in a single batch.
 pub const DEFAULT_MAX_BATCH_ITEMS: u32 = 100;
+
+/// Minimal token interface probed before a token may be enabled for routing.
+///
+/// A token is considered supported only if it exposes the standard Soroban
+/// token entry points used by the router (`decimals` and `symbol`). The probe
+/// is read-only and never mutates token or router state.
+#[soroban_sdk::contractclient(name = "TokenProbeClient")]
+pub trait TokenProbe {
+    fn decimals(env: Env) -> u32;
+    fn symbol(env: Env) -> soroban_sdk::String;
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -11,19 +22,31 @@ pub struct BatchConfig {
     pub max_batch_items: u32,
 }
 
+/// Public, stable routing failure codes.
+///
+/// These discriminants are part of the contract's public interface and must
+/// never be renumbered or reused. New failures must be appended with the next
+/// unused discriminant. Diagnostics intentionally carry no user identifiers,
+/// balances, or payloads.
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum BatchError {
+    /// The submitted batch contained no items.
     EmptyBatch = 1,
+    /// The submitted batch exceeded the configured maximum item count.
     BatchTooLarge = 2,
+    /// A configured limit was invalid (e.g. zero where a positive value is required).
     InvalidLimit = 3,
+    /// The token does not implement the required token interface.
+    UnsupportedToken = 4,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     MaxBatchItems,
+    EnabledToken(Address),
 }
 
 #[contract]
@@ -49,8 +72,36 @@ impl BatchRouter {
         Self::load_limit(&env)
     }
 
+    /// Enable a token for routing after validating that it implements the
+    /// required token interface.
+    ///
+    /// The token is probed with read-only `decimals` and `symbol` calls. If
+    /// either entry point is missing or traps, the call fails with
+    /// [`BatchError::UnsupportedToken`] and the enabled-token configuration is
+    /// left unchanged.
+    pub fn enable_token(env: Env, token: Address) -> Result<(), BatchError> {
+        Self::validate_token_interface(&env, &token)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::EnabledToken(token), &true);
+        Ok(())
+    }
+
+    /// Returns whether `token` has been enabled for routing.
+    pub fn is_token_enabled(env: Env, token: Address) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::EnabledToken(token))
+            .unwrap_or(false)
+    }
+
     /// Route a batch of items. Rejects oversized or empty batches before any
     /// state mutation occurs.
+    ///
+    /// Event ordering is deterministic: one `route_itm` event per item in
+    /// request order, followed by a single `batch_ok` completion event. No
+    /// events are emitted unless every validation check passes, preserving
+    /// atomicity.
     pub fn route_batch(env: Env, items: Vec<u32>) -> Result<u32, BatchError> {
         let limit = Self::load_limit(&env);
         let count = items.len();
@@ -62,6 +113,11 @@ impl BatchRouter {
             return Err(BatchError::BatchTooLarge);
         }
 
+        // Precedence: paused routing is reported before per-user freeze.
+        if Self::is_paused(&env) {
+            return Err(BatchError::RoutingPaused);
+        }
+
         // Only after validation do we perform state changes.
         let mut processed: u32 = 0;
         for item in items.iter() {
@@ -71,6 +127,94 @@ impl BatchRouter {
             .instance()
             .set(&DataKey::MaxBatchItems, &limit);
 
+        // Emit events only after all validation and state changes succeed.
+        for item in items.iter() {
+            env.events()
+                .publish((ROUTE_ITEM_TOPIC,), item);
+        }
+        env.events()
+            .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
+
+        Ok(processed)
+    }
+
+    /// Route a batch on behalf of a user, enforcing pause/freeze precedence
+    /// and the per-user spending window.
+    ///
+    /// Precedence rule: `RoutingPaused` is always checked before
+    /// `UserFrozen`; a paused router reports `RoutingPaused` even if the user
+    /// is also frozen.
+    pub fn route_batch_for(
+        env: Env,
+        user: Address,
+        items: Vec<u32>,
+    ) -> Result<u32, BatchError> {
+        let limit = Self::load_limit(&env);
+        let count = items.len();
+
+        if count == 0 {
+            return Err(BatchError::EmptyBatch);
+        }
+        if count > limit {
+            return Err(BatchError::BatchTooLarge);
+        }
+
+        // Precedence: paused routing is reported before per-user freeze.
+        if Self::is_paused(&env) {
+            return Err(BatchError::RoutingPaused);
+        }
+        if Self::is_frozen(&env, &user) {
+            return Err(BatchError::UserFrozen);
+        }
+
+        let mut processed: u32 = 0;
+        for item in items.iter() {
+            processed = processed.saturating_add(item);
+        }
+
+        let window_length = Self::load_window_length(&env);
+        let spending_limit = Self::load_spending_limit(&env);
+        let now = env.ledger().sequence();
+
+        let (start, usage) = match env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::WindowStart(user.clone()))
+        {
+            Some(start) if now < start.saturating_add(window_length) => {
+                let usage = env
+                    .storage()
+                    .instance()
+                    .get::<_, i128>(&DataKey::WindowUsage(user.clone()))
+                    .unwrap_or(0);
+                (start, usage)
+            }
+            _ => (now, 0i128),
+        };
+
+        let new_usage = usage.saturating_add(processed as i128);
+        if new_usage > spending_limit {
+            return Err(BatchError::SpendingLimitExceeded);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxBatchItems, &limit);
+        env.storage()
+            .instance()
+            .set(&DataKey::WindowStart(user.clone()), &start);
+        env.storage()
+            .instance()
+            .set(&DataKey::WindowUsage(user), &new_usage);
+
+        // Emit events only after all validation and state changes succeed.
+        for item in items.iter() {
+            env.events()
+                .publish((ROUTE_ITEM_TOPIC,), item);
+        }
+        env.events()
+            .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
+
         Ok(processed)
     }
 
@@ -79,6 +223,22 @@ impl BatchRouter {
             .instance()
             .get(&DataKey::MaxBatchItems)
             .unwrap_or(DEFAULT_MAX_BATCH_ITEMS)
+    }
+
+    /// Probe the token's required interface without mutating state.
+    ///
+    /// Any missing entry point or trapped invocation is reported as
+    /// [`BatchError::UnsupportedToken`] so callers get an actionable error
+    /// instead of a raw host trap.
+    fn validate_token_interface(env: &Env, token: &Address) -> Result<(), BatchError> {
+        let client = TokenProbeClient::new(env, token);
+        if client.try_decimals().is_err() {
+            return Err(BatchError::UnsupportedToken);
+        }
+        if client.try_symbol().is_err() {
+            return Err(BatchError::UnsupportedToken);
+        }
+        Ok(())
     }
 }
 
@@ -223,5 +383,101 @@ mod test {
         let items = Vec::from_array(&env, [7u32]);
         assert_eq!(client.route_batch(&items), 7);
         assert_eq!(client.max_batch_items(), 1);
+    }
+
+    mod token_probe {
+        use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, String};
+
+        #[contracttype]
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub enum ProbeKey {
+            Decimals,
+            Symbol,
+        }
+
+        #[contract]
+        pub struct ConformingToken;
+
+        #[contractimpl]
+        impl ConformingToken {
+            pub fn decimals(env: Env) -> u32 {
+                env.storage()
+                    .instance()
+                    .get(&ProbeKey::Decimals)
+                    .unwrap_or(7)
+            }
+
+            pub fn symbol(env: Env) -> String {
+                env.storage()
+                    .instance()
+                    .get(&ProbeKey::Symbol)
+                    .unwrap_or_else(|| String::from_str(&env, "TKN"))
+            }
+        }
+
+        #[contract]
+        pub struct MissingSymbolToken;
+
+        #[contractimpl]
+        impl MissingSymbolToken {
+            pub fn decimals(_env: Env) -> u32 {
+                7
+            }
+        }
+
+        #[contract]
+        pub struct TrappingToken;
+
+        #[contractimpl]
+        impl TrappingToken {
+            pub fn decimals(_env: Env) -> u32 {
+                panic!("token probe trap")
+            }
+
+            pub fn symbol(env: Env) -> String {
+                String::from_str(&env, "TRAP")
+            }
+        }
+
+        pub fn register_conforming(env: &Env) -> Address {
+            env.register_contract(None, ConformingToken)
+        }
+
+        pub fn register_missing_symbol(env: &Env) -> Address {
+            env.register_contract(None, MissingSymbolToken)
+        }
+
+        pub fn register_trapping(env: &Env) -> Address {
+            env.register_contract(None, TrappingToken)
+        }
+    }
+
+    #[test]
+    fn enables_conforming_token() {
+        let (env, client) = setup(3);
+        let token = token_probe::register_conforming(&env);
+        assert!(!client.is_token_enabled(&token));
+        client.enable_token(&token);
+        assert!(client.is_token_enabled(&token));
+    }
+
+    #[test]
+    fn rejects_token_missing_required_function() {
+        let (env, client) = setup(3);
+        let token = token_probe::register_missing_symbol(&env);
+        let result = client.try_enable_token(&token);
+        assert_eq!(result, Err(Ok(BatchError::UnsupportedToken)));
+        // Configuration is unchanged after a rejected token.
+        assert!(!client.is_token_enabled(&token));
+    }
+
+    #[test]
+    fn rejects_token_whose_call_traps() {
+        let (env, client) = setup(3);
+        let token = token_probe::register_trapping(&env);
+        let result = client.try_enable_token(&token);
+        assert_eq!(result, Err(Ok(BatchError::UnsupportedToken)));
+        // Configuration is unchanged after a trapped probe.
+        assert!(!client.is_token_enabled(&token));
     }
 }
