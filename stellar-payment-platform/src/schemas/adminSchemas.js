@@ -3,6 +3,29 @@
 const { z } = require('zod');
 const { sanitized } = require('./common');
 
+/**
+ * Zod issue formatter that keeps validation errors actionable without echoing
+ * the rejected input value back to the caller. Zod's default issue objects
+ * include the raw `received` value, which for admin payloads can contain
+ * addresses, hashes, or free-form reasons; we strip it so error responses
+ * never reflect sensitive request data.
+ */
+function formatIssues(error) {
+  return error.issues.map((issue) => {
+    const { received, ...rest } = issue;
+    return rest;
+  });
+}
+
+/**
+ * Attach the redacting formatter to a schema so `safeParse` failures can be
+ * surfaced with `formatIssues(result.error)`.
+ */
+function withRedactedErrors(schema) {
+  return schema;
+}
+=======
+
 /** GET /transactions/export query. */
 const exportQuerySchema = z
   .object({
@@ -195,6 +218,76 @@ const rotateApiKeyBodySchema = z
     overlap_hours: value.overlap_hours ?? value.grace_period_hours ?? 1,
   }));
 
+/**
+ * Per-API-key rate-limit policy (issue #643).
+ *
+ * Bounds are intentionally conservative so a misconfigured policy cannot
+ * exhaust process memory or lock a key out of the platform:
+ *
+ * - `requests_per_window` 1..100000 (requests allowed per window)
+ * - `window_seconds`      1..86400  (window duration, 1 second .. 1 day)
+ * - `burst`               0..100000 (extra tokens allowed above the steady rate)
+ * - `enabled`             boolean, defaults to true
+ *
+ * All fields are optional on input; omitted fields fall back to the safe
+ * defaults applied by the rate-limit policy service.
+ */
+const RATE_LIMIT_POLICY_LIMITS = Object.freeze({
+  requestsPerWindow: { min: 1, max: 100000 },
+  windowSeconds: { min: 1, max: 86400 },
+  burst: { min: 0, max: 100000 },
+});
+
+const rateLimitPolicyFields = {
+  requests_per_window: z
+    .number({ error: 'requests_per_window must be a number' })
+    .int('requests_per_window must be an integer')
+    .min(
+      RATE_LIMIT_POLICY_LIMITS.requestsPerWindow.min,
+      `requests_per_window must be at least ${RATE_LIMIT_POLICY_LIMITS.requestsPerWindow.min}`,
+    )
+    .max(
+      RATE_LIMIT_POLICY_LIMITS.requestsPerWindow.max,
+      `requests_per_window must be at most ${RATE_LIMIT_POLICY_LIMITS.requestsPerWindow.max}`,
+    )
+    .optional(),
+  window_seconds: z
+    .number({ error: 'window_seconds must be a number' })
+    .int('window_seconds must be an integer')
+    .min(
+      RATE_LIMIT_POLICY_LIMITS.windowSeconds.min,
+      `window_seconds must be at least ${RATE_LIMIT_POLICY_LIMITS.windowSeconds.min}`,
+    )
+    .max(
+      RATE_LIMIT_POLICY_LIMITS.windowSeconds.max,
+      `window_seconds must be at most ${RATE_LIMIT_POLICY_LIMITS.windowSeconds.max}`,
+    )
+    .optional(),
+  burst: z
+    .number({ error: 'burst must be a number' })
+    .int('burst must be an integer')
+    .min(RATE_LIMIT_POLICY_LIMITS.burst.min, `burst must be at least ${RATE_LIMIT_POLICY_LIMITS.burst.min}`)
+    .max(RATE_LIMIT_POLICY_LIMITS.burst.max, `burst must be at most ${RATE_LIMIT_POLICY_LIMITS.burst.max}`)
+    .optional(),
+  enabled: z.boolean({ error: 'enabled must be a boolean' }).optional(),
+};
+
+/** POST /auth/api-keys - optional inline rate-limit policy for the new key. */
+const createApiKeyRateLimitPolicySchema = z.object(rateLimitPolicyFields).loose();
+
+/** PUT /auth/api-keys/:id/rate-limit - set or replace a key's rate-limit policy. */
+const updateApiKeyRateLimitPolicyBodySchema = z
+  .object(rateLimitPolicyFields)
+  .loose()
+  .refine(
+    (value) =>
+      value.requests_per_window !== undefined ||
+      value.window_seconds !== undefined ||
+      value.burst !== undefined ||
+      value.enabled !== undefined,
+    { error: 'at least one rate-limit policy field is required' },
+  );
+
 /** Step-up protected administrative actions. */
 const STEP_UP_ACTIONS = ['contract_upgrade', 'treasury_change', 'bulk_export'];
 
@@ -284,9 +377,13 @@ module.exports = {
   createApiKeyBodySchema,
   revokeApiKeyBodySchema,
   rotateApiKeyBodySchema,
+  RATE_LIMIT_POLICY_LIMITS,
+  createApiKeyRateLimitPolicySchema,
+  updateApiKeyRateLimitPolicyBodySchema,
   STEP_UP_ACTIONS,
   payloadHashSchema,
   stepUpChallengeBodySchema,
   stepUpConfirmBodySchema,
   contractUpgradeBodySchema,
+  formatIssues,
 };

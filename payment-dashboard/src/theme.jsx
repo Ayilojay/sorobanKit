@@ -17,6 +17,122 @@ const THEME_COLOR = {
   dark: '#0b0f14',
 };
 
+/*
+ * Color-vision-safe status palette.
+ *
+ * Status is never communicated by color alone: every token pairs a text
+ * `label` with a non-color `icon` glyph so the state remains legible for
+ * users with any form of color-vision deficiency (deuteranopia, protanopia,
+ * tritanopia, achromatopsia) and for screen readers.
+ *
+ * Hue choices avoid the red/green confusion axis where possible:
+ *   - success: teal/blue-green (distinct from the amber pending hue)
+ *   - pending: amber/orange (high luminance contrast against both themes)
+ *   - failed:  magenta-leaning red (separable from amber under tritanopia)
+ *   - unknown: neutral slate (no hue signal, relies on label + icon)
+ *
+ * Each `color`/`background`/`border` triple is tuned for WCAG AA contrast
+ * (>= 4.5:1 for text) against the corresponding theme surface:
+ *   - light theme surfaces are near-white (#ffffff / #f8fafc)
+ *   - dark theme surfaces are near-black (#0b0f14 / #111827)
+ * The `dark` sub-object overrides the light values when the resolved theme
+ * is dark. Consumers should read tokens through `getStatusToken` so that
+ * arbitrary or unknown status strings always resolve to a styled token.
+ */
+export const STATUS_TOKENS = Object.freeze({
+  success: Object.freeze({
+    label: 'Success',
+    icon: '\u2713', // check mark
+    color: '#0f5132',
+    background: '#d1fae5',
+    border: '#0f766e',
+    dark: Object.freeze({
+      color: '#a7f3d0',
+      background: '#064e3b',
+      border: '#34d399',
+    }),
+  }),
+  pending: Object.freeze({
+    label: 'Pending',
+    icon: '\u25F4', // half-filled circle
+    color: '#7c4a03',
+    background: '#fef3c7',
+    border: '#b45309',
+    dark: Object.freeze({
+      color: '#fde68a',
+      background: '#78350f',
+      border: '#f59e0b',
+    }),
+  }),
+  failed: Object.freeze({
+    label: 'Failed',
+    icon: '\u2715', // multiplication x
+    color: '#7f1d4d',
+    background: '#fce7f3',
+    border: '#be185d',
+    dark: Object.freeze({
+      color: '#fbcfe8',
+      background: '#831843',
+      border: '#f472b6',
+    }),
+  }),
+  unknown: Object.freeze({
+    label: 'Unknown',
+    icon: '\u25CB', // empty circle
+    color: '#334155',
+    background: '#e2e8f0',
+    border: '#64748b',
+    dark: Object.freeze({
+      color: '#cbd5e1',
+      background: '#1e293b',
+      border: '#94a3b8',
+    }),
+  }),
+});
+
+const STATUS_ALIASES = Object.freeze({
+  succeeded: 'success',
+  successful: 'success',
+  complete: 'success',
+  completed: 'success',
+  paid: 'success',
+  ok: 'success',
+  processing: 'pending',
+  in_progress: 'pending',
+  'in-progress': 'pending',
+  awaiting: 'pending',
+  queued: 'pending',
+  error: 'failed',
+  errored: 'failed',
+  failure: 'failed',
+  declined: 'failed',
+  rejected: 'failed',
+  cancelled: 'failed',
+  canceled: 'failed',
+});
+
+/**
+ * Normalize an arbitrary status string to a known status token.
+ * Unknown, empty, or non-string values resolve to the `unknown` token so
+ * callers never render an unstyled or color-only status.
+ *
+ * @param {string} status
+ * @returns {typeof STATUS_TOKENS[keyof typeof STATUS_TOKENS]}
+ */
+export function getStatusToken(status) {
+  if (typeof status !== 'string') return STATUS_TOKENS.unknown;
+  const normalized = status.trim().toLowerCase();
+  if (!normalized) return STATUS_TOKENS.unknown;
+  if (Object.prototype.hasOwnProperty.call(STATUS_TOKENS, normalized)) {
+    return STATUS_TOKENS[normalized];
+  }
+  const alias = STATUS_ALIASES[normalized];
+  if (alias && Object.prototype.hasOwnProperty.call(STATUS_TOKENS, alias)) {
+    return STATUS_TOKENS[alias];
+  }
+  return STATUS_TOKENS.unknown;
+}
+
 function getStorage() {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return null;

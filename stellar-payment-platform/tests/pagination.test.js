@@ -130,3 +130,103 @@ describe('cursorPaginatedResponse', () => {
     });
   });
 });
+
+describe('cursor pagination lifecycle', () => {
+  // A tiny in-memory stand-in for the keyset query: rows are ordered by
+  // createdAt DESC, username DESC, matching keysetWhereDesc.
+  const dataset = [
+    { createdAt: new Date('2026-01-03T00:00:00.000Z'), username: 'carol' },
+    { createdAt: new Date('2026-01-02T00:00:00.000Z'), username: 'bob' },
+    { createdAt: new Date('2026-01-02T00:00:00.000Z'), username: 'alice' },
+    { createdAt: new Date('2026-01-01T00:00:00.000Z'), username: 'dave' },
+  ];
+
+  const compare = (a, b) => {
+    const ta = new Date(a.createdAt).getTime();
+    const tb = new Date(b.createdAt).getTime();
+    if (ta !== tb) return tb - ta;
+    return a.username < b.username ? 1 : a.username > b.username ? -1 : 0;
+  };
+
+  const fetchPage = (query) => {
+    const { limit, cursor, invalid } = parseCursorQuery(query);
+    if (invalid) return { limit, cursor, invalid, page: null };
+    const sorted = [...dataset].sort(compare);
+    const start = cursor
+      ? sorted.findIndex((r) => compare(r, cursor) > 0)
+      : 0;
+    const candidates = start === -1 ? [] : sorted.slice(start, start + limit + 1);
+    const { rows, hasMore, nextCursor } = paginateByKeyset(candidates, limit);
+    return { limit, cursor, invalid, page: cursorPaginatedResponse(rows, { limit, nextCursor, hasMore }) };
+  };
+
+  test('first page starts at the newest row and returns a continuation cursor', () => {
+    const { page } = fetchPage({ limit: '2' });
+    expect(page.data.map((r) => r.username)).toEqual(['carol', 'bob']);
+    expect(page.hasMore).toBe(true);
+    expect(page.meta.nextCursor).toBe(page.nextCursor);
+    expect(decodeCursor(page.nextCursor)).toEqual({
+      createdAt: '2026-01-02T00:00:00.000Z',
+      username: 'bob',
+    });
+  });
+
+  test('next page resumes strictly after the cursor and breaks ties by username', () => {
+    const first = fetchPage({ limit: '2' }).page;
+    const second = fetchPage({ limit: '2', cursor: first.nextCursor }).page;
+    expect(second.data.map((r) => r.username)).toEqual(['alice', 'dave']);
+    expect(second.hasMore).toBe(false);
+    expect(second.nextCursor).toBeNull();
+  });
+
+  test('end of results is signalled by hasMore=false and a null cursor', () => {
+    const first = fetchPage({ limit: '2' }).page;
+    const second = fetchPage({ limit: '2', cursor: first.nextCursor }).page;
+    const third = fetchPage({ limit: '2', cursor: second.nextCursor }).page;
+    expect(third.data).toEqual([]);
+    expect(third.hasMore).toBe(false);
+    expect(third.nextCursor).toBeNull();
+  });
+
+  test('a malformed cursor is flagged invalid and yields no page', () => {
+    const result = fetchPage({ cursor: 'not-a-cursor' });
+    expect(result.invalid).toBe(true);
+    expect(result.cursor).toBeNull();
+    expect(result.page).toBeNull();
+  });
+
+  test('a blank cursor is treated as absent and restarts from the first page', () => {
+    const result = fetchPage({ cursor: '   ', limit: '2' });
+    expect(result.invalid).toBe(false);
+    expect(result.cursor).toBeNull();
+    expect(result.page.data.map((r) => r.username)).toEqual(['carol', 'bob']);
+  });
+
+  test('limit is clamped on the cursor path', () => {
+    expect(fetchPage({ limit: '1000' }).limit).toBe(100);
+    expect(fetchPage({ limit: '0' }).limit).toBe(1);
+    expect(fetchPage({ limit: 'abc' }).limit).toBe(10);
+  });
+
+  test('recovery: dropping the cursor restarts pagination from the beginning', () => {
+    const first = fetchPage({ limit: '2' }).page;
+    const second = fetchPage({ limit: '2', cursor: first.nextCursor }).page;
+    expect(second.data.map((r) => r.username)).toEqual(['alice', 'dave']);
+
+    // Client lost its cursor (or it was rejected as invalid) and restarts.
+    const restarted = fetchPage({ limit: '2' });
+    expect(restarted.invalid).toBe(false);
+    expect(restarted.page.data.map((r) => r.username)).toEqual(['carol', 'bob']);
+    expect(restarted.page.nextCursor).toBe(first.nextCursor);
+  });
+
+  test('legacy offset pagination is unaffected by the cursor path', () => {
+    expect(parsePagination({ page: '1', limit: '2' })).toEqual({ page: 1, limit: 2, skip: 0 });
+    expect(paginatedResponse(['a', 'b'], 4, { page: 1, limit: 2 })).toMatchObject({
+      data: ['a', 'b'],
+      totalCount: 4,
+      totalPages: 2,
+      currentPage: 1,
+    });
+  });
+});

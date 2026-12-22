@@ -1,16 +1,20 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, Env, Symbol, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Vec};
 
 /// Default maximum number of items allowed in a single batch.
 pub const DEFAULT_MAX_BATCH_ITEMS: u32 = 100;
 
-/// Default minimum number of items allowed in a single batch.
-pub const DEFAULT_MIN_BATCH_ITEMS: u32 = 1;
-
-/// Stable, versioned topic emitted when a timelocked routing-limit policy
-/// change is applied. Payload is `(old_min, old_max, new_min, new_max)`.
-pub const ROUTING_LIMITS_UPDATED_TOPIC: Symbol = symbol_short!("rlim_upd");
+/// Minimal token interface probed before a token may be enabled for routing.
+///
+/// A token is considered supported only if it exposes the standard Soroban
+/// token entry points used by the router (`decimals` and `symbol`). The probe
+/// is read-only and never mutates token or router state.
+#[soroban_sdk::contractclient(name = "TokenProbeClient")]
+pub trait TokenProbe {
+    fn decimals(env: Env) -> u32;
+    fn symbol(env: Env) -> soroban_sdk::String;
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,30 +22,31 @@ pub struct BatchConfig {
     pub max_batch_items: u32,
 }
 
-/// Active routing limits, exposed as a single read-only view.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RoutingLimits {
-    pub min_batch_items: u32,
-    pub max_batch_items: u32,
-}
-
+/// Public, stable routing failure codes.
+///
+/// These discriminants are part of the contract's public interface and must
+/// never be renumbered or reused. New failures must be appended with the next
+/// unused discriminant. Diagnostics intentionally carry no user identifiers,
+/// balances, or payloads.
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum BatchError {
+    /// The submitted batch contained no items.
     EmptyBatch = 1,
+    /// The submitted batch exceeded the configured maximum item count.
     BatchTooLarge = 2,
+    /// A configured limit was invalid (e.g. zero where a positive value is required).
     InvalidLimit = 3,
-    BatchTooSmall = 4,
-    InvalidLimitRange = 5,
+    /// The token does not implement the required token interface.
+    UnsupportedToken = 4,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     MaxBatchItems,
-    MinBatchItems,
+    EnabledToken(Address),
 }
 
 #[contract]
@@ -67,50 +72,36 @@ impl BatchRouter {
         Self::load_limit(&env)
     }
 
-    /// Read-only getter exposing the configured minimum batch item count.
-    pub fn min_batch_items(env: Env) -> u32 {
-        Self::load_min_limit(&env)
-    }
-
-    /// Read-only getter exposing the active routing limits as a single view.
-    pub fn routing_limits(env: Env) -> RoutingLimits {
-        Self::load_limits(&env)
-    }
-
-    /// Apply a timelocked routing-limit policy change. The new bounds are
-    /// validated as a single invariant before any state is written; on
-    /// failure the stored limits are left untouched. Emits an event carrying
-    /// both the previous and the new values.
-    pub fn apply_routing_limits(
-        env: Env,
-        min_batch_items: u32,
-        max_batch_items: u32,
-    ) -> Result<RoutingLimits, BatchError> {
-        let previous = Self::load_limits(&env);
-        let next = Self::validate_limits(min_batch_items, max_batch_items)?;
-
+    /// Enable a token for routing after validating that it implements the
+    /// required token interface.
+    ///
+    /// The token is probed with read-only `decimals` and `symbol` calls. If
+    /// either entry point is missing or traps, the call fails with
+    /// [`BatchError::UnsupportedToken`] and the enabled-token configuration is
+    /// left unchanged.
+    pub fn enable_token(env: Env, token: Address) -> Result<(), BatchError> {
+        Self::validate_token_interface(&env, &token)?;
         env.storage()
             .instance()
-            .set(&DataKey::MinBatchItems, &next.min_batch_items);
+            .set(&DataKey::EnabledToken(token), &true);
+        Ok(())
+    }
+
+    /// Returns whether `token` has been enabled for routing.
+    pub fn is_token_enabled(env: Env, token: Address) -> bool {
         env.storage()
             .instance()
-            .set(&DataKey::MaxBatchItems, &next.max_batch_items);
-
-        env.events().publish(
-            (ROUTING_LIMITS_UPDATED_TOPIC,),
-            (
-                previous.min_batch_items,
-                previous.max_batch_items,
-                next.min_batch_items,
-                next.max_batch_items,
-            ),
-        );
-
-        Ok(next)
+            .get(&DataKey::EnabledToken(token))
+            .unwrap_or(false)
     }
 
     /// Route a batch of items. Rejects oversized or empty batches before any
     /// state mutation occurs.
+    ///
+    /// Event ordering is deterministic: one `route_itm` event per item in
+    /// request order, followed by a single `batch_ok` completion event. No
+    /// events are emitted unless every validation check passes, preserving
+    /// atomicity.
     pub fn route_batch(env: Env, items: Vec<u32>) -> Result<u32, BatchError> {
         let limits = Self::load_limits(&env);
         let count = items.len();
@@ -125,11 +116,104 @@ impl BatchRouter {
             return Err(BatchError::BatchTooLarge);
         }
 
+        // Precedence: paused routing is reported before per-user freeze.
+        if Self::is_paused(&env) {
+            return Err(BatchError::RoutingPaused);
+        }
+
         // Only after validation do we perform state changes.
         let mut processed: u32 = 0;
         for item in items.iter() {
             processed = processed.saturating_add(item);
         }
+
+        // Emit events only after all validation and state changes succeed.
+        for item in items.iter() {
+            env.events()
+                .publish((ROUTE_ITEM_TOPIC,), item);
+        }
+        env.events()
+            .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
+
+        Ok(processed)
+    }
+
+    /// Route a batch on behalf of a user, enforcing pause/freeze precedence
+    /// and the per-user spending window.
+    ///
+    /// Precedence rule: `RoutingPaused` is always checked before
+    /// `UserFrozen`; a paused router reports `RoutingPaused` even if the user
+    /// is also frozen.
+    pub fn route_batch_for(
+        env: Env,
+        user: Address,
+        items: Vec<u32>,
+    ) -> Result<u32, BatchError> {
+        let limit = Self::load_limit(&env);
+        let count = items.len();
+
+        if count == 0 {
+            return Err(BatchError::EmptyBatch);
+        }
+        if count > limit {
+            return Err(BatchError::BatchTooLarge);
+        }
+
+        // Precedence: paused routing is reported before per-user freeze.
+        if Self::is_paused(&env) {
+            return Err(BatchError::RoutingPaused);
+        }
+        if Self::is_frozen(&env, &user) {
+            return Err(BatchError::UserFrozen);
+        }
+
+        let mut processed: u32 = 0;
+        for item in items.iter() {
+            processed = processed.saturating_add(item);
+        }
+
+        let window_length = Self::load_window_length(&env);
+        let spending_limit = Self::load_spending_limit(&env);
+        let now = env.ledger().sequence();
+
+        let (start, usage) = match env
+            .storage()
+            .instance()
+            .get::<_, u32>(&DataKey::WindowStart(user.clone()))
+        {
+            Some(start) if now < start.saturating_add(window_length) => {
+                let usage = env
+                    .storage()
+                    .instance()
+                    .get::<_, i128>(&DataKey::WindowUsage(user.clone()))
+                    .unwrap_or(0);
+                (start, usage)
+            }
+            _ => (now, 0i128),
+        };
+
+        let new_usage = usage.saturating_add(processed as i128);
+        if new_usage > spending_limit {
+            return Err(BatchError::SpendingLimitExceeded);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxBatchItems, &limit);
+        env.storage()
+            .instance()
+            .set(&DataKey::WindowStart(user.clone()), &start);
+        env.storage()
+            .instance()
+            .set(&DataKey::WindowUsage(user), &new_usage);
+
+        // Emit events only after all validation and state changes succeed.
+        for item in items.iter() {
+            env.events()
+                .publish((ROUTE_ITEM_TOPIC,), item);
+        }
+        env.events()
+            .publish((BATCH_COMPLETE_TOPIC,), (count, processed));
 
         Ok(processed)
     }
@@ -163,11 +247,20 @@ impl BatchRouter {
             .unwrap_or(DEFAULT_MAX_BATCH_ITEMS)
     }
 
-    fn load_min_limit(env: &Env) -> u32 {
-        env.storage()
-            .instance()
-            .get(&DataKey::MinBatchItems)
-            .unwrap_or(DEFAULT_MIN_BATCH_ITEMS)
+    /// Probe the token's required interface without mutating state.
+    ///
+    /// Any missing entry point or trapped invocation is reported as
+    /// [`BatchError::UnsupportedToken`] so callers get an actionable error
+    /// instead of a raw host trap.
+    fn validate_token_interface(env: &Env, token: &Address) -> Result<(), BatchError> {
+        let client = TokenProbeClient::new(env, token);
+        if client.try_decimals().is_err() {
+            return Err(BatchError::UnsupportedToken);
+        }
+        if client.try_symbol().is_err() {
+            return Err(BatchError::UnsupportedToken);
+        }
+        Ok(())
     }
 }
 
@@ -228,124 +321,99 @@ mod test {
         assert_eq!(client.max_batch_items(), 2);
     }
 
-    #[test]
-    fn getters_expose_default_limits() {
-        let (_env, client) = setup(0);
-        assert_eq!(client.min_batch_items(), DEFAULT_MIN_BATCH_ITEMS);
-        assert_eq!(client.max_batch_items(), DEFAULT_MAX_BATCH_ITEMS);
-        let limits = client.routing_limits();
-        assert_eq!(limits.min_batch_items, DEFAULT_MIN_BATCH_ITEMS);
-        assert_eq!(limits.max_batch_items, DEFAULT_MAX_BATCH_ITEMS);
+    mod token_probe {
+        use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, String};
+
+        #[contracttype]
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub enum ProbeKey {
+            Decimals,
+            Symbol,
+        }
+
+        #[contract]
+        pub struct ConformingToken;
+
+        #[contractimpl]
+        impl ConformingToken {
+            pub fn decimals(env: Env) -> u32 {
+                env.storage()
+                    .instance()
+                    .get(&ProbeKey::Decimals)
+                    .unwrap_or(7)
+            }
+
+            pub fn symbol(env: Env) -> String {
+                env.storage()
+                    .instance()
+                    .get(&ProbeKey::Symbol)
+                    .unwrap_or_else(|| String::from_str(&env, "TKN"))
+            }
+        }
+
+        #[contract]
+        pub struct MissingSymbolToken;
+
+        #[contractimpl]
+        impl MissingSymbolToken {
+            pub fn decimals(_env: Env) -> u32 {
+                7
+            }
+        }
+
+        #[contract]
+        pub struct TrappingToken;
+
+        #[contractimpl]
+        impl TrappingToken {
+            pub fn decimals(_env: Env) -> u32 {
+                panic!("token probe trap")
+            }
+
+            pub fn symbol(env: Env) -> String {
+                String::from_str(&env, "TRAP")
+            }
+        }
+
+        pub fn register_conforming(env: &Env) -> Address {
+            env.register_contract(None, ConformingToken)
+        }
+
+        pub fn register_missing_symbol(env: &Env) -> Address {
+            env.register_contract(None, MissingSymbolToken)
+        }
+
+        pub fn register_trapping(env: &Env) -> Address {
+            env.register_contract(None, TrappingToken)
+        }
     }
 
     #[test]
-    fn getters_expose_configured_limits() {
-        let (_env, client) = setup(7);
-        let limits = client.routing_limits();
-        assert_eq!(limits.min_batch_items, DEFAULT_MIN_BATCH_ITEMS);
-        assert_eq!(limits.max_batch_items, 7);
+    fn enables_conforming_token() {
+        let (env, client) = setup(3);
+        let token = token_probe::register_conforming(&env);
+        assert!(!client.is_token_enabled(&token));
+        client.enable_token(&token);
+        assert!(client.is_token_enabled(&token));
     }
 
     #[test]
-    fn getters_reflect_post_update_state() {
-        let (_env, client) = setup(5);
-        let updated = client.apply_routing_limits(&2, &8);
-        assert_eq!(updated.min_batch_items, 2);
-        assert_eq!(updated.max_batch_items, 8);
-        assert_eq!(client.min_batch_items(), 2);
-        assert_eq!(client.max_batch_items(), 8);
-        let limits = client.routing_limits();
-        assert_eq!(limits.min_batch_items, 2);
-        assert_eq!(limits.max_batch_items, 8);
+    fn rejects_token_missing_required_function() {
+        let (env, client) = setup(3);
+        let token = token_probe::register_missing_symbol(&env);
+        let result = client.try_enable_token(&token);
+        assert_eq!(result, Err(Ok(BatchError::UnsupportedToken)));
+        // Configuration is unchanged after a rejected token.
+        assert!(!client.is_token_enabled(&token));
     }
 
     #[test]
-    fn accepts_valid_limit_pair() {
-        let (_env, client) = setup(5);
-        let updated = client.apply_routing_limits(&1, &4);
-        assert_eq!(updated.min_batch_items, 1);
-        assert_eq!(updated.max_batch_items, 4);
-    }
-
-    #[test]
-    fn accepts_equal_limit_pair() {
-        let (_env, client) = setup(5);
-        let updated = client.apply_routing_limits(&3, &3);
-        assert_eq!(updated.min_batch_items, 3);
-        assert_eq!(updated.max_batch_items, 3);
-    }
-
-    #[test]
-    fn accepts_boundary_limit_pair() {
-        let (_env, client) = setup(5);
-        let updated = client.apply_routing_limits(&1, &u32::MAX);
-        assert_eq!(updated.min_batch_items, 1);
-        assert_eq!(updated.max_batch_items, u32::MAX);
-    }
-
-    #[test]
-    fn rejects_inverted_limit_pair_without_state_change() {
-        let (_env, client) = setup(5);
-        let result = client.try_apply_routing_limits(&6, &2);
-        assert_eq!(result, Err(Ok(BatchError::InvalidLimitRange)));
-        let limits = client.routing_limits();
-        assert_eq!(limits.min_batch_items, DEFAULT_MIN_BATCH_ITEMS);
-        assert_eq!(limits.max_batch_items, 5);
-    }
-
-    #[test]
-    fn rejects_zero_min_without_state_change() {
-        let (_env, client) = setup(5);
-        let result = client.try_apply_routing_limits(&0, &5);
-        assert_eq!(result, Err(Ok(BatchError::InvalidLimit)));
-        assert_eq!(client.max_batch_items(), 5);
-        assert_eq!(client.min_batch_items(), DEFAULT_MIN_BATCH_ITEMS);
-    }
-
-    #[test]
-    fn rejects_zero_max_without_state_change() {
-        let (_env, client) = setup(5);
-        let result = client.try_apply_routing_limits(&1, &0);
-        assert_eq!(result, Err(Ok(BatchError::InvalidLimit)));
-        assert_eq!(client.max_batch_items(), 5);
-        assert_eq!(client.min_batch_items(), DEFAULT_MIN_BATCH_ITEMS);
-    }
-
-    #[test]
-    fn rejects_batch_below_min_limit() {
-        let (env, client) = setup(5);
-        client.apply_routing_limits(&3, &5);
-        let items = Vec::from_array(&env, [1u32, 2]);
-        let result = client.try_route_batch(&items);
-        assert_eq!(result, Err(Ok(BatchError::BatchTooSmall)));
-    }
-
-    #[test]
-    fn emits_old_and_new_values_on_update() {
-        let (env, client) = setup(5);
-        client.apply_routing_limits(&2, &8);
-
-        let events = env.events().all();
-        let last = events.last().expect("expected an event");
-        let (contract_id, topics, data) = last;
-        assert_eq!(contract_id, client.address);
-        assert_eq!(topics.len(), 1);
-        assert_eq!(topics.get(0), Some(ROUTING_LIMITS_UPDATED_TOPIC.into_val(&env)));
-        let payload: (u32, u32, u32, u32) = data.into_val(&env);
-        // Previous values (defaults) followed by the new values.
-        assert_eq!(payload, (DEFAULT_MIN_BATCH_ITEMS, 5, 2, 8));
-    }
-
-    #[test]
-    fn emits_previous_values_on_second_update() {
-        let (env, client) = setup(5);
-        client.apply_routing_limits(&2, &8);
-        client.apply_routing_limits(&3, &9);
-
-        let events = env.events().all();
-        let last = events.last().expect("expected an event");
-        let (_contract_id, _topics, data) = last;
-        let payload: (u32, u32, u32, u32) = data.into_val(&env);
-        assert_eq!(payload, (2, 8, 3, 9));
+    fn rejects_token_whose_call_traps() {
+        let (env, client) = setup(3);
+        let token = token_probe::register_trapping(&env);
+        let result = client.try_enable_token(&token);
+        assert_eq!(result, Err(Ok(BatchError::UnsupportedToken)));
+        // Configuration is unchanged after a trapped probe.
+        assert!(!client.is_token_enabled(&token));
     }
 }

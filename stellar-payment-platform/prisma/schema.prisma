@@ -186,6 +186,15 @@ model ApiKey {
   successor        ApiKey?   @relation("ApiKeyRotation")
   overlapExpiresAt DateTime? @map("overlap_expires_at")
   rotatedAt        DateTime? @map("rotated_at")
+  // #643 — Per-API-key rate-limit policy. All columns are nullable so existing
+  // keys keep working unchanged: a NULL value means "no per-key override" and
+  // the service layer falls back to the safe global defaults (see
+  // rateLimitPolicy service). `rateLimitEnabled` is a tri-state: NULL inherits
+  // the default (enabled), false explicitly opts the key out of limiting.
+  rateLimitRequestsPerWindow Int?    @map("rate_limit_requests_per_window")
+  rateLimitBurst             Int?    @map("rate_limit_burst")
+  rateLimitWindowMs          Int?    @map("rate_limit_window_ms")
+  rateLimitEnabled           Boolean? @map("rate_limit_enabled")
 
   @@index([ownerId])
   @@index([keyHash])
@@ -198,6 +207,15 @@ model ApiKey {
 // #374 — Step-up verification challenges. A short-lived, single-use second
 // confirmation bound to a specific administrative action and the hash of its
 // payload. Only the nonce hash is stored; the raw nonce is returned once.
+//
+// #630 — Email verification challenges are single-use and replay-safe. The
+// `nonceHash` unique constraint is the database-level guard: consumption is
+// performed as a conditional update (`WHERE nonce_hash = ? AND consumed_at IS
+// NULL AND expires_at > now()`), so concurrent or replayed submissions can
+// never consume the same challenge twice. `consumedAt` records the first
+// successful consumption; a non-null value means the challenge is spent.
+// Additive change: existing rows keep `consumed_at` NULL and remain valid
+// until they expire, so no backfill is required.
 model StepUpChallenge {
   id         String    @id @default(uuid())
   userId     String    @map("user_id")
@@ -210,6 +228,9 @@ model StepUpChallenge {
 
   @@index([userId, action])
   @@index([expiresAt])
+  // #630 — Supports atomic single-use consumption lookups by nonce hash
+  // filtered on unconsumed, unexpired challenges.
+  @@index([nonceHash, consumedAt, expiresAt])
   @@map("step_up_challenges")
 }
 
@@ -283,6 +304,10 @@ model PaymentIntent {
   @@map("payment_intents")
 }
 
+// #641 — Reconciliation identity is network-specific: the same transaction
+// hash can exist on distinct networks, so matching uses (network, hash).
+// See PaymentIntentReconciliation above for the persisted match records.
+
 // AuditLog model for tracking all mutating admin actions and security events.
 //
 // #381 — Audit records are tamper-evident: each row carries a keyed digest
@@ -341,11 +366,30 @@ model StreamCursor {
 // promotion. The worker polls by status on every cycle (pending → delivered /
 // failed / dead_letter), so @@index([status]) prevents a full table scan
 // that would grow linearly with event volume.
+//
+// #634 — Idempotent ingestion by provider event ID. `providerEventId` is the
+// stable identifier assigned by the upstream provider (e.g. the Horizon
+// operation/transaction id or the payment provider's event id) and
+// `providerSource` names the provider that issued it (e.g. "horizon",
+// "stripe"). Together with `merchantId` they form the dedupe key: a repeated
+// delivery of the same provider event for the same merchant resolves to the
+// existing row instead of inserting a duplicate.
+//
+// Both columns are nullable so pre-existing rows (and events ingested without
+// a provider id) remain valid; Postgres treats NULLs as distinct, so the
+// unique constraint only applies to rows that actually carry a provider id.
+// The migration adds the columns first, leaves existing rows NULL, and then
+// creates the unique index, so it is safe to apply on a populated table.
 model WebhookEvent {
   id              String    @id @default(uuid())
   eventType       String    @map("event_type")
   payload         String    // JSON-serialised event payload
   merchantId      String?   @map("merchant_id")
+  // #634 — Provider-assigned event identifier used for ingestion dedupe.
+  providerEventId String?   @map("provider_event_id")
+  // #634 — Provider that issued `providerEventId`; scopes the dedupe key so
+  // ids from different providers cannot collide.
+  providerSource  String?   @map("provider_source")
   // Lifecycle: pending → delivered | failed → dead_letter
   status          String    @default("pending")
   attemptCount    Int       @default(0) @map("attempt_count")
@@ -355,11 +399,73 @@ model WebhookEvent {
   // here so the two records can be correlated for replay.
   originalEventId String?   @map("original_event_id")
   createdAt       DateTime  @default(now()) @map("created_at")
+  // #644 — Persisted retry schedule. The retry schedule lives in the database
+  // rather than in worker memory so a restart or failover resumes the same
+  // backoff timeline instead of resetting it. `nextAttemptAt` is the earliest
+  // time the worker may pick the event up again (NULL for terminal rows);
+  // `attempts` mirrors `attemptCount` for the scheduler's own bookkeeping and
+  // `lastError` keeps the most recent failure reason for diagnostics.
+  nextAttemptAt   DateTime? @map("next_attempt_at")
+  attempts        Int       @default(0)
+  lastError       String?   @map("last_error")
 
   // The worker's polling query is always WHERE status = <value>, so a single
   // index on status keeps those scans efficient regardless of table size.
   @@index([status])
+  // #634 — Dedupe key for idempotent ingestion: one row per provider event
+  // per merchant. NULL provider ids are exempt (Postgres NULLs are distinct).
+  @@unique([merchantId, providerSource, providerEventId])
+  // Lookup path for "has this provider event already been ingested?".
+  @@index([providerSource, providerEventId])
   @@map("webhook_events")
+}
+
+// #638 — Transactional outbox for reliable event publication. Events are
+// written in the same transaction as the state change that produced them and
+// drained by a background worker. Retries are bounded per event:
+//   * `attemptCount` is incremented on every delivery attempt.
+//   * `maxAttempts` caps the number of attempts; when `attemptCount` reaches
+//     it the event moves to the terminal `dead_letter` status instead of being
+//     retried forever.
+//   * `lastError` records the most recent failure reason (never payloads or
+//     credentials) for operator diagnostics.
+// Lifecycle: pending → processing → published | dead_letter
+model OutboxEvent {
+  id           String    @id @default(uuid())
+  eventType    String    @map("event_type")
+  payload      String    // JSON-serialised event payload
+  status       String    @default("pending")
+  attemptCount Int       @default(0) @map("attempt_count")
+  maxAttempts  Int       @default(5) @map("max_attempts")
+  lastError    String?   @map("last_error")
+  nextAttemptAt DateTime @default(now()) @map("next_attempt_at")
+  publishedAt  DateTime? @map("published_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  // Worker polling: WHERE status = 'pending' AND next_attempt_at <= now()
+  @@index([status, nextAttemptAt])
+  // Operator listing of terminal failures.
+  @@index([status, createdAt])
+  @@map("outbox_events")
+}
+
+// #640 — Idempotency records with an explicit retention policy. A record is
+// valid until `expiresAt`; after that the key may be reused and the row is
+// swept by the retention cleanup job. `expiresAt` is indexed so the sweep is
+// an index scan rather than a full table scan.
+model IdempotencyRecord {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  scope       String?
+  requestHash String?  @map("request_hash")
+  statusCode  Int?     @map("status_code")
+  response    String?
+  createdAt   DateTime @default(now()) @map("created_at")
+  expiresAt   DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("idempotency_records")
 }
 
 // #599 — Self-service activity trail. Records the account-affecting events a
@@ -422,4 +528,23 @@ model ExportJob {
   // Worker polling and cleanup: WHERE status = ? ORDER BY created_at
   @@index([status, createdAt])
   @@map("export_jobs")
+}
+
+// #641 — Network-specific ledger identity for payment intent reconciliation.
+// A payment intent is reconciled against a ledger transaction identified by
+// the composite (network, transactionHash) pair, matching the uniqueness
+// invariant on Payment. `reconciledAt` records when reconciliation completed
+// and `ledgerNetwork` / `ledgerTransactionHash` hold the matched identity.
+model PaymentIntentReconciliation {
+  id                    String    @id @default(uuid())
+  paymentIntentId       String    @map("payment_intent_id")
+  network               String
+  transactionHash       String    @map("transaction_hash")
+  reconciledAt          DateTime? @map("reconciled_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+
+  @@unique([paymentIntentId, network, transactionHash])
+  @@index([network, transactionHash])
+  @@index([paymentIntentId])
+  @@map("payment_intent_reconciliations")
 }

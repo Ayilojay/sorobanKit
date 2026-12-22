@@ -76,12 +76,125 @@ function assertValidTransition(from, to, paymentIntentId) {
  * in the expected `from` status. This makes the update atomic: if another
  * writer changed the status in the meantime, the update matches zero rows.
  *
+ * When `networkIdentity` is supplied, the guard additionally requires the
+ * stored network passphrase/identifier and ledger sequence to match, so a
+ * concurrent re-assignment of the intent's ledger identity cannot be
+ * overwritten by a stale reconciliation pass.
+ *
  * @param {string} id
  * @param {string} from
+ * @param {object} [networkIdentity]
+ * @param {string} [networkIdentity.networkPassphrase]
+ * @param {number} [networkIdentity.ledgerSequence]
  * @returns {object}
  */
-function buildGuardedWhere(id, from) {
-  return { id, status: from };
+function buildGuardedWhere(id, from, networkIdentity) {
+  const where = { id, status: from };
+  if (networkIdentity && typeof networkIdentity === 'object') {
+    if (networkIdentity.networkPassphrase !== undefined) {
+      where.networkPassphrase = networkIdentity.networkPassphrase;
+    }
+    if (networkIdentity.ledgerSequence !== undefined) {
+      where.ledgerSequence = networkIdentity.ledgerSequence;
+    }
+  }
+  return where;
+}
+
+/**
+ * Normalizes a network identity descriptor into the persisted shape.
+ *
+ * Accepts either `{ networkPassphrase, ledgerSequence }` or the legacy
+ * `{ network, ledger }` aliases so callers can migrate incrementally. Returns
+ * `null` when the identity is incomplete or malformed.
+ *
+ * @param {object} [identity]
+ * @returns {{networkPassphrase: string, ledgerSequence: number}|null}
+ */
+function normalizeNetworkIdentity(identity) {
+  if (!identity || typeof identity !== 'object') {
+    return null;
+  }
+  const passphrase = identity.networkPassphrase !== undefined
+    ? identity.networkPassphrase
+    : identity.network;
+  const ledger = identity.ledgerSequence !== undefined
+    ? identity.ledgerSequence
+    : identity.ledger;
+
+  if (typeof passphrase !== 'string' || passphrase.trim() === '') {
+    return null;
+  }
+  const ledgerSequence = Number(ledger);
+  if (!Number.isInteger(ledgerSequence) || ledgerSequence < 0) {
+    return null;
+  }
+  return { networkPassphrase: passphrase, ledgerSequence };
+}
+
+/**
+ * Returns true when two normalized network identities refer to the same
+ * network and ledger. Both arguments must be complete identities.
+ *
+ * @param {object} a
+ * @param {object} b
+ * @returns {boolean}
+ */
+function networkIdentitiesMatch(a, b) {
+  const left = normalizeNetworkIdentity(a);
+  const right = normalizeNetworkIdentity(b);
+  if (!left || !right) {
+    return false;
+  }
+  return (
+    left.networkPassphrase === right.networkPassphrase &&
+    left.ledgerSequence === right.ledgerSequence
+  );
+}
+
+/**
+ * Validates that a ledger event's network identity matches the intent's
+ * persisted identity. Throws a CONFLICT ApiError when the event belongs to a
+ * different network passphrase or ledger sequence. Error messages never
+ * include the raw passphrase.
+ *
+ * @param {object} intent - Persisted payment intent (must carry identity)
+ * @param {object} eventIdentity - Identity reported by the ledger event
+ * @param {string} [paymentIntentId]
+ */
+function assertNetworkIdentityMatches(intent, eventIdentity, paymentIntentId) {
+  const id = paymentIntentId || (intent && intent.id);
+  const idSuffix = id ? ` for payment intent ${id}` : '';
+
+  const intentIdentity = normalizeNetworkIdentity(intent);
+  if (!intentIdentity) {
+    throw new ApiError(
+      'CONFLICT',
+      `Payment intent is missing a network-specific ledger identity${idSuffix}`
+    );
+  }
+
+  const event = normalizeNetworkIdentity(eventIdentity);
+  if (!event) {
+    throw new ApiError(
+      'CONFLICT',
+      `Ledger event is missing a network-specific ledger identity${idSuffix}`
+    );
+  }
+
+  if (intentIdentity.networkPassphrase !== event.networkPassphrase) {
+    throw new ApiError(
+      'CONFLICT',
+      `Ledger event network does not match payment intent network${idSuffix}`
+    );
+  }
+
+  if (intentIdentity.ledgerSequence !== event.ledgerSequence) {
+    throw new ApiError(
+      'CONFLICT',
+      `Ledger event ledger sequence ${event.ledgerSequence} does not match payment intent ledger sequence ${intentIdentity.ledgerSequence}${idSuffix}`
+    );
+  }
 }
 
 /**
@@ -98,14 +211,22 @@ function buildGuardedWhere(id, from) {
  * @param {object} [params.data] - Additional fields to update
  * @returns {Promise<object>} The updated payment intent
  */
-async function updatePaymentIntentStatus(prisma, { id, to, data = {}, eventStream } = {}) {
+async function updatePaymentIntentStatus(
+  prisma,
+  { id, to, data = {}, eventStream, networkIdentity } = {}
+) {
   if (!ALL_STATUSES.includes(to)) {
     throw new ApiError('CONFLICT', `Unknown payment intent status: ${to}`);
   }
 
   const current = await prisma.paymentIntent.findUnique({
     where: { id },
-    select: { id: true, status: true },
+    select: {
+      id: true,
+      status: true,
+      networkPassphrase: true,
+      ledgerSequence: true,
+    },
   });
 
   if (!current) {
@@ -114,8 +235,16 @@ async function updatePaymentIntentStatus(prisma, { id, to, data = {}, eventStrea
 
   assertValidTransition(current.status, to, id);
 
+  let guardIdentity;
+  if (networkIdentity !== undefined) {
+    // Reconciliation passes must prove they are acting on the same network
+    // and ledger the intent was persisted with.
+    assertNetworkIdentityMatches(current, networkIdentity, id);
+    guardIdentity = normalizeNetworkIdentity(current);
+  }
+
   const result = await prisma.paymentIntent.updateMany({
-    where: buildGuardedWhere(id, current.status),
+    where: buildGuardedWhere(id, current.status, guardIdentity),
     data: { ...data, status: to },
   });
 
@@ -163,7 +292,10 @@ function publishStatusEvent(eventStream, params) {
  * @param {object} [params.data]
  * @returns {Promise<object>}
  */
-async function updatePaymentIntentStatusTx(prisma, { id, to, data = {}, eventStream } = {}) {
+async function updatePaymentIntentStatusTx(
+  prisma,
+  { id, to, data = {}, eventStream, networkIdentity } = {}
+) {
   if (!ALL_STATUSES.includes(to)) {
     throw new ApiError('CONFLICT', `Unknown payment intent status: ${to}`);
   }
@@ -171,7 +303,12 @@ async function updatePaymentIntentStatusTx(prisma, { id, to, data = {}, eventStr
   const { updated, previousStatus } = await prisma.$transaction(async (tx) => {
     const current = await tx.paymentIntent.findUnique({
       where: { id },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        status: true,
+        networkPassphrase: true,
+        ledgerSequence: true,
+      },
     });
 
     if (!current) {
@@ -180,8 +317,14 @@ async function updatePaymentIntentStatusTx(prisma, { id, to, data = {}, eventStr
 
     assertValidTransition(current.status, to, id);
 
+    let guardIdentity;
+    if (networkIdentity !== undefined) {
+      assertNetworkIdentityMatches(current, networkIdentity, id);
+      guardIdentity = normalizeNetworkIdentity(current);
+    }
+
     const result = await tx.paymentIntent.updateMany({
-      where: buildGuardedWhere(id, current.status),
+      where: buildGuardedWhere(id, current.status, guardIdentity),
       data: { ...data, status: to },
     });
 
@@ -284,6 +427,9 @@ module.exports = {
   isTerminalStatus,
   assertValidTransition,
   buildGuardedWhere,
+  normalizeNetworkIdentity,
+  networkIdentitiesMatch,
+  assertNetworkIdentityMatches,
   publishStatusEvent,
   updatePaymentIntentStatus,
   updatePaymentIntentStatusTx,

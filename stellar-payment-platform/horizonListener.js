@@ -56,6 +56,18 @@ const NETWORK_ALIASES = {
   mainnet: 'public',
 };
 
+// Stellar network passphrases. Used to stamp ingested events with the ledger
+// identity they were observed on so payment-intent reconciliation can match on
+// (network, tx_hash) and flag cross-network mismatches instead of reconciling
+// an intent against a transaction from a different network.
+const NETWORK_PASSPHRASES = {
+  testnet: 'Test SDF Network ; September 2015',
+  public: 'Public Global Stellar Network ; September 2015',
+};
+
+const resolveNetworkPassphrase = (networkId) =>
+  NETWORK_PASSPHRASES[networkId] || null;
+
 const deriveNetwork = () => {
   const explicit = process.env.HORIZON_NETWORK;
   if (explicit) {
@@ -74,6 +86,7 @@ const deriveNetwork = () => {
 };
 
 const NETWORK_ID = deriveNetwork();
+const NETWORK_PASSPHRASE = resolveNetworkPassphrase(NETWORK_ID);
 
 // ---------------------------------------------------------------------------
 // Asset precision & exact amount conversion (#384)
@@ -126,6 +139,124 @@ const toAmountUnits = (amount, precision = DEFAULT_ASSET_PRECISION) => {
 const HORIZON_RECONNECT_MAX_MS =
   parseInt(process.env.HORIZON_RECONNECT_MAX_MS, 10) || 60000;
 const RECONNECT_BASE_MS = 1000;
+
+// ---------------------------------------------------------------------------
+// Event deduplication (#626)
+// ---------------------------------------------------------------------------
+// Horizon can deliver the same payment event more than once: SSE reconnects
+// resume from a cursor, a crash between dispatch and cursor persistence
+// replays the last event, and multiple watched accounts can observe the same
+// transaction (e.g. sender and receiver both registered locally).
+//
+// Before any downstream side effect (webhook dispatch, activity logging,
+// payment status updates) we derive a stable event key and check it against a
+// bounded in-memory dedupe store. Keys are recorded only AFTER processing
+// succeeds, so a failed dispatch can still be retried on the next delivery.
+//
+// Operational notes:
+//   * The store is bounded by both entry count (HORIZON_DEDUPE_MAX_ENTRIES,
+//     default 10000) and age (HORIZON_DEDUPE_TTL_MS, default 10 minutes).
+//     Events older than the TTL are no longer deduplicated in memory; the
+//     durable (network, tx_hash) upsert in the events table remains the
+//     long-term idempotency guard.
+//   * The store is process-local. Running multiple listener instances does
+//     not share dedupe state; the database upsert still prevents duplicate
+//     rows, and webhook delivery is idempotent via the durable queue.
+//   * Memory use is bounded: at most HORIZON_DEDUPE_MAX_ENTRIES keys are
+//     retained regardless of event volume.
+const HORIZON_DEDUPE_TTL_MS =
+  parseInt(process.env.HORIZON_DEDUPE_TTL_MS, 10) || 10 * 60 * 1000;
+const HORIZON_DEDUPE_MAX_ENTRIES =
+  parseInt(process.env.HORIZON_DEDUPE_MAX_ENTRIES, 10) || 10000;
+
+/**
+ * Derive a stable dedupe key for a Horizon payment event.
+ * Prefers the Horizon paging_token (unique and monotonic per event); falls
+ * back to ledger sequence + transaction hash + event index/type when the
+ * paging_token is missing.
+ *
+ * @param {object} payment
+ * @returns {string|null}
+ */
+const deriveEventKey = (payment) => {
+  if (!payment || typeof payment !== 'object') return null;
+  if (payment.paging_token) {
+    return `pt:${payment.paging_token}`;
+  }
+  const txHash = payment.transaction_hash;
+  if (!txHash) return null;
+  const ledger = payment.ledger_attr ?? payment.ledger ?? 'unknown';
+  const index = payment.id ?? payment.op_index ?? payment.type_i ?? payment.type ?? '0';
+  return `tx:${ledger}:${txHash}:${index}`;
+};
+
+/**
+ * Create a bounded, TTL-expiring dedupe store.
+ * Uses a Map (insertion-ordered) for O(1) lookups and LRU-style eviction:
+ * entries are evicted when they exceed the TTL or when the store grows past
+ * `maxEntries`.
+ *
+ * @param {{ ttlMs?: number, maxEntries?: number, now?: () => number }} [options]
+ */
+const createDedupeStore = (options = {}) => {
+  const ttlMs = options.ttlMs ?? HORIZON_DEDUPE_TTL_MS;
+  const maxEntries = options.maxEntries ?? HORIZON_DEDUPE_MAX_ENTRIES;
+  const now = options.now ?? (() => Date.now());
+  const entries = new Map();
+
+  const prune = () => {
+    const cutoff = now() - ttlMs;
+    for (const [key, seenAt] of entries) {
+      if (seenAt <= cutoff) {
+        entries.delete(key);
+      } else {
+        // Map preserves insertion order; the first non-expired entry means
+        // all later entries are also fresh.
+        break;
+      }
+    }
+    while (entries.size > maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      entries.delete(oldestKey);
+    }
+  };
+
+  return {
+    has(key) {
+      if (!key) return false;
+      prune();
+      const seenAt = entries.get(key);
+      if (seenAt === undefined) return false;
+      if (seenAt <= now() - ttlMs) {
+        entries.delete(key);
+        return false;
+      }
+      return true;
+    },
+    record(key) {
+      if (!key) return;
+      prune();
+      entries.delete(key);
+      entries.set(key, now());
+      while (entries.size > maxEntries) {
+        const oldestKey = entries.keys().next().value;
+        entries.delete(oldestKey);
+      }
+    },
+    forget(key) {
+      entries.delete(key);
+    },
+    get size() {
+      return entries.size;
+    },
+    clear() {
+      entries.clear();
+    },
+  };
+};
+
+const eventDedupeStore = createDedupeStore();
+=======
 
 /**
  * Compute the reconnect delay for a given (zero-based) attempt number:
@@ -336,6 +467,17 @@ const watchAccount = (accountId, startCursor = 'now') => {
       .stream({
         onmessage: (payment) => {
           if (payment.type === 'payment' || payment.type_i === 1) {
+            // Deduplicate before any downstream side effect (#626). The key
+            // is recorded only after dispatch succeeds so failed deliveries
+            // can be retried on the next event delivery.
+            const eventKey = deriveEventKey(payment);
+            if (eventKey && eventDedupeStore.has(eventKey)) {
+              logger.debug(
+                `[${timestamp()}] ↺ Skipping duplicate Horizon event ${eventKey}`,
+              );
+              return;
+            }
+
             logger.info(formatPayment(payment, accountId));
 
             // Persist the cursor before dispatching so a crash after dispatch
@@ -349,11 +491,18 @@ const watchAccount = (accountId, startCursor = 'now') => {
 
             // Attach exact monetary units and network identity so downstream
             // ingestion upserts key on (network, tx_hash) and store amounts as
-            // exact integers rather than floats.
+            // exact integers rather than floats. The network passphrase and
+            // ledger sequence travel with the event so payment-intent
+            // reconciliation can verify the ledger identity it matched on.
             const assetPrecision = resolveAssetPrecision(payment);
+            const ledgerSequence = Number.isInteger(payment.ledger)
+              ? payment.ledger
+              : null;
             const enrichedPayment = {
               ...payment,
               network: NETWORK_ID,
+              network_passphrase: NETWORK_PASSPHRASE,
+              ledger_sequence: ledgerSequence,
               asset_precision: assetPrecision,
               amount_units: toAmountUnits(payment.amount, assetPrecision),
               fee_units: toAmountUnits(payment.fee_paid, assetPrecision),
@@ -364,12 +513,19 @@ const watchAccount = (accountId, startCursor = 'now') => {
               poolGetFn: poolGet,
               poolRunFn: poolRun,
               payment: enrichedPayment,
-            }).catch((err) =>
-              logger.error(
-                `[${timestamp()}] ⚠️  Webhook dispatch failed for tx ${payment.transaction_hash}:`,
-                err?.message || err,
-              ),
-            );
+            })
+              .then(() => {
+                // Record the key only after successful processing so a
+                // transient failure can be retried on the next delivery.
+                if (eventKey) eventDedupeStore.record(eventKey);
+              })
+              .catch((err) => {
+                if (eventKey) eventDedupeStore.forget(eventKey);
+                logger.error(
+                  `[${timestamp()}] ⚠️  Webhook dispatch failed for tx ${payment.transaction_hash}:`,
+                  err?.message || err,
+                );
+              });
           }
         },
         onerror: (error) => handleDisconnect(error),
@@ -520,7 +676,14 @@ module.exports = {
   HORIZON_RECONNECT_MAX_MS,
   deriveNetwork,
   NETWORK_ID,
+  NETWORK_PASSPHRASE,
+  resolveNetworkPassphrase,
   toAmountUnits,
   resolveAssetPrecision,
   DEFAULT_ASSET_PRECISION,
+  deriveEventKey,
+  createDedupeStore,
+  eventDedupeStore,
+  HORIZON_DEDUPE_TTL_MS,
+  HORIZON_DEDUPE_MAX_ENTRIES,
 };
