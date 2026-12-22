@@ -253,11 +253,15 @@ export const paymentListResponseSchema = z.object({
  *   ├─ status             PaymentStatus     (pending|submitted|confirmed|failed)
  *   ├─ destinationAddress StellarAddress    (valid Ed25519 public key)
  *   ├─ amount             string            (positive decimal, string-encoded)
- *   ├─ asset              string            (asset code, e.g. XLM / USDC)
+ *   ├─ asset              Asset             ({ code, issuer? })
  *   ├─ memo?              string            (<= 28 chars)
  *   ├─ transactionHash?   string            (response only, set once submitted)
  *   ├─ createdAt          ISO-8601 datetime (response only)
  *   └─ updatedAt?         ISO-8601 datetime (response only)
+ *
+ *   Asset (assetSchema)
+ *   ├─ code               string            (asset ticker, e.g. XLM / USDC)
+ *   └─ issuer?            StellarAddress    (required for non-native assets)
  *
  *   PaymentList (paymentListResponseSchema)
  *   ├─ items              Payment[]
