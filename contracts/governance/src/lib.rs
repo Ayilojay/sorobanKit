@@ -8,6 +8,16 @@ use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, Symbol};
 /// Interface version this governance contract expects from a candidate.
 pub const INTERFACE_VERSION: u32 = 1;
 
+/// Topic of the event emitted when a timelocked admin change is applied.
+///
+/// The topic is intentionally stable (not versioned) so existing indexers keep
+/// matching it. The payload is a two-element tuple `(old_admin, new_admin)`;
+/// `old_admin` is `None` only when no prior admin value existed (e.g. the
+/// contract was initialized without an admin record). Consumers that need to
+/// distinguish the two cases should decode the payload as
+/// `(Option<Address>, Address)`.
+pub const ADMIN_CHANGED_TOPIC: &str = "admin_changed";
+
 /// Storage keys used by the governance contract.
 #[contracttype]
 #[derive(Clone)]
@@ -116,9 +126,19 @@ impl GovernanceContract {
         // Re-verify the candidate before committing the authority change.
         Self::validate_candidate(env.clone(), candidate.clone());
 
+        // Capture the previous admin value before overwriting it so the event
+        // can report both the old and new authority. `None` covers the case
+        // where no prior admin value exists.
+        let old_admin: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+
         env.storage().instance().set(&DataKey::Admin, &candidate);
         env.storage().instance().remove(&DataKey::PendingAdmin);
         env.storage().instance().remove(&DataKey::PendingAdminUnlock);
+
+        env.events().publish(
+            (Symbol::new(&env, ADMIN_CHANGED_TOPIC),),
+            (old_admin, candidate),
+        );
     }
 
     /// Cancel a pending admin change.
@@ -263,5 +283,66 @@ mod test {
         client.propose_admin(&candidate, &unlock);
         client.cancel_admin_change();
         assert_eq!(client.pending_admin(), None);
+    }
+
+    #[test]
+    fn apply_emits_old_and_new_admin() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::{IntoVal, Val};
+
+        let (env, client, admin) = setup();
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+
+        client.propose_admin(&candidate, &unlock);
+        env.ledger().set_sequence_number(unlock);
+        client.apply_admin_change();
+
+        let topic: Val = (Symbol::new(&env, ADMIN_CHANGED_TOPIC),).into_val(&env);
+        let expected_payload: Val = (Some(admin.clone()), candidate.clone()).into_val(&env);
+
+        let events = env.events().all();
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|e| e.0 == topic && e.2 == expected_payload)
+            .collect();
+        assert_eq!(matching.len(), 1, "expected exactly one admin_changed event");
+    }
+
+    #[test]
+    fn apply_emits_none_old_admin_when_no_prior_value() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::{IntoVal, Val};
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, GovernanceContract);
+        let client = GovernanceContractClient::new(&env, &contract_id);
+
+        // Seed a pending candidate without a prior Admin record so the
+        // no-prior-value path is exercised.
+        let candidate = env.register_contract(None, CompatibleCandidate);
+        let unlock = env.ledger().sequence() + 10;
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::PendingAdmin, &candidate);
+            env.storage()
+                .instance()
+                .set(&DataKey::PendingAdminUnlock, &unlock);
+        });
+
+        env.ledger().set_sequence_number(unlock);
+        client.apply_admin_change();
+
+        let topic: Val = (Symbol::new(&env, ADMIN_CHANGED_TOPIC),).into_val(&env);
+        let expected_payload: Val = (None::<Address>, candidate.clone()).into_val(&env);
+
+        let events = env.events().all();
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|e| e.0 == topic && e.2 == expected_payload)
+            .collect();
+        assert_eq!(matching.len(), 1, "expected exactly one admin_changed event");
     }
 }

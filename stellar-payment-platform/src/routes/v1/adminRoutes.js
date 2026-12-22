@@ -98,6 +98,9 @@ module.exports = (redisClient) => {
   // resolves the caller's roles/scopes to a permission set, keeps the legacy
   // ADMIN_API_KEY path working as a compatibility fallback (treated as the
   // full administrative role), and records an audit entry for each decision.
+  //
+  // The authoritative capability → permission mapping is published in
+  // docs/admin-permission-matrix.md; keep this file and that document in sync.
   const adminAuth = requirePermission(PERMISSIONS.READ);
 
   // ── Step-up challenge issuance ───────────────────────────────────────────
@@ -346,7 +349,7 @@ router.get(
  */
 router.get(
     '/admin/audit-logs/verify',
-    adminAuth,
+    requirePermission(PERMISSIONS.READ),
     validateSchema({ query: adminAuditLogsQuerySchema }),
     asyncHandler(async (req, res) => {
       const { prisma } = getPrisma();
