@@ -150,47 +150,44 @@ export interface PaymentSummaryValidation {
 }
 
 /**
- * Submitted vs. finalized payment states (issue #537):
+ * Browser share action for payment receipts (issue #524):
  *
- * A payment moves through two distinct client-visible states that must not be
- * conflated:
+ * Payment receipts can be shared through the browser's Web Share API when
+ * available. The shared payload is derived from the receipt and must be
+ * scoped to the currently selected account and network so stale receipt data
+ * is never shared after an account or network change.
  *
- * - `submitted`: the payment has been broadcast/accepted by the network (or
- *   submitted to the backend) but is not yet confirmed. It may still fail,
- *   be dropped, or be replaced. Clients must not treat a submitted payment as
- *   settled and must not present it as final in payment history.
- * - `finalized`: the payment is confirmed and irreversible. Only finalized
- *   payments are settled and may be shown as completed.
+ * - `title` and `text` are user-facing copy describing the receipt.
+ * - `url` is an optional link to the receipt; it must not embed credentials,
+ *   signing material, or private payloads.
+ * - `accountId` and `network` identify the scope the receipt belongs to so
+ *   clients can discard the payload if the selection changes before sharing.
  *
- * `PaymentState` is the single source of truth for this distinction. Clients
- * should derive UI and history grouping from `state` rather than inferring
- * finality from the presence of a transaction hash or a successful submit
- * response. Transitions are monotonic: `submitted` may become `finalized` or
- * `failed`, and `finalized`/`failed` are terminal.
+ * Sharing must never include credentials, signing material, private payloads,
+ * or sensitive account data. When the Web Share API is unavailable, clients
+ * should fall back to copying the same safe payload.
  */
-export type PaymentState = 'submitted' | 'finalized' | 'failed';
+export interface PaymentReceiptSharePayload {
+  /** User-facing title for the shared receipt. */
+  title: string;
+  /** User-facing text describing the receipt; must be free of sensitive data. */
+  text: string;
+  /** Optional link to the receipt; must not embed credentials or private payloads. */
+  url?: string;
+  /** Account the receipt belongs to; used to discard stale payloads. */
+  accountId: string;
+  /** Network the receipt belongs to; used to discard stale payloads. */
+  network: string;
+}
 
 /**
- * Client-side payment record carrying the submitted/finalized distinction.
- *
- * `submittedAt` is set when the payment is accepted for broadcast; `finalizedAt`
- * is set only once the payment is confirmed. `failureReason` is an actionable,
- * user-safe message and must never contain credentials, signing material, or
- * private payloads.
+ * Outcome of a browser share action for a payment receipt. `status`
+ * distinguishes a completed share from a user cancellation, an unsupported
+ * browser, or a failed share so clients can present actionable guidance.
  */
-export interface PaymentRecord {
-  /** Stable identifier for the payment. */
-  id: string;
-  /** Current lifecycle state; single source of truth for finality. */
-  state: PaymentState;
-  /** Destination context the payment was authorized against. */
-  context: DestinationContext;
-  /** Human-readable fee breakdown for the payment, when available. */
-  fees?: FeeBreakdown;
-  /** ISO timestamp when the payment was submitted, if submitted. */
-  submittedAt?: string;
-  /** ISO timestamp when the payment was finalized, if finalized. */
-  finalizedAt?: string;
-  /** Actionable, user-safe reason when the payment failed. */
-  failureReason?: string;
+export interface PaymentReceiptShareResult {
+  /** Result status of the share action. */
+  status: 'shared' | 'cancelled' | 'unsupported' | 'error';
+  /** Actionable, user-safe message describing the outcome when not shared. */
+  message?: string;
 }

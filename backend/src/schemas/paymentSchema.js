@@ -112,6 +112,64 @@ export function assertWebhookTransition(from, to) {
   return toStatus;
 }
 
+// Default decimal scale per asset code. Assets not listed fall back to the
+// Stellar network default of 7 decimal places. Callers may override the scale
+// explicitly (e.g. from asset metadata) via `assertAmountPrecision`.
+export const DEFAULT_ASSET_SCALE = 7;
+
+export const ASSET_SCALES = Object.freeze({
+  XLM: 7,
+  USDC: 6,
+  USDT: 6,
+});
+
+/**
+ * Resolve the decimal scale for an asset code. Returns `undefined` when the
+ * asset is unknown and no explicit scale was supplied, so callers can decide
+ * whether to reject or fall back.
+ */
+export function resolveAssetScale(asset, explicitScale) {
+  if (Number.isInteger(explicitScale) && explicitScale >= 0) return explicitScale;
+  if (typeof asset !== 'string') return undefined;
+  const code = asset.trim().toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(ASSET_SCALES, code)) return ASSET_SCALES[code];
+  return DEFAULT_ASSET_SCALE;
+}
+
+/**
+ * Count fractional digits in a decimal string. Returns `undefined` for values
+ * that are not a plain non-negative decimal (e.g. scientific notation, NaN).
+ */
+export function countFractionalDigits(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return undefined;
+  const dot = trimmed.indexOf('.');
+  return dot === -1 ? 0 : trimmed.length - dot - 1;
+}
+
+/**
+ * Assert that an amount string does not exceed the selected asset's scale.
+ * Throws an actionable error when precision is too high or the value is not a
+ * plain decimal string.
+ */
+export function assertAmountPrecision(amount, asset, explicitScale) {
+  const scale = resolveAssetScale(asset, explicitScale);
+  if (scale === undefined) {
+    throw new Error(`Unknown asset scale for asset: ${String(asset)}`);
+  }
+  const digits = countFractionalDigits(amount);
+  if (digits === undefined) {
+    throw new Error('Amount must be a plain decimal string');
+  }
+  if (digits > scale) {
+    throw new Error(
+      `Amount precision exceeds ${scale} decimal place(s) allowed for ${String(asset).trim().toUpperCase()}`,
+    );
+  }
+  return scale;
+}
+
 const paymentStatusSchema = z
   .string()
   .transform((val, ctx) => {
@@ -126,15 +184,45 @@ const paymentStatusSchema = z
     return normalized;
   });
 
-export const paymentSchema = z.object({
-  destinationAddress: stellarAddress,
-  amount: z
-    .string()
-    .min(1, 'Amount is required')
-    .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
-  asset: z.string().min(1, 'Asset is required'),
-  memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
-});
+const amountSchema = z
+  .string()
+  .min(1, 'Amount is required')
+  .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number');
+
+export const paymentSchema = z
+  .object({
+    destinationAddress: stellarAddress,
+    amount: amountSchema,
+    asset: z.string().min(1, 'Asset is required'),
+    memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
+  })
+  .superRefine((data, ctx) => {
+    const digits = countFractionalDigits(data.amount);
+    if (digits === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: 'Amount must be a plain decimal string',
+      });
+      return;
+    }
+    const scale = resolveAssetScale(data.asset);
+    if (scale === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['asset'],
+        message: `Unknown asset scale for asset: ${data.asset}`,
+      });
+      return;
+    }
+    if (digits > scale) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: `Amount precision exceeds ${scale} decimal place(s) allowed for ${data.asset.trim().toUpperCase()}`,
+      });
+    }
+  });
 
 // Runtime schema for payment API responses returned by the dashboard client.
 // Mirrors the PaymentResponse shape in docs/openapi.json so contract drift is
@@ -143,10 +231,7 @@ export const paymentResponseSchema = z.object({
   id: z.string().min(1, 'Payment id is required'),
   status: paymentStatusSchema,
   destinationAddress: stellarAddress,
-  amount: z
-    .string()
-    .min(1, 'Amount is required')
-    .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
+  amount: amountSchema,
   asset: z.string().min(1, 'Asset is required'),
   memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
   transactionHash: z.string().min(1).optional(),
@@ -204,53 +289,6 @@ export const PAYMENT_GLOSSARY = Object.freeze({
   DestinationAddress:
     'The recipient Stellar account, validated as an Ed25519 public key via StrKey.',
   Amount:
-    'Positive decimal value encoded as a string to avoid floating-point precision loss.',
-  Asset: 'The asset code being transferred, e.g. XLM or USDC.',
-  Fee:
-    'The network fee charged to submit the payment, expressed in stroops (1 XLM = 10,000,000 stroops).',
-  FeeBreakdown:
-    'A human-readable, itemized view of how the total fee was calculated (base fee, operation count, total).',
+    'Positive decimal value encoded as a string to avoid floating-point precision loss. Fractional digits must not exceed the selected asset scale.',
+  Asset: 'The asset code being transferred (e.g. XLM, USDC).',
 });
-
-/**
- * Build a human-readable fee breakdown for a payment.
- *
- * Stellar charges a base fee per operation; the total fee is
- * `baseFee * operationCount`. This helper returns both the raw numeric
- * values and pre-formatted display strings so the dashboard can render the
- * breakdown without duplicating the calculation.
- *
- * @param {object} params
- * @param {number|string} params.baseFee - Base fee in stroops (>= 0).
- * @param {number} [params.operationCount=1] - Number of operations (>= 1).
- * @param {string} [params.asset='XLM'] - Asset code used for display.
- * @returns {{baseFee:number,operationCount:number,totalFee:number,asset:string,lines:Array<{label:string,value:string}>,summary:string}}
- */
-export function buildFeeBreakdown({ baseFee, operationCount = 1, asset = 'XLM' } = {}) {
-  const parsedBaseFee = Number(baseFee);
-  if (!Number.isFinite(parsedBaseFee) || parsedBaseFee < 0) {
-    throw new Error('Invalid base fee: must be a non-negative number');
-  }
-  const parsedOperationCount = Number(operationCount);
-  if (!Number.isInteger(parsedOperationCount) || parsedOperationCount < 1) {
-    throw new Error('Invalid operation count: must be a positive integer');
-  }
-  const totalFee = parsedBaseFee * parsedOperationCount;
-  const formatStroops = (stroops) => `${(stroops / 10_000_000).toFixed(7)} ${asset}`;
-  const lines = [
-    { label: 'Base fee', value: formatStroops(parsedBaseFee) },
-    { label: 'Operations', value: String(parsedOperationCount) },
-    { label: 'Total fee', value: formatStroops(totalFee) },
-  ];
-  const summary = `${formatStroops(parsedBaseFee)} x ${parsedOperationCount} operation${
-    parsedOperationCount === 1 ? '' : 's'
-  } = ${formatStroops(totalFee)}`;
-  return {
-    baseFee: parsedBaseFee,
-    operationCount: parsedOperationCount,
-    totalFee,
-    asset,
-    lines,
-    summary,
-  };
-}
