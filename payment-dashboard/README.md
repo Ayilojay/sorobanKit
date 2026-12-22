@@ -79,18 +79,14 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 
 - **Versioned reference only**: the dashboard persists only a small, versioned operation reference (an operation id plus a schema version) — never the full payment payload, amounts, or signing material.
 - **Bound to account and network**: the persisted reference is stored together with the account and network it was created for. On reload it is only resumed when the currently connected account and network match; otherwise it is discarded.
-- **No resubmission**: resuming performs a read-only status lookup against the server using the persisted operation id; it never re-signs or re-submits the payment.
-- **Failure and recovery**: if the status lookup fails or the operation is unknown to the server, the reference is cleared and the user is shown an actionable message to check payment history instead of retrying blindly.
+- **No resubmission**: resuming performs a read-only status lookup against the server using the persisted operation reference; it never re-submits the payment.
 
-## Validating dashboard deep links before navigation
+## Retry-After handling for retryable API responses
 
-Dashboard deep links (for example links that open a specific wallet, payment, or payment-history view) are validated before the dashboard navigates to the target view.
+When the dashboard's API client receives a retryable response (for example `429 Too Many Requests` or `503 Service Unavailable`), it honors the server's `Retry-After` header before retrying.
 
-- **Validation before navigation**: the target is resolved and validated against the dashboard's existing route/entity resolution before any navigation occurs. Navigation only proceeds when the target exists and is valid for the current account and network.
-- **Invalid or unknown targets**: malformed links, unknown routes, or targets that do not exist are rejected with an actionable message. The dashboard stays on the current view rather than navigating to a broken or guessed destination.
-- **Account and network changes**: a deep link is bound to the account and network it was validated for. If the account or network changes before navigation completes, the pending navigation is discarded and re-validated rather than applied to the wrong context.
-- **Slow or failed requests**: validation requests that are slow or fail do not navigate. Superseded or stale validation responses are ignored so an older result can never trigger navigation after a newer link or context change.
-- **Retry and recovery**: a failed validation can be retried by the user; retries re-run validation from scratch and never reuse a stale result.
-- **No sensitive data in errors**: validation errors never include credentials, signing material, private payloads, or sensitive account data — only an actionable message and the recovery step.
-- **Single source of truth**: deep-link validation relies on the existing route/entity resolution behavior; the dashboard does not maintain a second mapping of links to targets.
-- **Preserved behavior**: valid deep links to existing targets navigate exactly as before; validation only adds a guard and recovery path.
+- **Supported formats**: both the delta-seconds form (e.g. `Retry-After: 30`) and the HTTP-date form (e.g. `Retry-After: Wed, 21 Oct 2026 07:28:00 GMT`) are honored. HTTP-date values are converted to a delay relative to the client clock.
+- **Bounded fallback**: when the header is absent, unparseable, or in the past, the client falls back to a bounded default backoff so retries never spin or wait indefinitely.
+- **Preserved behavior**: non-retryable errors (e.g. `400`, `401`, `403`, `404`) and successful responses are handled exactly as before — no retry delay is applied.
+- **Safe across changes**: pending retry timers are cancelled and retry state is reset on account changes and network changes, so a stale retry can never fire against a different account or network.
+- **No sensitive data in diagnostics**: retry diagnostics report only the status code and the computed delay — never credentials, signing material, private payloads, or sensitive account data.
