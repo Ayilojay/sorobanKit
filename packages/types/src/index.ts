@@ -109,3 +109,47 @@ export interface PaymentSummaryValidation {
   /** Recovery choices relevant to the current validation state. */
   recovery: RecoveryChoice[];
 }
+
+/**
+ * Submitted vs. finalized payment states (issue #537):
+ *
+ * A payment moves through two distinct client-visible states that must not be
+ * conflated:
+ *
+ * - `submitted`: the payment has been broadcast/accepted by the network (or
+ *   submitted to the backend) but is not yet confirmed. It may still fail,
+ *   be dropped, or be replaced. Clients must not treat a submitted payment as
+ *   settled and must not present it as final in payment history.
+ * - `finalized`: the payment is confirmed and irreversible. Only finalized
+ *   payments are settled and may be shown as completed.
+ *
+ * `PaymentState` is the single source of truth for this distinction. Clients
+ * should derive UI and history grouping from `state` rather than inferring
+ * finality from the presence of a transaction hash or a successful submit
+ * response. Transitions are monotonic: `submitted` may become `finalized` or
+ * `failed`, and `finalized`/`failed` are terminal.
+ */
+export type PaymentState = 'submitted' | 'finalized' | 'failed';
+
+/**
+ * Client-side payment record carrying the submitted/finalized distinction.
+ *
+ * `submittedAt` is set when the payment is accepted for broadcast; `finalizedAt`
+ * is set only once the payment is confirmed. `failureReason` is an actionable,
+ * user-safe message and must never contain credentials, signing material, or
+ * private payloads.
+ */
+export interface PaymentRecord {
+  /** Stable identifier for the payment. */
+  id: string;
+  /** Current lifecycle state; single source of truth for finality. */
+  state: PaymentState;
+  /** Destination context the payment was authorized against. */
+  context: DestinationContext;
+  /** ISO timestamp when the payment was submitted, if submitted. */
+  submittedAt?: string;
+  /** ISO timestamp when the payment was finalized, if finalized. */
+  finalizedAt?: string;
+  /** Actionable, user-safe reason when the payment failed. */
+  failureReason?: string;
+}

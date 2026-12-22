@@ -72,6 +72,17 @@ If the page is reloaded while a payment is in flight, the dashboard restores pro
 - **No resubmission**: resuming performs a read-only status lookup against the server using the stored reference. The payment is never re-sent on reload.
 - **Cleared on completion or mismatch**: the reference is removed once the operation reaches a terminal state (success or failure), or when it is invalid, unreadable, or does not match the current account/network.
 
+## Submitted vs. finalized payment states
+
+Payment history and dashboard state distinguish a payment that has been **submitted** from one that is **finalized**. These are separate states and are never collapsed into a single "pending" or "complete" indicator.
+
+- **Submitted**: the transaction has been signed and broadcast to the network, but finality has not yet been confirmed. Submitted payments are shown as in-flight and are not treated as settled.
+- **Finalized**: the network has confirmed finality for the transaction. Only finalized payments are treated as settled in balances and history totals.
+- **Single source of truth**: the state is derived from the server's payment status response; the client does not infer finality from local timing or optimistic updates. A submitted payment transitions to finalized only when the server reports finality.
+- **Account and network changes**: if the connected account or network changes while a payment is submitted, the in-flight state is not carried over to the new context. The payment remains visible in history under the account and network it was submitted on, and status lookups resume only when that account and network are active again.
+- **Slow, failed, and retried requests**: status lookups that are slow or fail leave the payment in its last known state (submitted) and surface an actionable, retryable error. Retries re-query the server status and never resubmit the transaction. Invalid or unreadable status responses are treated as an error rather than guessed as finalized.
+- **Diagnostics**: errors and diagnostics for submitted/finalized transitions never include credentials, signing material, private payloads, or sensitive account data.
+
 ## Dashboard summary layout
 
 Users can choose how the dashboard summary is laid out. The choice is a display-only preference and never changes payment data or signing behavior.
@@ -91,25 +102,6 @@ npm run build
 
 ## Sticky payment summary on long mobile forms
 
-Long payment forms keep a compact payment summary visible while the user scrolls, so the financial state, recipient identity, and recovery choices stay in view until the payment is submitted.
+Long payment forms keep a compact payment summary visible while
 
-- **What stays visible**: the summary shows the amount and asset, the resolved recipient identity (primary username, with the alias used for lookup when applicable), the current financial state (for example draft, simulated, or pending), and the available recovery choices (such as retry or refresh context). It is derived from the same resolved payment draft used for simulation and signing — there is no second source of truth.
-- **Mobile behavior**: on small viewports the summary is pinned to the top of the form viewport while the form scrolls beneath it. It collapses to a compact single-line bar when the form is scrolled and expands when the user returns to the top, so it never covers the active input.
-- **Desktop behavior**: on larger viewports the summary remains in its existing position in the form layout; no sticky behavior is applied, preserving the current desktop experience.
-- **Boundary and invalid input**: if the recipient cannot be resolved to a primary username, or the amount/asset is missing or malformed, the summary shows an actionable message instead of a partial or guessed value, and signing stays blocked.
-- **Failure and recovery**: if the summary cannot be derived (for example the draft becomes stale after a network change or edit), it surfaces the recovery choices (refresh context or retry) and never displays credentials, signing material, or private payloads.
-- **Accessibility**: the pinned summary is exposed as a labeled region so assistive technology users can reach it without scrolling back to the top of the form.
-
-Validation:
-
-```bash
-npm run test -- --run src/payment
-npm run lint
-npm run build
-```
-
-## Theming (light / dark)
-
-The dashboard ships accessible design tokens for both a light and a dark theme and 
-
-/* … truncated 1214 chars — edit only what you need near the top … */
+/* … truncated 1962 chars — edit only what you need near the top … */
