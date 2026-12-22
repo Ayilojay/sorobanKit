@@ -77,6 +77,58 @@ services:
       # audited override.
       - key: CANARY_AUTO_ROLLBACK
         value: "true"
+      # Dashboard release pipeline. After a revision is deployed, the release
+      # pipeline runs a smoke check against the new revision before it is
+      # considered healthy. If the smoke check fails, the deployment is rolled
+      # back to the previous revision automatically (see
+      # DASHBOARD_ROLLBACK_ON_SMOKE_FAILURE). Smoke-check output is redacted:
+      # credentials, tokens and private payloads are never written to logs.
+      #
+      # Base URL used by the smoke check; defaults to the service's own URL.
+      - key: DASHBOARD_SMOKE_BASE_URL
+        value: https://stellar-tags-api.onrender.com
+      # Paths probed by the smoke check (comma-separated, relative to the base
+      # URL). Each must return a 2xx status for the check to pass.
+      - key: DASHBOARD_SMOKE_PATHS
+        value: /health/ready,/health/live
+      # Per-request timeout (ms) for each smoke-check probe.
+      - key: DASHBOARD_SMOKE_TIMEOUT_MS
+        value: "5000"
+      # Number of attempts per probe before the smoke check is considered
+      # failed. Retries use exponential backoff capped by
+      # DASHBOARD_SMOKE_RETRY_BACKOFF_MS.
+      - key: DASHBOARD_SMOKE_RETRIES
+        value: "3"
+      # Base delay (ms) between smoke-check retries.
+      - key: DASHBOARD_SMOKE_RETRY_BACKOFF_MS
+        value: "1000"
+      # When true, a failed smoke check rolls the deployment back to the
+      # previous revision automatically; when false, the release is marked
+      # failed and awaits an operator decision. Rollbacks are audited.
+      - key: DASHBOARD_ROLLBACK_ON_SMOKE_FAILURE
+        value: "true"
+      # Environment configuration drift gate. Before a revision is promoted,
+      # the effective environment configuration of each deploy target is
+      # compared against the declared configuration (this file plus the
+      # target's overrides). Drift is reported with variable names and
+      # non-sensitive metadata only; values of secret variables are never
+      # emitted. When the gate is enabled, drift blocks promotion.
+      #
+      # Comma-separated list of deploy targets to compare (e.g. staging,production).
+      - key: DRIFT_DEPLOY_TARGETS
+        value: staging,production
+      # When true, detected drift fails the release gate; when false, drift is
+      # reported as a warning only.
+      - key: DRIFT_GATE_ENABLED
+        value: "true"
+      # Variables that are allowed to differ between deploy targets without
+      # being reported as drift (comma-separated).
+      - key: DRIFT_ALLOWED_VARIABLES
+        value: DATABASE_URL,DASHBOARD_SMOKE_BASE_URL
+      # Variables whose values must never be included in drift diagnostics
+      # (comma-separated). Only their presence/absence is reported.
+      - key: DRIFT_REDACTED_VARIABLES
+        value: DATABASE_URL
       - key: DATABASE_URL
         fromDatabase:
           name: stellar-tags-db
