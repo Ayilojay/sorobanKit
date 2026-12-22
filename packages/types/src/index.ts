@@ -102,6 +102,45 @@ export interface RecoveryChoice {
 }
 
 /**
+ * Human-readable fee breakdown (issue #545):
+ *
+ * Payments can carry multiple fee components (e.g. network fee, service fee,
+ * or a fee waiver). Rather than showing a single opaque total, clients render
+ * each component as a labeled line item so users can understand how the total
+ * fee was calculated before signing.
+ *
+ * - `label` is user-facing copy describing the component (e.g. "Network fee").
+ * - `amount` is the component amount as a decimal string to avoid precision
+ *   loss, matching `DestinationContext.amount`.
+ * - `asset` is the asset or currency identifier for the component.
+ * - `note` is optional, user-safe explanatory copy (e.g. why a fee was waived).
+ *
+ * `FeeBreakdown.total` is the sum of the line items and is the single source
+ * of truth for the total fee; clients must not recompute or display a
+ * different total. When the breakdown is unavailable or invalid, clients must
+ * surface an actionable, user-safe message and must not request a signature.
+ */
+export interface FeeLineItem {
+  /** User-facing label describing the fee component. */
+  label: string;
+  /** Component amount as a decimal string to avoid precision loss. */
+  amount: string;
+  /** Asset or currency identifier for the component. */
+  asset: string;
+  /** Optional, user-safe explanation for the component. */
+  note?: string;
+}
+
+export interface FeeBreakdown {
+  /** Individual fee components that make up the total. */
+  items: FeeLineItem[];
+  /** Total fee as a decimal string; sum of `items`. */
+  total: string;
+  /** Asset or currency identifier for the total. */
+  asset: string;
+}
+
+/**
  * Payment summary visibility in long mobile forms (issue #558):
  *
  * Long payment forms on mobile can scroll the destination context out of
@@ -150,135 +189,44 @@ export interface PaymentSummaryValidation {
 }
 
 /**
- * Actionable payment states used to group the dashboard summary (issue #543):
+ * Browser share action for payment receipts (issue #524):
  *
- * The dashboard summary groups payment items by the action a user can take
- * next, rather than by raw status strings. Each state maps to a clear
- * financial meaning and a set of recovery choices so the summary stays
- * actionable on both mobile and desktop.
+ * Payment receipts can be shared through the browser's Web Share API when
+ * available. The shared payload is derived from the receipt and must be
+ * scoped to the currently selected account and network so stale receipt data
+ * is never shared after an account or network change.
  *
- * - `action_required` — the payment needs user input or confirmation before
- *   it can proceed (e.g. missing destination context or signature).
- * - `pending` — the payment has been submitted and is awaiting network
- *   confirmation; no user action is required yet.
- * - `recoverable` — the payment failed in a way the user can retry or recover
- *   from using the provided recovery choices.
- * - `completed` — the payment settled successfully; no further action.
- * - `failed` — the payment failed terminally and cannot be retried without
- *   starting a new payment.
+ * - `title` and `text` are user-facing copy describing the receipt.
+ * - `url` is an optional link to the receipt; it must not embed credentials,
+ *   signing material, or private payloads.
+ * - `accountId` and `network` identify the scope the receipt belongs to so
+ *   clients can discard the payload if the selection changes before sharing.
+ *
+ * Sharing must never include credentials, signing material, private payloads,
+ * or sensitive account data. When the Web Share API is unavailable, clients
+ * should fall back to copying the same safe payload.
  */
-export type ActionablePaymentState =
-  | 'action_required'
-  | 'pending'
-  | 'recoverable'
-  | 'completed'
-  | 'failed';
+export interface PaymentReceiptSharePayload {
+  /** User-facing title for the shared receipt. */
+  title: string;
+  /** User-facing text describing the receipt; must be free of sensitive data. */
+  text: string;
+  /** Optional link to the receipt; must not embed credentials or private payloads. */
+  url?: string;
+  /** Account the receipt belongs to; used to discard stale payloads. */
+  accountId: string;
+  /** Network the receipt belongs to; used to discard stale payloads. */
+  network: string;
+}
 
 /**
- * A single payment item rendered in the grouped dashboard summary. It carries
- * the recipient identity, financial state, and recovery choices so the
- * summary can present them unambiguously without becoming a second source of
- * truth.
+ * Outcome of a browser share action for a payment receipt. `status`
+ * distinguishes a completed share from a user cancellation, an unsupported
+ * browser, or a failed share so clients can present actionable guidance.
  */
-export interface DashboardSummaryItem {
-  /** Stable identifier for the payment item. */
-  id: string;
-  /** Actionable state used to group this item in the summary. */
-  state: ActionablePaymentState;
-  /** Resolved recipient identity for the payment. */
-  recipient: UsernameIdentity;
-  /** Amount as a decimal string to avoid precision loss. */
-  amount: string;
-  /** Asset identity for the payment; match on identity, not ticker alone. */
-  asset: AssetIdentity;
-  /** Recovery choices available for this item, if any. */
-  recovery: RecoveryChoice[];
-  /** Actionable, user-safe message describing the current state. */
+export interface PaymentReceiptShareResult {
+  /** Result status of the share action. */
+  status: 'shared' | 'cancelled' | 'unsupported' | 'error';
+  /** Actionable, user-safe message describing the outcome when not shared. */
   message?: string;
-}
-
-/**
- * A group of dashboard summary items sharing the same actionable payment
- * state. Groups are ordered by actionability so the most urgent states appear
- * first on both mobile and desktop.
- */
-export interface DashboardSummaryGroup {
-  /** Actionable state shared by every item in this group. */
-  state: ActionablePaymentState;
-  /** User-facing label for the group. */
-  label: string;
-  /** Items in this group, preserving their relative order. */
-  items: DashboardSummaryItem[];
-}
-
-/**
- * Grouped dashboard summary (issue #543). `groups` contains only non-empty
- * groups, ordered by actionability, and `total` is the number of items across
- * all groups. Clients render `groups` directly so financial state, recipient
- * identity, and recovery choices stay clear on mobile and desktop.
- */
-export interface DashboardSummary {
-  /** Non-empty groups ordered by actionability. */
-  groups: DashboardSummaryGroup[];
-  /** Total number of items across all groups. */
-  total: number;
-}
-
-/**
- * Presentation metadata for each actionable payment state, in the order
- * groups should be rendered. Kept here so clients do not duplicate labels or
- * ordering rules.
- */
-export const ACTIONABLE_PAYMENT_STATE_ORDER: ActionablePaymentState[] = [
-  'action_required',
-  'recoverable',
-  'pending',
-  'failed',
-  'completed',
-];
-
-/** User-facing labels for each actionable payment state. */
-export const ACTIONABLE_PAYMENT_STATE_LABELS: Record<ActionablePaymentState, string> = {
-  action_required: 'Action required',
-  recoverable: 'Needs recovery',
-  pending: 'Pending',
-  failed: 'Failed',
-  completed: 'Completed',
-};
-
-/**
- * Group dashboard summary items by actionable payment state (issue #543).
- *
- * Items are bucketed by `state`, empty groups are omitted, and groups are
- * ordered by `ACTIONABLE_PAYMENT_STATE_ORDER` so the most actionable states
- * appear first. Item order within each group is preserved. This is a pure
- * presentation helper over the existing items and does not introduce a second
- * source of truth.
- */
-export function groupDashboardSummary(
-  items: DashboardSummaryItem[],
-): DashboardSummary {
-  const buckets = new Map<ActionablePaymentState, DashboardSummaryItem[]>();
-  for (const item of items) {
-    const bucket = buckets.get(item.state);
-    if (bucket) {
-      bucket.push(item);
-    } else {
-      buckets.set(item.state, [item]);
-    }
-  }
-
-  const groups: DashboardSummaryGroup[] = [];
-  for (const state of ACTIONABLE_PAYMENT_STATE_ORDER) {
-    const bucket = buckets.get(state);
-    if (bucket && bucket.length > 0) {
-      groups.push({
-        state,
-        label: ACTIONABLE_PAYMENT_STATE_LABELS[state],
-        items: bucket,
-      });
-    }
-  }
-
-  return { groups, total: items.length };
 }
