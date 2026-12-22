@@ -1,8 +1,75 @@
+import { createHash } from 'node:crypto'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, relative, sep } from 'node:path'
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import { nodePolyfills } from 'vite-plugin-node-polyfills'
 import { visualizer } from 'rollup-plugin-visualizer'
 import { VitePWA } from 'vite-plugin-pwa'
+
+// Release manifest (#597). The production build emits a versioned output
+// directory plus `release-manifest.json` describing the build so the deploy
+// script can validate the artifact and publish it atomically. The manifest
+// contains only public build metadata (version, build id, asset path -> hash);
+// it never includes environment values, credentials, or signing material.
+const RELEASE_MANIFEST_FILENAME = 'release-manifest.json'
+
+function sha256Hex(buffer) {
+  return createHash('sha256').update(buffer).digest('hex')
+}
+
+function listFilesRecursive(dir) {
+  const out = []
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry)
+    const stats = statSync(full)
+    if (stats.isDirectory()) {
+      out.push(...listFilesRecursive(full))
+    } else if (stats.isFile()) {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+// Emits `release-manifest.json` into the build output directory after the
+// bundle has been written. Asset paths are recorded relative to the output
+// root with forward slashes so the manifest is portable across platforms.
+function releaseManifestPlugin({ version, buildId }) {
+  let outDir = 'dist'
+  let root = process.cwd()
+  return {
+    name: 'dashboard-release-manifest',
+    apply: 'build',
+    configResolved(config) {
+      outDir = config.build.outDir
+      root = config.root
+    },
+    closeBundle() {
+      const absoluteOutDir = join(root, outDir)
+      const assets = {}
+      for (const file of listFilesRecursive(absoluteOutDir)) {
+        const relPath = relative(absoluteOutDir, file).split(sep).join('/')
+        if (relPath === RELEASE_MANIFEST_FILENAME) continue
+        assets[relPath] = sha256Hex(readFileSync(file))
+      }
+      const manifest = {
+        version,
+        buildId,
+        generatedAt: new Date().toISOString(),
+        assets,
+      }
+      const target = join(absoluteOutDir, RELEASE_MANIFEST_FILENAME)
+      // Written synchronously so the file is present before the build
+      // process exits and the deploy script can validate it.
+      // eslint-disable-next-line no-sync
+      require('node:fs').writeFileSync(
+        target,
+        `${JSON.stringify(manifest, null, 2)}\n`,
+      )
+    },
+  }
+}
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
@@ -12,6 +79,23 @@ export default defineConfig(({ mode }) => {
   // served from the domain root; set VITE_BASE_PATH (e.g. '/app/') to
   // deploy under a subdirectory without changing any code.
   const base = env.VITE_BASE_PATH || '/'
+
+  // Release identity for the versioned output directory and manifest (#597).
+  // `VITE_RELEASE_VERSION` is the operator-supplied release version (e.g. the
+  // git tag); `VITE_BUILD_ID` identifies a single build. Both are public
+  // metadata and are never derived from secrets.
+  const releaseVersion = env.VITE_RELEASE_VERSION || '0.0.0'
+  const buildId =
+    env.VITE_BUILD_ID ||
+    `${releaseVersion}-${new Date().toISOString().replace(/[:.]/g, '-')}`
+
+  // Production builds are written to a versioned directory so a new release
+  // never overwrites the assets of the currently served one; the deploy
+  // script publishes the directory atomically. Non-production modes keep the
+  // default `dist` output so local tooling is unaffected.
+  const outDir =
+    mode === 'production' ? `dist/releases/${buildId}` : 'dist'
+=======
 
   // Normalise the base path into a start_url that always begins and ends with
   // a slash so the manifest resolves correctly when deployed under a
@@ -29,6 +113,9 @@ export default defineConfig(({ mode }) => {
     base,
     plugins: [
       react(),
+      // Emit the release manifest alongside the bundle for atomic deploys.
+      mode === 'production' &&
+        releaseManifestPlugin({ version: releaseVersion, buildId }),
       nodePolyfills({
         // The generated contract bindings (packages/types) import "buffer"
         // directly; resolving it to the real npm package (hoisted by npm)
@@ -164,6 +251,18 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       chunkSizeWarningLimit: 1100,
+      // Versioned output directory for production builds (#597).
+      outDir,
+      // Content-hashed asset filenames so every release gets immutable,
+      // cache-busting URLs and the manifest can map path -> hash.
+      assetsDir: 'assets',
+      rollupOptions: {
+        output: {
+          entryFileNames: 'assets/[name]-[hash].js',
+          chunkFileNames: 'assets/[name]-[hash].js',
+          assetFileNames: 'assets/[name]-[hash][extname]',
+        },
+      },
       // Per-route JS/asset performance budgets (#450) are enforced by
       // `scripts/check-bundle-budget.mjs`, run after `vite build` in the
       // `build:budget` npm script. The manifest emitted here is the input to

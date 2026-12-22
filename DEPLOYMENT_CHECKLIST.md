@@ -207,37 +207,37 @@ environments only to keep rotation procedures tested and current.
       (not their values), the target environment, timestamps, and outcome, and
       that no credential material appears in logs or artifacts.
 
-## Canary Rollout (Backend)
+## Production Dashboard Security Headers (#592)
 
-- [ ] Deploy the new backend digest to the canary slice first (documented
-      traffic percentage) and hold the rest on the current stable digest.
-- [ ] Observe the canary for the full evaluation window before promoting.
-- [ ] Confirm user-visible indicators stay within policy thresholds (latency
-      and error-rate thresholds as documented). If any threshold is breached,
-      promotion must halt and the backend must roll back automatically to the
-      previous stable digest.
-- [ ] Any manual override of the canary gate must be recorded in the audit log
-      with the operator, reason, and timestamp.
-- [ ] Confirm the automatic rollback completed and the stable digest is serving
-      all traffic before closing the deployment.
+After every production dashboard deploy, verify the live response headers
+before declaring the release healthy. Run the check against the production
+dashboard URL (no credentials are required or sent):
 
-## Post-Deployment
+```sh
+curl -sS -D - -o /dev/null "$PRODUCTION_DASHBOARD_URL" \
+  | grep -iE '^(strict-transport-security|x-content-type-options|x-frame-options|content-security-policy|referrer-policy|permissions-policy):'
+```
 
-- [ ] Verify the deployed version/commit and image digest match the intended
-      release and the recorded deployment identity
-- [ ] Confirm the post-deploy smoke-check results are published and keyed by
-      the deployment ID, and that the on-chain WASM hash matches the release
-      manifest
-- [ ] Monitor logs and metrics for errors
-- [ ] Notify the team that the deployment is complete
-- [ ] If a rollback is required, follow the rollback procedure in the relevant
-      runbook under `docs/runbooks/` rather than improvising steps
+- [ ] **Success path:** the response includes all required headers with
+      acceptable values:
+      - `Strict-Transport-Security` with `max-age` ≥ 31536000 and `includeSubDomains`
+      - `X-Content-Type-Options: nosniff`
+      - `X-Frame-Options: DENY` (or a `frame-ancestors` directive in CSP)
+      - `Content-Security-Policy` present and not containing `unsafe-eval`
+      - `Referrer-Policy` set to a restrictive value (e.g. `strict-origin-when-cross-origin`)
+      - `Permissions-Policy` present
+- [ ] **Redirects:** follow redirects (`curl -sSL`) and verify the headers are
+      present on the final `200` response, not only on the `301`/`302` hop.
+- [ ] **Missing or weak headers fail visibly:** if any required header is
+      missing, malformed, or weaker than the values above, treat the deploy as
+      failed — do not mark the release healthy. Record which header failed and
+      the observed value (headers only; never paste cookies, tokens, or response
+      bodies) and escalate to the release owner.
+- [ ] **Recovery:** if verification fails, roll back to the last known-good
+      digest (see *Build Once, Promote by Digest*) or fix the header
+      configuration and redeploy, then re-run the verification above until it
+      passes.
 
-## Local Development Bootstrap
-
-- [ ] For local verification, use the one-command bootstrap
-      (`scripts/bootstrap.sh` or the documented `make bootstrap` target) instead
-      of manual service setup. It validates tool versions, starts isolated
-      services, applies migrations, and reports readiness, and fails with
-      actionable prerequisite messages. It must never target production
-      resources.
+> Diagnostics from this check must contain only header names and values. Do
+> not include request cookies, authorization headers, or response payloads in
+> tickets, logs, or incident reports.

@@ -40,6 +40,37 @@ const requiredScopeForRequest = ({ method, path }) => {
   return policy?.scope ?? null;
 };
 
+const DEFAULT_RATE_LIMIT_POLICY = Object.freeze({
+  requestsPerWindow: 60,
+  windowSeconds: 60,
+  burst: 10,
+  enabled: true,
+});
+
+const toPositiveInteger = (value, fallback) => {
+  const parsed = typeof value === 'string' ? Number(value) : value;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const normalizeRateLimitPolicy = (policy) => {
+  const source = policy && typeof policy === 'object' ? policy : {};
+  return {
+    requestsPerWindow: toPositiveInteger(
+      source.requestsPerWindow,
+      DEFAULT_RATE_LIMIT_POLICY.requestsPerWindow,
+    ),
+    windowSeconds: toPositiveInteger(
+      source.windowSeconds,
+      DEFAULT_RATE_LIMIT_POLICY.windowSeconds,
+    ),
+    burst: toPositiveInteger(source.burst, DEFAULT_RATE_LIMIT_POLICY.burst),
+    enabled:
+      typeof source.enabled === 'boolean'
+        ? source.enabled
+        : DEFAULT_RATE_LIMIT_POLICY.enabled,
+  };
+};
+
 const getRequestApiKey = (req) => {
   const headerKey = req.headers['x-api-key'];
   const queryKey = req.query?.api_key;
@@ -75,6 +106,7 @@ const apiKeyAuthentication = async (req, res, next) => {
         predecessorId: null,
         successorId: null,
         overlapExpiresAt: null,
+        rateLimitPolicy: normalizeRateLimitPolicy(null),
       };
       return next();
     }
@@ -102,6 +134,9 @@ const apiKeyAuthentication = async (req, res, next) => {
       predecessorId: record.predecessorId ?? null,
       successorId: record.successorId ?? null,
       overlapExpiresAt: record.overlapExpiresAt ?? null,
+      rateLimitPolicy: normalizeRateLimitPolicy(
+        record.rateLimitPolicy ?? record.rateLimit,
+      ),
     };
     return next();
   } catch (err) {
@@ -138,7 +173,9 @@ const apiKeyScopeMiddleware = (req, res, next) => {
 
 module.exports = {
   API_KEY_SCOPE_POLICY,
+  DEFAULT_RATE_LIMIT_POLICY,
   normalizeApiPath,
+  normalizeRateLimitPolicy,
   requiredScopeForRequest,
   getRequestApiKey,
   apiKeyAuthentication,

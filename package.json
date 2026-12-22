@@ -1,8 +1,8 @@
 {
-  "name": "stellar-defi-backend",
+  "name": "handsoff",
   "version": "1.0.0",
-  "description": "Backend API for Stellar DeFi application",
-  "main": "src/index.js",
+  "private": true,
+  "description": "Handsoff workspace",
   "scripts": {
     "start": "npm --prefix stellar-payment-platform start",
     "lint": "eslint .",
@@ -12,6 +12,7 @@
     "generate:fixtures": "node scripts/generate-fixtures.js",
     "test:unit": "npm --prefix stellar-payment-platform test -- --testPathPattern=tests/unit --passWithNoTests",
     "test:integration": "bash tests/integration/run.sh",
+    "test:integration:schema": "node scripts/ci/integration-schema.js",
     "test:property": "jest --config jest.property.config.js",
     "test:ci-tooling": "jest --config jest.ci-tooling.config.js",
     "test:all": "npm run test:ci-tooling && npm test --workspace=payment-dashboard && npm test --workspace=stellar-payment-platform && cd payment_router && cargo test",
@@ -21,6 +22,7 @@
     "ci:check-pinned-images": "node scripts/ci/check-pinned-images.js",
     "ci:check-required-checks": "node scripts/ci/check-required-checks.js",
     "ci:check": "npm run ci:check-actions && npm run ci:check-concurrency && npm run ci:check-lockfiles && npm run ci:check-pinned-images && npm run ci:check-required-checks",
+    "ci:shard-tests": "node scripts/ci/shard-tests.js",
     "provenance:generate": "node scripts/provenance/generate.js",
     "provenance:verify": "node scripts/provenance/verify.js",
     "image:sign": "node scripts/image/sign.js",
@@ -46,12 +48,6 @@
     "supertest": "^7.0.0"
   },
   "engines": {
-    "node": ">=18.0.0"
-  },
-  "jest": {
-    "testEnvironment": "node",
-    "testMatch": ["**/tests/**/*.test.js"],
-    "collectCoverageFrom": ["src/**/*.js", "!src/index.js"],
-    "setupFilesAfterEach": ["<rootDir>/tests/setup.js"]
+    "node": ">=18"
   }
 }

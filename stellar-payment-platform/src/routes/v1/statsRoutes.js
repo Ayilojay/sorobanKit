@@ -7,6 +7,7 @@ const { logger } = require('../../logger');
 const { asyncHandler } = require('../../middleware/asyncHandler');
 const { getCachedStats } = require('../../cache/statsCache');
 const { fetchAdminStats } = require('../../services/statsService');
+const { withRequestDeadline, isDeadlineExceededError } = require('../../utils/requestDeadline');
 
 module.exports = (redisClient) => {
   const router = express.Router();
@@ -25,9 +26,19 @@ module.exports = (redisClient) => {
  */
   router.get('/stats', etagCache, asyncHandler(async (req, res, next) => {
     try {
-      const stats = await getCachedStats(redisClient, () => fetchAdminStats(prisma, poolGet));
+      const stats = await withRequestDeadline(
+        () => getCachedStats(redisClient, () => fetchAdminStats(prisma, poolGet)),
+        { req, route: 'GET /stats' }
+      );
       return res.status(200).json(stats);
     } catch (error) {
+      if (isDeadlineExceededError(error)) {
+        logger.warn(
+          `[Correlation ID: ${req.correlationId}] Stats endpoint deadline exceeded`,
+          { route: 'GET /stats', timeoutMs: error.timeoutMs }
+        );
+        return next(error);
+      }
       logger.error(`[Correlation ID: ${req.correlationId}] Stats endpoint error`, error);
       const statsError = new Error('Failed to retrieve platform statistics', { cause: error });
       statsError.statusCode = 500;
@@ -92,15 +103,25 @@ module.exports = (redisClient) => {
         periodExpression = "DATE_TRUNC('day', created_at)";
       }
 
-      const rows = await poolGet(
-        `SELECT ${periodExpression} AS period, COUNT(*) AS count
-         FROM routing_events
-         GROUP BY period
-         ORDER BY period ASC`
+      const rows = await withRequestDeadline(
+        () => poolGet(
+          `SELECT ${periodExpression} AS period, COUNT(*) AS count
+           FROM routing_events
+           GROUP BY period
+           ORDER BY period ASC`
+        ),
+        { req, route: 'GET /admin/stats/routing' }
       );
 
       return res.status(200).json({ groupBy: groupBy || 'day', weekStart, periods: rows });
     } catch (error) {
+      if (isDeadlineExceededError(error)) {
+        logger.warn(
+          `[Correlation ID: ${req.correlationId}] Admin stats routing endpoint deadline exceeded`,
+          { route: 'GET /admin/stats/routing', timeoutMs: error.timeoutMs }
+        );
+        return next(error);
+      }
       logger.error(`[Correlation ID: ${req.correlationId}] Admin stats routing endpoint error`, error);
       const statsError = new Error('Failed to retrieve routing statistics', { cause: error });
       statsError.statusCode = 500;

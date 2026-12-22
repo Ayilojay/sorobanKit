@@ -142,6 +142,80 @@ function prepareMetadataForRead(metadata) {
 }
 
 /**
+ * Pagination defaults and bounds for history views (wallets, API data, and
+ * payment history). Clients may request a custom page size within these
+ * bounds; out-of-range or invalid values are clamped to the nearest valid
+ * value so a bad request never fails the whole history view.
+ */
+const DEFAULT_PAGE_SIZE = 20;
+const MIN_PAGE_SIZE = 1;
+const MAX_PAGE_SIZE = 100;
+
+/**
+ * Normalize a requested page size into a safe integer within
+ * [MIN_PAGE_SIZE, MAX_PAGE_SIZE]. Invalid, missing, or non-numeric input
+ * falls back to DEFAULT_PAGE_SIZE.
+ *
+ * @param {number|string|null|undefined} requested
+ * @returns {number}
+ */
+function normalizePageSize(requested) {
+  if (requested === null || requested === undefined || requested === '') {
+    return DEFAULT_PAGE_SIZE;
+  }
+  const parsed = typeof requested === 'number' ? requested : Number(requested);
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_PAGE_SIZE;
+  }
+  const size = Math.trunc(parsed);
+  if (size < MIN_PAGE_SIZE) {
+    return MIN_PAGE_SIZE;
+  }
+  if (size > MAX_PAGE_SIZE) {
+    return MAX_PAGE_SIZE;
+  }
+  return size;
+}
+
+/**
+ * Normalize a requested page number into a positive integer (>= 1).
+ * Invalid or missing input falls back to page 1.
+ *
+ * @param {number|string|null|undefined} requested
+ * @returns {number}
+ */
+function normalizePage(requested) {
+  if (requested === null || requested === undefined || requested === '') {
+    return 1;
+  }
+  const parsed = typeof requested === 'number' ? requested : Number(requested);
+  if (!Number.isFinite(parsed)) {
+    return 1;
+  }
+  const page = Math.trunc(parsed);
+  return page < 1 ? 1 : page;
+}
+
+/**
+ * Build Prisma pagination arguments from a requested page size and page.
+ *
+ * @param {Object} [options]
+ * @param {number|string} [options.pageSize]
+ * @param {number|string} [options.page]
+ * @returns {{ take: number, skip: number, page: number, pageSize: number }}
+ */
+function buildPagination(options = {}) {
+  const pageSize = normalizePageSize(options.pageSize);
+  const page = normalizePage(options.page);
+  return {
+    take: pageSize,
+    skip: (page - 1) * pageSize,
+    page,
+    pageSize,
+  };
+}
+
+/**
  * Time-based partitioning helpers for high-volume history tables.
  *
  * Payment and webhook history grow without bound and are almost always queried
@@ -238,128 +312,28 @@ function buildDropPartitionSql(date, options = {}) {
   }
 
   const partitionName = formatPartitionName(start, parent);
-  return `DROP TABLE IF EXISTS ${partitionName};`;
+  return (
+    `ALTER TABLE ${parent} DETACH PARTITION ${partitionName}; ` +
+    `DROP TABLE IF EXISTS ${partitionName};`
+  );
 }
 
-/**
- * Persist a single activity log entry.
- * @param {ActivityEvent} event
- * @returns {Promise<Object>}
- */
-async function log(event) {
-  return prisma.activityLog.create({
-    data: {
-      userId: event.userId,
-      action: event.action,
-      entityType: event.entityType,
-      entityId: event.entityId,
-      metadata: prepareMetadataForWrite(event.metadata),
-    },
-  });
-}
-
-/**
- * Persist multiple activity log entries in a single Prisma call.
- * @param {ActivityEvent[]} events
- * @returns {Promise<{ count: number }>}
- */
-async function logMany(events) {
-  if (!Array.isArray(events) || events.length === 0) {
-  return { count: 0 };
-  }
-
-  return prisma.activityLog.createMany({
-    data: events.map((event) => ({
-      userId: event.userId,
-      action: event.action,
-      entityType: event.entityType,
-      entityId: event.entityId,
-      metadata: prepareMetadataForWrite(event.metadata),
-    })),
-    skipDuplicates: false,
-  });
-}
-
-/**
- * Fetch a page of activity logs for a user.
- *
- * Supports two pagination strategies:
- * - Cursor-based (preferred for large, time-ordered tables): pass `cursor`
- *   (the last seen `id`) to fetch the next page after that ID. This avoids
- *   the large `skip` scans that make deep offset pagination slow.
- * - Offset-based (backward compatible): used when no `cursor` is provided.
- *
- * @param {string} userId
- * @param {Object} [options]
- * @param {number} [options.page=1]
- * @param {number} [options.limit=20]
- * @param {string} [options.cursor] last seen activity log id
- * @returns {Promise<{ data: Object[], total: number, page: number, limit: number, totalPages: number, nextCursor: string|null }>}
- */
-async function listByUser(userId, options = {}) {
-  const page = Math.max(1, Number.parseInt(options.page, 10) || 1);
-  const limit = Math.max(1, Number.parseInt(options.limit, 10) || 20);
-  const cursor = options.cursor || null;
-
-  const where = { userId };
-
-  if (cursor) {
-    // Cursor-based pagination: fetch the page after the given id.
-    const rows = await prisma.activityLog.findMany({
-      where,
-      orderBy: { id: 'desc' },
-      take: limit + 1,
-      cursor: { id: cursor },
-      skip: 1,
-    });
-
-    const hasMore = rows.length > limit;
-    const data = hasMore ? rows.slice(0, limit) : rows;
-    const nextCursor = hasMore ? data[data.length - 1].id : null;
-
-    const total = await prisma.activityLog.count({ where });
-
-    return {
-      data: data.map((row) => ({ ...row, metadata: prepareMetadataForRead(row.metadata) })),
-      total,
-      page,
-      limit,
-      totalPages: Math.ceil(total / limit),
-      nextCursor,
-    };
-  }
-
-  // Offset-based pagination: retained for clients without a cursor.
-  const [data, total] = await Promise.all([
-    prisma.activityLog.findMany({
-      where,
-      orderBy: { id: 'desc' },
-      skip: (page - 1) * limit,
-      take: limit,
-    }),
-    prisma.activityLog.count({ where }),
-  ]);
-
-  const nextCursor = data.length === limit ? data[data.length - 1].id : null;
-
-  return {
-    data: data.map((row) => ({ ...row, metadata: prepareMetadataForRead(row.metadata) })),
-    total,
-    page,
-    limit,
-    totalPages: Math.ceil(total / limit),
-    nextCursor,
-  };
-}
-
-/**
- * Default retention window (in days) for completed timelock and accounting
- * records. Records younger than this are kept for audit purposes.
- */
-const DEFAULT_RETENTION_DAYS = 90;
-
-/**
- * Default maximum number of records removed in a single cleanup run. Cleanup
- * is always bounded so a single invocation 
-
-/* … truncated 4474 chars — edit only what you need near the top … */
+module.exports = {
+  prisma,
+  CURRENT_METADATA_VERSION,
+  METADATA_VERSION_KEY,
+  validateMetadata,
+  upgradeMetadata,
+  prepareMetadataForWrite,
+  prepareMetadataForRead,
+  DEFAULT_PAGE_SIZE,
+  MIN_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+  normalizePageSize,
+  normalizePage,
+  buildPagination,
+  getMonthlyPartitionBounds,
+  formatPartitionName,
+  buildCreatePartitionSql,
+  buildDropPartitionSql,
+};

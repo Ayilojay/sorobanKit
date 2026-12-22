@@ -21,6 +21,7 @@ const ERROR_CODES = {
   INTERNAL_ERROR: 500,
   UPSTREAM_ERROR: 502,
   SERVICE_UNAVAILABLE: 503,
+  REQUEST_TIMEOUT: 504,
 };
 
 /**
@@ -42,6 +43,7 @@ const DEFAULT_MESSAGES = {
   INTERNAL_ERROR: 'Internal Server Error',
   UPSTREAM_ERROR: 'Upstream request failed',
   SERVICE_UNAVAILABLE: 'Service Unavailable',
+  REQUEST_TIMEOUT: 'The request took too long to complete. Please try again.',
 };
 
 /**
@@ -78,11 +80,35 @@ const RETRYABLE_ERROR_CODES = new Set([
   'INTERNAL_ERROR',
   'UPSTREAM_ERROR',
   'SERVICE_UNAVAILABLE',
+  'REQUEST_TIMEOUT',
 ]);
 
 const codeForStatus = (statusCode) =>
   Object.keys(ERROR_CODES).find((code) => ERROR_CODES[code] === statusCode) ||
   (statusCode >= 500 ? 'INTERNAL_ERROR' : 'INVALID_INPUT');
+
+/**
+ * Maps a thrown error to a stable API error code without leaking internals.
+ *
+ * Timeouts (our own deadline or a driver/upstream timeout) are reported as
+ * REQUEST_TIMEOUT so clients can retry; the original message is never
+ * forwarded because it may contain query text or connection details.
+ */
+const classifyError = (error) => {
+  if (error instanceof ApiError) return error;
+  const name = error && typeof error.name === 'string' ? error.name : '';
+  const code = error && typeof error.code === 'string' ? error.code : '';
+  const isTimeout =
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'REQUEST_TIMEOUT' ||
+    code === '57014';
+  if (isTimeout) {
+    return new ApiError('REQUEST_TIMEOUT', undefined, { cause: error });
+  }
+  return new ApiError('INTERNAL_ERROR', undefined, { cause: error });
+};
 
 const safeDetails = (details) => {
   if (!Array.isArray(details)) return undefined;
@@ -131,5 +157,6 @@ module.exports = {
   DEFAULT_MESSAGES,
   RETRYABLE_ERROR_CODES,
   codeForStatus,
+  classifyError,
   errorBody,
 };

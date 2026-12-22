@@ -13,6 +13,7 @@
 
 const helmet = require('helmet');
 const { errorBody } = require('../errors');
+const { getClientIp } = require('../utils/clientIp');
 
 // SECURITY REQUIREMENT: API key hash verification must be constant-time.
 // Any middleware or route that compares a hash of an incoming `X-Api-Key`
@@ -98,6 +99,23 @@ const RATE_LIMIT_ANONYMOUS = parsePositiveInt(
   100,
 );
 
+// Conservative per-API-key defaults used when a key has no explicit policy
+// (or a policy field is missing/invalid).  Operators can override the
+// fallback via environment variables; per-key policies stored alongside the
+// key record always take precedence.
+const RATE_LIMIT_API_KEY_DEFAULT = parsePositiveInt(
+  process.env.RATE_LIMIT_API_KEY_DEFAULT,
+  600,
+);
+const RATE_LIMIT_API_KEY_BURST_DEFAULT = parsePositiveInt(
+  process.env.RATE_LIMIT_API_KEY_BURST_DEFAULT,
+  60,
+);
+const RATE_LIMIT_API_KEY_WINDOW_MS_DEFAULT = parsePositiveInt(
+  process.env.RATE_LIMIT_API_KEY_WINDOW_MS,
+  WINDOW_MS,
+);
+
 /**
  * Determines whether the request carries a validated API key.
  *
@@ -145,13 +163,54 @@ function createMemoryStore() {
   };
 }
 
-function getClientId(req) {
-  return (
-    req.ip ||
-    (req.connection && req.connection.remoteAddress) ||
-    (req.socket && req.socket.remoteAddress) ||
-    'unknown'
+/**
+ * Resolves the client identifier used for rate-limit bucketing.
+ *
+ * For authenticated requests the API key ID is used so that a single key
+ * cannot evade its policy by rotating source IPs, and so that multiple keys
+ * behind one NAT share nothing.  For anonymous requests the client IP is
+ * resolved through the trusted-proxy-aware helper, which ignores
+ * `X-Forwarded-For` from untrusted peers so clients cannot spoof their IP.
+ */
+function getClientId(req, authenticated) {
+  if (authenticated) {
+    const keyId =
+      (req.apiKeyRecord && (req.apiKeyRecord.id || req.apiKeyRecord.keyId)) ||
+      (req.apiKey && (req.apiKey.id || req.apiKey.keyId)) ||
+      null;
+    if (keyId !== null && keyId !== undefined && String(keyId).trim() !== '') {
+      return `key:${String(keyId)}`;
+    }
+  }
+  return `ip:${getClientIp(req)}`;
+}
+
+/**
+ * Resolves the effective rate-limit policy for an authenticated request from
+ * `req.apiKeyRecord`.  Missing or invalid fields fall back to conservative
+ * defaults.  A record with `enabled === false` disables limiting for that key.
+ */
+function resolveApiKeyPolicy(req) {
+  const record = req.apiKeyRecord || {};
+  const rawLimit =
+    record.rateLimitPerWindow !== undefined
+      ? record.rateLimitPerWindow
+      : record.rateLimit;
+  const limit = parsePositiveInt(rawLimit, RATE_LIMIT_API_KEY_DEFAULT);
+  const burst = parsePositiveInt(
+    record.rateLimitBurst,
+    RATE_LIMIT_API_KEY_BURST_DEFAULT,
   );
+  const windowMs = parsePositiveInt(
+    record.rateLimitWindowMs,
+    RATE_LIMIT_API_KEY_WINDOW_MS_DEFAULT,
+  );
+  return {
+    enabled: record.rateLimitEnabled !== false,
+    limit,
+    burst,
+    windowMs,
+  };
 }
 
 /**
@@ -172,30 +231,56 @@ function createRateLimiter(options = {}) {
 
   return function rateLimiter(req, res, next) {
     const authenticated = hasValidApiKey(req);
-    const tier = authenticated ? 'auth' : 'anon';
-    const limit = authenticated ? authenticatedLimit : anonymousLimit;
-    const clientId = getClientId(req);
+
+    let tier;
+    let limit;
+    let effectiveWindowMs = windowMs;
+    let burst = 0;
+
+    if (authenticated) {
+      const policy = resolveApiKeyPolicy(req);
+      if (!policy.enabled) {
+        next();
+        return;
+      }
+      tier = 'api_key';
+      limit = policy.limit;
+      burst = policy.burst;
+      effectiveWindowMs = policy.windowMs;
+    } else {
+      tier = 'anon';
+      limit = anonymousLimit;
+    }
+
+    const clientId = getClientId(req, authenticated);
     const bucketKey = `${tier}:${clientId}`;
 
     const now = Date.now();
     let bucket = store.get(bucketKey);
 
     if (!bucket || now >= bucket.resetAt) {
-      bucket = { count: 0, resetAt: now + windowMs };
+      bucket = { count: 0, resetAt: now + effectiveWindowMs };
     }
 
     bucket.count += 1;
     store.set(bucketKey, bucket);
 
-    const remaining = Math.max(0, limit - bucket.count);
+    const allowed = limit + burst;
+    const remaining = Math.max(0, allowed - bucket.count);
     const resetSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
 
+    res.setHeader('RateLimit-Limit', String(limit));
+    res.setHeader('RateLimit-Remaining', String(remaining));
+    res.setHeader('RateLimit-Reset', String(resetSeconds));
     res.setHeader('X-RateLimit-Limit', String(limit));
     res.setHeader('X-RateLimit-Remaining', String(remaining));
     res.setHeader('X-RateLimit-Reset', String(resetSeconds));
-    res.setHeader('X-RateLimit-Tier', authenticated ? 'authenticated' : 'anonymous');
+    res.setHeader(
+      'X-RateLimit-Tier',
+      authenticated ? 'authenticated' : 'anonymous',
+    );
 
-    if (bucket.count > limit) {
+    if (bucket.count > allowed) {
       res.setHeader('Retry-After', String(resetSeconds));
       res.status(429).json(
         errorBody('RATE_LIMITED', 'Too many requests, please try again later.', {
@@ -218,6 +303,10 @@ module.exports = {
   createRateLimiter,
   rateLimiter,
   hasValidApiKey,
+  resolveApiKeyPolicy,
   RATE_LIMIT_AUTHENTICATED,
   RATE_LIMIT_ANONYMOUS,
+  RATE_LIMIT_API_KEY_DEFAULT,
+  RATE_LIMIT_API_KEY_BURST_DEFAULT,
+  RATE_LIMIT_API_KEY_WINDOW_MS_DEFAULT,
 };
