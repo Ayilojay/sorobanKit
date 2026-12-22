@@ -112,60 +112,62 @@ export function assertWebhookTransition(from, to) {
   return toStatus;
 }
 
-// Native asset code. Native XLM has no issuer, so it is identified by code
-// alone; every other asset must carry an issuer to be distinguishable from
-// other assets that share the same ticker (e.g. USDC from different issuers).
-export const NATIVE_ASSET_CODE = 'XLM';
+// Default decimal scale per asset code. Assets not listed fall back to the
+// Stellar network default of 7 decimal places. Callers may override the scale
+// explicitly (e.g. from asset metadata) via `assertAmountPrecision`.
+export const DEFAULT_ASSET_SCALE = 7;
 
-const assetCodeSchema = z
-  .string()
-  .min(1, 'Asset is required')
-  .max(12, 'Asset code must be 12 characters or fewer');
-
-const assetIssuerSchema = z
-  .string()
-  .min(1, 'Asset issuer is required')
-  .refine((issuer) => StrKey.isValidEd25519PublicKey(issuer), 'Invalid asset issuer address');
+export const ASSET_SCALES = Object.freeze({
+  XLM: 7,
+  USDC: 6,
+  USDT: 6,
+});
 
 /**
- * Validate an asset reference. Assets are identified by code + issuer so that
- * two assets sharing a ticker (e.g. USDC issued by different anchors) remain
- * distinct. Native XLM must not specify an issuer; non-native assets must.
+ * Resolve the decimal scale for an asset code. Returns `undefined` when the
+ * asset is unknown and no explicit scale was supplied, so callers can decide
+ * whether to reject or fall back.
  */
-export const assetSchema = z
-  .object({
-    code: assetCodeSchema,
-    issuer: assetIssuerSchema.optional(),
-  })
-  .superRefine((asset, ctx) => {
-    const isNative = asset.code.toUpperCase() === NATIVE_ASSET_CODE;
-    if (isNative && asset.issuer) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['issuer'],
-        message: 'Native XLM must not specify an issuer',
-      });
-    }
-    if (!isNative && !asset.issuer) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['issuer'],
-        message: `Asset issuer is required for non-native asset ${asset.code}`,
-      });
-    }
-  });
+export function resolveAssetScale(asset, explicitScale) {
+  if (Number.isInteger(explicitScale) && explicitScale >= 0) return explicitScale;
+  if (typeof asset !== 'string') return undefined;
+  const code = asset.trim().toUpperCase();
+  if (Object.prototype.hasOwnProperty.call(ASSET_SCALES, code)) return ASSET_SCALES[code];
+  return DEFAULT_ASSET_SCALE;
+}
 
 /**
- * Build a stable, human-readable asset identifier from a validated asset.
- * Native XLM resolves to `XLM`; issued assets resolve to `CODE:ISSUER` so
- * assets sharing a ticker never collide.
+ * Count fractional digits in a decimal string. Returns `undefined` for values
+ * that are not a plain non-negative decimal (e.g. scientific notation, NaN).
  */
-export function formatAssetId(asset) {
-  if (!asset || typeof asset.code !== 'string') return undefined;
-  const code = asset.code.trim().toUpperCase();
-  if (code === NATIVE_ASSET_CODE) return NATIVE_ASSET_CODE;
-  if (!asset.issuer) return undefined;
-  return `${code}:${asset.issuer}`;
+export function countFractionalDigits(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return undefined;
+  const dot = trimmed.indexOf('.');
+  return dot === -1 ? 0 : trimmed.length - dot - 1;
+}
+
+/**
+ * Assert that an amount string does not exceed the selected asset's scale.
+ * Throws an actionable error when precision is too high or the value is not a
+ * plain decimal string.
+ */
+export function assertAmountPrecision(amount, asset, explicitScale) {
+  const scale = resolveAssetScale(asset, explicitScale);
+  if (scale === undefined) {
+    throw new Error(`Unknown asset scale for asset: ${String(asset)}`);
+  }
+  const digits = countFractionalDigits(amount);
+  if (digits === undefined) {
+    throw new Error('Amount must be a plain decimal string');
+  }
+  if (digits > scale) {
+    throw new Error(
+      `Amount precision exceeds ${scale} decimal place(s) allowed for ${String(asset).trim().toUpperCase()}`,
+    );
+  }
+  return scale;
 }
 
 const paymentStatusSchema = z
@@ -182,15 +184,45 @@ const paymentStatusSchema = z
     return normalized;
   });
 
-export const paymentSchema = z.object({
-  destinationAddress: stellarAddress,
-  amount: z
-    .string()
-    .min(1, 'Amount is required')
-    .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
-  asset: assetSchema,
-  memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
-});
+const amountSchema = z
+  .string()
+  .min(1, 'Amount is required')
+  .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number');
+
+export const paymentSchema = z
+  .object({
+    destinationAddress: stellarAddress,
+    amount: amountSchema,
+    asset: z.string().min(1, 'Asset is required'),
+    memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
+  })
+  .superRefine((data, ctx) => {
+    const digits = countFractionalDigits(data.amount);
+    if (digits === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: 'Amount must be a plain decimal string',
+      });
+      return;
+    }
+    const scale = resolveAssetScale(data.asset);
+    if (scale === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['asset'],
+        message: `Unknown asset scale for asset: ${data.asset}`,
+      });
+      return;
+    }
+    if (digits > scale) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amount'],
+        message: `Amount precision exceeds ${scale} decimal place(s) allowed for ${data.asset.trim().toUpperCase()}`,
+      });
+    }
+  });
 
 // Runtime schema for payment API responses returned by the dashboard client.
 // Mirrors the PaymentResponse shape in docs/openapi.json so contract drift is
@@ -199,11 +231,8 @@ export const paymentResponseSchema = z.object({
   id: z.string().min(1, 'Payment id is required'),
   status: paymentStatusSchema,
   destinationAddress: stellarAddress,
-  amount: z
-    .string()
-    .min(1, 'Amount is required')
-    .refine((val) => !Number.isNaN(Number(val)) && Number(val) > 0, 'Amount must be a positive number'),
-  asset: assetSchema,
+  amount: amountSchema,
+  asset: z.string().min(1, 'Asset is required'),
   memo: z.string().max(28, 'Memo must be 28 characters or fewer').optional(),
   transactionHash: z.string().min(1).optional(),
   createdAt: z.string().datetime({ offset: true }),
@@ -264,9 +293,6 @@ export const PAYMENT_GLOSSARY = Object.freeze({
   DestinationAddress:
     'The recipient Stellar account, validated as an Ed25519 public key via StrKey.',
   Amount:
-    'Positive decimal value encoded as a string to avoid floating-point precision loss.',
-  Asset:
-    'An asset identified by its ticker code plus issuer address. Native XLM has no issuer; issued assets require one so assets sharing a ticker stay distinct.',
-  AssetId:
-    'Stable identifier for an asset: `XLM` for native, `CODE:ISSUER` for issued assets (see formatAssetId).',
+    'Positive decimal value encoded as a string to avoid floating-point precision loss. Fractional digits must not exceed the selected asset scale.',
+  Asset: 'The asset code being transferred (e.g. XLM, USDC).',
 });
