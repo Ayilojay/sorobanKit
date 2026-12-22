@@ -24,6 +24,61 @@ const {
   MAX_OUTBOX_ATTEMPTS,
 } = require('./services/webhookOutbox');
 
+// ── Delivery semantics (see docs/webhook-delivery-semantics.md) ────────────
+//
+// ORDERING
+//   * Delivery is at-least-once. There is no global ordering guarantee across
+//     destinations, and no strict ordering guarantee for a single destination
+//     when more than one worker (or more than one in-flight slot) is active.
+//   * Within a single destination, ordering is best-effort: jobs are pulled
+//     from the BullMQ queue in FIFO order, but a retried delivery is re-queued
+//     with a backoff delay and may therefore be delivered after a newer event.
+//     Receivers must use the provider event id (and the `X-Webhook-Timestamp`
+//     header) to de-duplicate and to detect out-of-order delivery.
+//   * Per-destination concurrency is capped (see below) so a single slow
+//     receiver cannot starve the rest of the queue. Excess deliveries are
+//     deferred back to the queue, never dropped.
+//
+// RETRY / BACKOFF
+//   * A delivery is attempted at most MAX_WEBHOOK_ATTEMPTS times (5).
+//   * Retryable failures: HTTP 429 and HTTP 5xx, plus network errors and
+//     timeouts. Non-retryable 4xx responses are still retried by the queue
+//     policy but are surfaced with their HTTP status for operator triage.
+//   * Delay schedule: exponential backoff, base WEBHOOK_RETRY_BASE_MS (30s),
+//     factor WEBHOOK_RETRY_FACTOR (2), capped at WEBHOOK_RETRY_MAX_MS (1h).
+//     Jitter is disabled (WEBHOOK_RETRY_JITTER = 0) because the schedule is
+//     persisted in the database and must be deterministic across workers.
+//   * A receiver-provided `Retry-After` header (delta-seconds or HTTP-date)
+//     overrides the backoff for retryable responses, clamped to
+//     [0, WEBHOOK_RETRY_AFTER_MAX_MS]. Missing, malformed or past values fall
+//     back to exponential backoff.
+//   * The next attempt time is persisted on the delivery record so retries
+//     survive worker restarts.
+//
+// CLAIM / LEASE
+//   * Each delivery is claimed by provider event id (idempotency key derived
+//     from webhook id + provider event id). A duplicate claim is skipped.
+//   * A claimed delivery is leased for WEBHOOK_DELIVERY_LEASE_MS (60s). If a
+//     worker crashes, the lease expires and the delivery becomes claimable
+//     again without any in-memory timer.
+//
+// DEAD LETTER / BACKLOG
+//   * After MAX_WEBHOOK_ATTEMPTS the delivery is marked failed and is no
+//     longer retried by the queue.
+//   * A webhook whose `failingSince` is older than MAX_RETRY_BACKLOG_DAYS (3)
+//     is considered exhausted and is reported by
+//     `getWebhooksExhaustedRetries` for operator follow-up.
+//
+// SIGNATURE HEADERS
+//   * `X-Webhook-Signature` (canonical) and `X-Webhook-Timestamp` are always
+//     sent. The signature is HMAC-SHA256 over `${timestamp}.${rawBody}`.
+//   * `X-Stellar-Tags-Signature` is a deprecated alias scheduled for removal
+//     in WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION; a `Deprecation` header is
+//     also sent.
+//   * Secrets and payloads are never logged. Error codes are stable and
+//     non-sensitive (see WEBHOOK_ERROR_CODES).
+// ───────────────────────────────────────────────────────────────────────────
+
 const WEBHOOK_TIMEOUT_MS = 10_000;
 const WEBHOOK_QUEUE_NAME = 'webhook-deliveries';
 const MAX_WEBHOOK_ATTEMPTS = 5;
@@ -63,7 +118,6 @@ const WEBHOOK_ERROR_CODES = Object.freeze({
   TIMEOUT: 'TIMEOUT',
 });
 const MAX_REDIRECTS = 3;
-=======
 
 // Retry-After handling. Receivers may ask us to back off via the standard
 // Retry-After header (delta-seconds or HTTP-date). We honor it, clamped to
@@ -90,9 +144,6 @@ const WEBHOOK_DESTINATION_CONCURRENCY_OVERRIDES = (() => {
 // How long a slot acquisition waits before the job is deferred/requeued.
 const WEBHOOK_DESTINATION_SLOT_WAIT_MS =
   Number(process.env.WEBHOOK_DESTINATION_SLOT_WAIT_MS) || 2_000;
-// Delay used when a job is deferred because the destination is saturated.
-const WEBHOOK_DESTINATION_DEFER_MS =
-  Number(process.env.WEBHOOK_DESTINATION_DEFER_MS) || 1_000;
 // TTL for Redis-backed slot leases so a crashed worker cannot leak a slot.
 const WEBHOOK_DESTINATION_SLOT_TTL_MS =
   Number(process.env.WEBHOOK_DESTINATION_SLOT_TTL_MS) || 60_000;
@@ -659,7 +710,51 @@ const detectSsrfTarget = (rawUrl) => {
 };
 
 /**
+ * Resolve a hostname and validate every returned address against the SSRF
+ * blocklist. Throws a non-sensitive error code on failure.
+ */
+const resolveAndValidateHost = async (hostname, { lookup = dns.lookup } = {}) => {
+  let addresses;
+  try {
+    addresses = await lookup(hostname, { all: true });
+  } catch {
+    throw Object.assign(new Error('Webhook hostname could not be resolved'), {
+      code: WEBHOOK_ERROR_CODES.DNS_RESOLUTION_FAILED,
+    });
+  }
+  const list = Array.isArray(addresses) ? addresses : [addresses];
+  for (const entry of list) {
+    const address = typeof entry === 'string' ? entry : entry?.address;
+    if (!address) continue;
+    const blocked = detectSsrfTarget(`https://${net.isIPv6(address) ? `[${address}]` : address}/`);
+    if (blocked) {
+      throw Object.assign(new Error('Webhook destination resolved to a blocked address'), {
+        code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED,
+      });
+    }
+  }
+};
+
+/**
+ * Validate a destination URL before opening a connection. Re-resolved on
+ * every delivery attempt so DNS rebinding cannot bypass the guard.
+ */
+const validateDestination = async (rawUrl, { lookup } = {}) => {
+  const ssrfError = detectSsrfTarget(rawUrl);
+  if (ssrfError) {
+    throw Object.assign(new Error(ssrfError), { code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED });
+  }
+  const parsed = new URL(rawUrl);
+  await resolveAndValidateHost(parsed.hostname, { lookup });
+  return parsed;
+};
+
+/**
  * Send a webhook HTTP request.
+ *
+ * Signature headers: `X-Webhook-Signature` (canonical) and
+ * `X-Webhook-Timestamp` are always sent; `X-Stellar-Tags-Signature` is a
+ * deprecated alias scheduled for removal. Secrets are never logged.
  *
  * @param {string} url
  * @param {object} payload
@@ -668,20 +763,7 @@ const detectSsrfTarget = (rawUrl) => {
  * @param {object|null} [options.traceContext] W3C trace context to propagate
  * @returns {Promise<{ ok: true }>}
  */
-const sendWebhook = async (url, payload, secret, options = {}) => {
-  // ── SSRF guard ─────────────────────────────────────────────────────────────
-  // Reject non-HTTPS schemes and private/loopback IP targets before opening
-  // any connection, so the worker cannot be used as an SSRF proxy.
-  const ssrfError = detectSsrfTarget(url);
-  if (ssrfError) {
-    throw Object.assign(new Error(ssrfError), { code: WEBHOOK_ERROR_CODES.SSRF_BLOCKED });
-  }
-  const parsed = new URL(url);
-  await resolveAndValidateHost(parsed.hostname, { lookup });
-  return parsed;
-};
-
-const sendWebhook = async (url, payload, secret, { lookup, fetchImpl = fetch } = {}) => {
+const sendWebhook = async (url, payload, secret, { lookup, fetchImpl = fetch, traceContext } = {}) => {
   // ── SSRF guard ─────────────────────────────────────────────────────────────
   // Reject non-HTTPS schemes, disallowed ports and private/loopback IP targets
   // before opening any connection, so the worker cannot be used as an SSRF
@@ -702,210 +784,4 @@ const sendWebhook = async (url, payload, secret, { lookup, fetchImpl = fetch } =
     'X-Webhook-Signature': signature,
     // Deprecated alias kept for backward compatibility.
     // Scheduled for removal in ${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}
-    // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/webhook-signature-verification.md.
-    [WEBHOOK_SIGNATURE_ALIAS_HEADER]: signature,
-    'X-Webhook-Timestamp': timestamp,
-    // Deprecation notice surfaced to the receiving server.
-    Deprecation: `X-Stellar-Tags-Signature; removal-version=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}; removal-date=${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}`,
-  };
-
-  // W3C trace context propagation.
-  const outboundTrace = buildOutboundTraceContext(options.traceContext);
-  if (outboundTrace) {
-    headers[TRACEPARENT_HEADER] = outboundTrace.traceparent;
-    if (outboundTrace.tracestate) headers[TRACESTATE_HEADER] = outboundTrace.tracestate;
-  }
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: rawBody,
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
-      const error = new Error(`Webhook responded with HTTP ${response.status}`);
-      error.status = response.status;
-      error.retryAfterMs = retryAfterMs;
-      error.retryable = response.status === 429 || response.status >= 500;
-      throw error;
-    }
-    return { ok: true };
-  } catch (error) {
-    if (error?.name === 'AbortError') {
-      throw Object.assign(new Error('Webhook delivery timed out'), {
-        code: WEBHOOK_ERROR_CODES.TIMEOUT,
-      });
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-};
-
-const markWebhookSuccess = async (prisma, poolRunFn, webhookId, now) => {
-  try {
-    await prisma.webhook.update({
-      where: { id: webhookId },
-      data: { lastSentAt: now, failingSince: null },
-    });
-  } catch (error) {
-    if (!shouldFallbackToLocalRegistry(error)) throw error;
-    await poolRunFn(
-      'UPDATE webhooks SET last_sent_at = $1, failing_since = NULL WHERE id = $2',
-      [now.toISOString(), webhookId],
-    );
-  }
-};
-
-const markWebhookFailure = async (prisma, poolRunFn, webhookId, now) => {
-  try {
-    const current = await prisma.webhook.findUnique({
-      where: { id: webhookId },
-      select: { failingSince: true },
-    });
-    await prisma.webhook.update({
-      where: { id: webhookId },
-      data: {
-        lastSentAt: now,
-        failingSince: current?.failingSince || now,
-      },
-    });
-  } catch (error) {
-    if (!shouldFallbackToLocalRegistry(error)) throw error;
-    await poolRunFn(
-      `UPDATE webhooks
-       SET last_sent_at = $1, failing_since = COALESCE(failing_since, $2)
-       WHERE id = $3`,
-      [now.toISOString(), now.toISOString(), webhookId],
-    );
-  }
-};
-
-/**
- * Apply a payment intent status transition driven by a webhook event.
- *
- * All writes go through the guarded helper so illegal state machine jumps
- * (e.g. COMPLETED -> PROCESSING) are rejected with ApiError('CONFLICT')
- * instead of silently corrupting the payment record.
- *
- * @param {object} params
- * @param {object} params.prisma
- * @param {string} params.paymentIntentId
- * @param {string} params.nextStatus
- * @param {object} [params.data] extra fields to persist alongside the status
- * @returns {Promise<object>} the updated payment intent
- */
-const applyWebhookPaymentIntentStatus = async ({
-  prisma,
-  paymentIntentId,
-  nextStatus,
-  data = {},
-}) => {
-  if (!paymentIntentId) {
-    throw new Error('paymentIntentId is required to update payment intent status');
-  }
-  if (!Object.prototype.hasOwnProperty.call(VALID_TRANSITIONS, nextStatus)) {
-    throw new Error(`Unknown payment intent status: ${nextStatus}`);
-  }
-
-  return updatePaymentIntentStatus(prisma, paymentIntentId, nextStatus, data);
-};
-
-const processWebhookJob = async (job, { prisma, poolRunFn, connection } = {}) => {
-  const { webhook, payload } = job.data;
-  const now = new Date();
-  const attemptNumber = (job.attemptsMade || 0) + 1;
-  const startedAt = Date.now();
-  const providerEventId = payload?.event_id || job.data?.providerEventId || null;
-
-  // Metric updates are best-effort: a Redis/DB outage must never break delivery.
-  const safeRecordAttempt = async (outcome) => {
-    try {
-      await recordWebhookAttempt({ attempt: attemptNumber, outcome });
-    } catch (metricError) {
-      logger.warn(`[webhook-worker] Failed to record attempt metric: ${metricError.message}`);
-    }
-  };
-
-  // ── Idempotency by provider event ID ──────────────────────────────────────
-  // Claim the event for this destination. Duplicate jobs (e.g. redelivered by
-  // the provider or re-enqueued after a crash) are skipped without creating a
-  // second delivery.
-  if (prisma && providerEventId) {
-    const claimed = await claimProviderEvent(prisma, poolRunFn, webhook.id, providerEventId);
-    if (!claimed) {
-      logger.info(
-        `[webhook-worker] Skipping duplicate event=${providerEventId} webhook=${webhook.id}`,
-      );
-      return { ok: true, duplicate: true };
-    }
-  }
-
-  // ── Per-destination concurrency limit ─────────────────────────────────────
-  const releaseSlot = await acquireDestinationSlot(webhook, { connection });
-  if (!releaseSlot) {
-    logger.info(
-      `[webhook-worker] Destination saturated webhook=${webhook.id}; deferring event=${providerEventId}`,
-    );
-    // Defer rather than drop: requeue with a short delay.
-    if (typeof job.moveToDelayed === 'function') {
-      await job.moveToDelayed(Date.now() + WEBHOOK_DESTINATION_DEFER_MS, job.token);
-    }
-    throw Object.assign(new Error('Destination concurrency limit reached; deferred'), {
-      code: 'DESTINATION_SATURATED',
-      deferMs: WEBHOOK_DESTINATION_DEFER_MS,
-    });
-  }
-
-  try {
-    const traceContext = extractTraceContext(job.data);
-
-    try {
-      await sendWebhook(webhook.url, payload, webhook.secret, { traceContext });
-    } catch (error) {
-      try {
-        await markWebhookFailure(prisma, poolRunFn, webhook.id, now);
-      } catch (databaseError) {
-        logger.error(
-          `[webhook-worker] Failed to mark failure for webhook ${webhook.id}: ${databaseError.message}`,
-        );
-      }
-      await safeRecordAttempt('failure');
-
-      // Honor Retry-After when the receiver provided one on a retryable
-      // response; otherwise fall back to exponential backoff with jitter.
-      const retryAfterMs = error?.retryable ? error.retryAfterMs : null;
-      const { delayMs, source } = computeNextRetryDelay(attemptNumber + 1, retryAfterMs);
-      error.retryDelayMs = delayMs;
-      error.retryDelaySource = source;
-
-      if (prisma && providerEventId) {
-        await persistNextAttemptAt(
-          prisma,
-          poolRunFn,
-          webhook.id,
-          providerEventId,
-          new Date(Date.now() + delayMs),
-        );
-      }
-
-      logger.warn(
-        `[webhook-worker] Delivery failed webhook=${webhook.id} attempt=${attemptNumber} ` +
-        `retryIn=${delayMs}ms source=${source}`,
-      );
-      throw error;
-    }
-
-    try {
-      await observeWebhookDeliveryLatency(Date.now() - startedAt);
-    } catch (metricError) {
-      logger.warn(`[webhook-worker] Failed to record latency metric: ${metricError.message}`);
-    }
-    await safeRecordAttempt('success');
-
-    try {
-      await markWebhookSuccess(prisma, poolRunFn, webhook.id, now);
+    // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/web

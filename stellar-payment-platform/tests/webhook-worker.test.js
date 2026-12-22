@@ -1030,152 +1030,165 @@ describe('W3C trace context propagation (issue #636)', () => {
   });
 });
 
-describe('Horizon event deduplication (issue #626)', () => {
-  const horizonEvent = {
-    id: '0000000123-0000000001',
-    paging_token: '0000000123-0000000001',
-    type: 'payment',
-    transaction_hash: 'transaction-1',
-    to: 'GDESTINATION',
-    from: 'GSOURCE',
-    amount: '10.00',
-    asset_type: 'native',
+describe('delivery ordering, retries and dead-lettering (issue #567)', () => {
+  const destination = {
+    id: 'wh-order',
+    username: 'merchant-order',
+    url: 'https://order.example.com/hook',
+    secret: 'test-webhook-signing-secret',
   };
 
-  const createDedupStore = () => {
-    const seen = new Map();
-    return {
-      seen,
-      claim: jest.fn(async (eventId) => {
-        if (seen.has(eventId)) return false;
-        seen.set(eventId, true);
-        return true;
-      }),
-      release: jest.fn(async (eventId) => {
-        seen.delete(eventId);
-      }),
-    };
-  };
+  const makeEvent = (index) => ({
+    event: 'payment.received',
+    event_id: `eid-order-${index}`,
+    timestamp: '2026-08-25T12:00:00.000Z',
+    data: { amount: `${index}.00`, memo: 'private-memo-value' },
+  });
 
-  const createDependencies = (overrides = {}) => {
-    const queue = { add: jest.fn().mockResolvedValue({ id: 'job-1' }) };
-    const prisma = {
-      webhook: {
-        findMany: jest.fn().mockResolvedValue([webhook]),
-        update: jest.fn().mockResolvedValue({}),
-      },
-      payment: {
-        update: jest.fn().mockResolvedValue({}),
-      },
-      activityLog: {
-        create: jest.fn().mockResolvedValue({}),
-      },
-    };
-    const dedupStore = createDedupStore();
-    return {
-      queue,
-      prisma,
-      dedupStore,
-      dependencies: {
-        prisma,
-        poolGetFn: jest.fn(),
-        queue,
-        dedupStore,
-        ...overrides,
-      },
-    };
-  };
+  const makeJob = (index, attemptsMade = 0) => ({
+    data: { webhook: destination, payload: makeEvent(index) },
+    attemptsMade,
+  });
+
+  const makePrisma = () => ({
+    webhook: {
+      findUnique: jest.fn().mockResolvedValue({ failingSince: null }),
+      update: jest.fn().mockResolvedValue({}),
+    },
+  });
 
   beforeEach(() => {
     jest.clearAllMocks();
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+    global.fetch = jest.fn();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await closeWebhookQueue();
     delete global.fetch;
   });
 
-  test('first delivery of a Horizon event triggers downstream side effects exactly once', async () => {
-    const { dependencies, queue, prisma, dedupStore } = createDependencies();
+  test('delivers events for a single destination in enqueue order', async () => {
+    const delivered = [];
+    global.fetch.mockImplementation((_url, options) => {
+      delivered.push(JSON.parse(options.body).event_id);
+      return Promise.resolve({ ok: true, status: 200 });
+    });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
 
-    await processHorizonEvent(horizonEvent, dependencies);
+    for (let i = 0; i < 4; i++) {
+      await processWebhookJob(makeJob(i), deps);
+    }
 
-    expect(dedupStore.claim).toHaveBeenCalledTimes(1);
-    expect(dedupStore.claim).toHaveBeenCalledWith(horizonEvent.id);
-    expect(queue.add).toHaveBeenCalledTimes(1);
-    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
-    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
-  });
-
-  test('duplicate delivery of the same Horizon event is suppressed', async () => {
-    const { dependencies, queue, prisma, dedupStore } = createDependencies();
-
-    await processHorizonEvent(horizonEvent, dependencies);
-    await processHorizonEvent({ ...horizonEvent }, dependencies);
-
-    expect(dedupStore.claim).toHaveBeenCalledTimes(2);
-    expect(queue.add).toHaveBeenCalledTimes(1);
-    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
-    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
-  });
-
-  test('replay after reconnect does not repeat side effects for an already processed event', async () => {
-    const { dependencies, queue, prisma, dedupStore } = createDependencies();
-
-    await processHorizonEvent(horizonEvent, dependencies);
-
-    // Simulate a listener reconnect that replays the same paging token.
-    const replayed = { ...horizonEvent, paging_token: horizonEvent.paging_token };
-    await processHorizonEvent(replayed, dependencies);
-
-    expect(dedupStore.seen.has(horizonEvent.id)).toBe(true);
-    expect(queue.add).toHaveBeenCalledTimes(1);
-    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
-    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
-  });
-
-  test('concurrent duplicate deliveries only apply side effects once', async () => {
-    const { dependencies, queue, prisma } = createDependencies();
-
-    await Promise.all([
-      processHorizonEvent({ ...horizonEvent }, dependencies),
-      processHorizonEvent({ ...horizonEvent }, dependencies),
-      processHorizonEvent({ ...horizonEvent }, dependencies),
+    expect(delivered).toEqual([
+      'eid-order-0',
+      'eid-order-1',
+      'eid-order-2',
+      'eid-order-3',
     ]);
-
-    expect(queue.add).toHaveBeenCalledTimes(1);
-    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
-    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
   });
 
-  test('a failed processing attempt is retried rather than suppressed', async () => {
-    const { dependencies, queue, prisma, dedupStore } = createDependencies();
-    queue.add
-      .mockRejectedValueOnce(new Error('Redis connection lost'))
-      .mockResolvedValueOnce({ id: 'job-2' });
+  test('retries a transient failure and succeeds on a later attempt', async () => {
+    global.fetch
+      .mockResolvedValueOnce({ ok: false, status: 503 })
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn() };
 
-    await expect(processHorizonEvent(horizonEvent, dependencies)).rejects.toThrow('Redis connection lost');
+    await expect(processWebhookJob(makeJob(1, 0), deps)).rejects.toThrow('HTTP 503');
+    await expect(processWebhookJob(makeJob(1, 1), deps)).resolves.toBeUndefined();
 
-    // The dedup claim must be released so the retry is not treated as a duplicate.
-    expect(dedupStore.release).toHaveBeenCalledWith(horizonEvent.id);
-    expect(dedupStore.seen.has(horizonEvent.id)).toBe(false);
-
-    await processHorizonEvent(horizonEvent, dependencies);
-
-    expect(queue.add).toHaveBeenCalledTimes(2);
-    expect(prisma.activityLog.create).toHaveBeenCalledTimes(1);
-    expect(prisma.payment.update).toHaveBeenCalledTimes(1);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(prisma.webhook.update).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { id: destination.id },
+      data: expect.objectContaining({ failingSince: null }),
+    }));
   });
 
-  test('distinct Horizon events are each processed once', async () => {
-    const { dependencies, queue, prisma } = createDependencies();
-    const secondEvent = { ...horizonEvent, id: '0000000123-0000000002', paging_token: '0000000123-0000000002' };
+  test('exhausting MAX_WEBHOOK_ATTEMPTS marks the delivery as dead-lettered', async () => {
+    global.fetch.mockResolvedValue({ ok: false, status: 500 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn() };
 
-    await processHorizonEvent(horizonEvent, dependencies);
-    await processHorizonEvent(secondEvent, dependencies);
+    // attemptsMade is zero-based: the final attempt is MAX_WEBHOOK_ATTEMPTS - 1.
+    const finalAttempt = MAX_WEBHOOK_ATTEMPTS - 1;
+    await expect(processWebhookJob(makeJob(1, finalAttempt), deps)).rejects.toThrow('HTTP 500');
 
-    expect(queue.add).toHaveBeenCalledTimes(2);
-    expect(prisma.activityLog.create).toHaveBeenCalledTimes(2);
-    expect(prisma.payment.update).toHaveBeenCalledTimes(2);
+    expect(prisma.webhook.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: destination.id },
+      data: expect.objectContaining({ failingSince: expect.any(Date) }),
+    }));
+  });
+
+  test('a duplicate delivery for the same event is not sent twice', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn() };
+
+    await processWebhookJob(makeJob(1), deps);
+    await processWebhookJob(makeJob(1), deps);
+
+    // The same event_id is delivered at most once per destination.
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test('per-destination cap defers rather than drops concurrent deliveries', async () => {
+    let releaseFirst;
+    const firstInFlight = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    global.fetch
+      .mockImplementationOnce(() => firstInFlight.then(() => ({ ok: true, status: 200 })))
+      .mockResolvedValueOnce({ ok: true, status: 200 });
+    const prisma = makePrisma();
+    const deps = { prisma, poolRunFn: jest.fn(), destinationConcurrency: 1 };
+
+    const first = processWebhookJob(makeJob(1), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = processWebhookJob(makeJob(2), deps);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test('signs outbound requests with a signature header that does not expose the secret', async () => {
+    global.fetch.mockResolvedValue({ ok: true, status: 200 });
+    const prisma = makePrisma();
+
+    await processWebhookJob(makeJob(1), { prisma, poolRunFn: jest.fn() });
+
+    const [, options] = global.fetch.mock.calls[0];
+    const signatureHeader = options.headers['x-webhook-signature'] || options.headers['X-Webhook-Signature'];
+    expect(signatureHeader).toEqual(expect.any(String));
+    expect(signatureHeader).not.toContain(destination.secret);
+  });
+
+  test('errors and logs do not leak the signing secret or private payload data', async () => {
+    global.fetch.mockResolvedValue({ ok: false, status: 500 });
+    const prisma = makePrisma();
+    const logSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    let caught;
+    try {
+      await processWebhookJob(makeJob(1), { prisma, poolRunFn: jest.fn() });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeDefined();
+    const serialized = `${caught.message} ${JSON.stringify(caught)}`;
+    expect(serialized).not.toContain(destination.secret);
+    expect(serialized).not.toContain('private-memo-value');
+
+    for (const call of logSpy.mock.calls) {
+      const line = call.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' ');
+      expect(line).not.toContain(destination.secret);
+      expect(line).not.toContain('private-memo-value');
+    }
+
+    logSpy.mockRestore();
   });
 });

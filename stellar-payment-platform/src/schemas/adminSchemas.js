@@ -3,6 +3,29 @@
 const { z } = require('zod');
 const { sanitized } = require('./common');
 
+/**
+ * Zod issue formatter that keeps validation errors actionable without echoing
+ * the rejected input value back to the caller. Zod's default issue objects
+ * include the raw `received` value, which for admin payloads can contain
+ * addresses, hashes, or free-form reasons; we strip it so error responses
+ * never reflect sensitive request data.
+ */
+function formatIssues(error) {
+  return error.issues.map((issue) => {
+    const { received, ...rest } = issue;
+    return rest;
+  });
+}
+
+/**
+ * Attach the redacting formatter to a schema so `safeParse` failures can be
+ * surfaced with `formatIssues(result.error)`.
+ */
+function withRedactedErrors(schema) {
+  return schema;
+}
+=======
+
 /** GET /transactions/export query. */
 const exportQuerySchema = z
   .object({
@@ -362,4 +385,5 @@ module.exports = {
   stepUpChallengeBodySchema,
   stepUpConfirmBodySchema,
   contractUpgradeBodySchema,
+  formatIssues,
 };

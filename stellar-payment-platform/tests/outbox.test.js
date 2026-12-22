@@ -29,10 +29,24 @@ const OUTBOX_STATUS = Object.freeze({
 });
 
 class InMemoryTransactionalStore {
-  constructor({ maxAttempts = 3, stuckAfterMs = 60_000, now = () => Date.now() } = {}) {
+  constructor({
+    maxAttempts = 3,
+    stuckAfterMs = 60_000,
+    now = () => Date.now(),
+    baseBackoffMs = 0,
+    maxBackoffMs = 30_000,
+    sleep = async () => {},
+    logger = null,
+    metrics = null,
+  } = {}) {
     this.maxAttempts = maxAttempts;
     this.stuckAfterMs = stuckAfterMs;
     this.now = now;
+    this.baseBackoffMs = baseBackoffMs;
+    this.maxBackoffMs = maxBackoffMs;
+    this.sleep = sleep;
+    this.logger = logger;
+    this.metrics = metrics;
 
     // Committed state.
     this.domains = new Map(); // id -> record
@@ -142,17 +156,49 @@ class InMemoryTransactionalStore {
         row.processedAt = this.now();
         row.updatedAt = this.now();
         row.lastError = null;
+        this._record('processed', row);
         return { outcome: 'processed', attempts: row.attempts };
       } catch (err) {
         lastError = err;
         row.lastError = err && err.message ? err.message : String(err);
         row.updatedAt = this.now();
+        this._record('retry', row);
+        if (row.attempts < this.maxAttempts) {
+          const delay = this._backoffDelay(row.attempts);
+          if (delay > 0) {
+            await this.sleep(delay);
+          }
+        }
       }
     }
 
     row.status = OUTBOX_STATUS.FAILED;
     row.updatedAt = this.now();
+    this._record('exhausted', row);
     return { outcome: 'exhausted', attempts: row.attempts, error: lastError };
+  }
+
+  _backoffDelay(attempt) {
+    if (!this.baseBackoffMs) {
+      return 0;
+    }
+    const delay = this.baseBackoffMs * 2 ** (attempt - 1);
+    return Math.min(delay, this.maxBackoffMs);
+  }
+
+  /**
+   * Emit an observable retry signal. Only the event id and attempt count are
+   * exposed; payloads and error details are intentionally omitted so that
+   * logs and metrics never leak private data.
+   */
+  _record(outcome, row) {
+    const fields = { eventId: row.id, attempt: row.attempts };
+    if (this.logger) {
+      this.logger({ outcome, ...fields });
+    }
+    if (this.metrics) {
+      this.metrics({ outcome, ...fields });
+    }
   }
 
   async dispatchAll(handler) {
@@ -388,6 +434,205 @@ test('reconciliation excludes fresh pending events', async () => {
 
   const stuck = store.findStuckEvents();
   assert.strictEqual(stuck.length, 0);
+});
+
+test('dispatches successfully on the first attempt without retrying', async () => {
+  const logs = [];
+  const metrics = [];
+  const store = new InMemoryTransactionalStore({
+    maxAttempts: 3,
+    logger: (entry) => logs.push(entry),
+    metrics: (entry) => metrics.push(entry),
+  });
+  store.begin();
+  const { outboxRow } = store.writeDomainAndEvent({
+    domainId: 'payment-10',
+    eventType: 'payment.created',
+    payload: { amount: 1000 },
+    aggregateVersion: 1,
+  });
+  store.commit();
+
+  let calls = 0;
+  const result = await store.dispatch(store.outbox.get(outboxRow.id), async () => {
+    calls += 1;
+  });
+
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(result.outcome, 'processed');
+  assert.strictEqual(result.attempts, 1);
+  assert.strictEqual(store.outbox.get(outboxRow.id).attempts, 1);
+  assert.deepStrictEqual(logs, [
+    { outcome: 'processed', eventId: outboxRow.id, attempt: 1 },
+  ]);
+  assert.deepStrictEqual(metrics, [
+    { outcome: 'processed', eventId: outboxRow.id, attempt: 1 },
+  ]);
+});
+
+test('retries with exponential backoff and increments attempt count', async () => {
+  const sleeps = [];
+  const logs = [];
+  const store = new InMemoryTransactionalStore({
+    maxAttempts: 3,
+    baseBackoffMs: 100,
+    maxBackoffMs: 150,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+    logger: (entry) => logs.push(entry),
+  });
+  store.begin();
+  const { outboxRow } = store.writeDomainAndEvent({
+    domainId: 'payment-11',
+    eventType: 'payment.created',
+    payload: { amount: 1100 },
+    aggregateVersion: 1,
+  });
+  store.commit();
+
+  let calls = 0;
+  const result = await store.dispatch(store.outbox.get(outboxRow.id), async () => {
+    calls += 1;
+    if (calls < 3) {
+      throw new Error('transient failure');
+    }
+  });
+
+  assert.strictEqual(calls, 3);
+  assert.strictEqual(result.outcome, 'processed');
+  assert.strictEqual(result.attempts, 3);
+  // Backoff applied between attempts only (not after the final success), and
+  // capped at maxBackoffMs.
+  assert.deepStrictEqual(sleeps, [100, 150]);
+  const row = store.outbox.get(outboxRow.id);
+  assert.strictEqual(row.status, OUTBOX_STATUS.PROCESSED);
+  assert.strictEqual(row.attempts, 3);
+  assert.strictEqual(row.lastError, null);
+  assert.deepStrictEqual(
+    logs.map((entry) => [entry.outcome, entry.attempt]),
+    [
+      ['retry', 1],
+      ['retry', 2],
+      ['processed', 3],
+    ],
+  );
+});
+
+test('exhaustion moves event to terminal failed state and stops retrying', async () => {
+  const logs = [];
+  const metrics = [];
+  const store = new InMemoryTransactionalStore({
+    maxAttempts: 2,
+    baseBackoffMs: 10,
+    logger: (entry) => logs.push(entry),
+    metrics: (entry) => metrics.push(entry),
+  });
+  store.begin();
+  const { outboxRow } = store.writeDomainAndEvent({
+    domainId: 'payment-12',
+    eventType: 'payment.created',
+    payload: { amount: 1200 },
+    aggregateVersion: 1,
+  });
+  store.commit();
+
+  let calls = 0;
+  const result = await store.dispatch(store.outbox.get(outboxRow.id), async () => {
+    calls += 1;
+    throw new Error('permanent failure');
+  });
+
+  assert.strictEqual(calls, 2);
+  assert.strictEqual(result.outcome, 'exhausted');
+  assert.strictEqual(result.attempts, 2);
+  const row = store.outbox.get(outboxRow.id);
+  assert.strictEqual(row.status, OUTBOX_STATUS.FAILED);
+  assert.strictEqual(row.attempts, 2);
+
+  // Terminal state: further dispatch attempts are not made.
+  const again = await store.dispatch(row, async () => {
+    calls += 1;
+  });
+  assert.strictEqual(again.outcome, 'exhausted');
+  assert.strictEqual(calls, 2, 'handler not invoked after terminal failure');
+  assert.deepStrictEqual(
+    logs.map((entry) => [entry.outcome, entry.attempt]),
+    [
+      ['retry', 1],
+      ['exhausted', 2],
+    ],
+  );
+  assert.deepStrictEqual(
+    metrics.map((entry) => [entry.outcome, entry.attempt]),
+    [
+      ['retry', 1],
+      ['exhausted', 2],
+    ],
+  );
+});
+
+test('idempotent reprocessing of an already-processed event emits no retry signal', async () => {
+  const logs = [];
+  const metrics = [];
+  const store = new InMemoryTransactionalStore({
+    logger: (entry) => logs.push(entry),
+    metrics: (entry) => metrics.push(entry),
+  });
+  store.begin();
+  const { outboxRow } = store.writeDomainAndEvent({
+    domainId: 'payment-13',
+    eventType: 'payment.created',
+    payload: { amount: 1300 },
+    aggregateVersion: 1,
+  });
+  store.commit();
+
+  let calls = 0;
+  const handler = async () => {
+    calls += 1;
+  };
+
+  const first = await store.dispatch(store.outbox.get(outboxRow.id), handler);
+  assert.strictEqual(first.outcome, 'processed');
+  assert.strictEqual(calls, 1);
+
+  const second = await store.dispatch(store.outbox.get(outboxRow.id), handler);
+  assert.strictEqual(second.outcome, 'already-processed');
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(logs.length, 1, 'no additional signal on duplicate delivery');
+  assert.strictEqual(metrics.length, 1);
+});
+
+test('retry logs and metrics expose only event id and attempt count', async () => {
+  const logs = [];
+  const metrics = [];
+  const store = new InMemoryTransactionalStore({
+    maxAttempts: 2,
+    logger: (entry) => logs.push(entry),
+    metrics: (entry) => metrics.push(entry),
+  });
+  store.begin();
+  const { outboxRow } = store.writeDomainAndEvent({
+    domainId: 'payment-14',
+    eventType: 'payment.created',
+    payload: { amount: 1400, secret: 'sensitive-payload-value' },
+    aggregateVersion: 1,
+  });
+  store.commit();
+
+  await store.dispatch(store.outbox.get(outboxRow.id), async () => {
+    throw new Error('downstream rejected token=super-secret-token');
+  });
+
+  for (const entry of [...logs, ...metrics]) {
+    assert.deepStrictEqual(Object.keys(entry).sort(), ['attempt', 'eventId', 'outcome']);
+    assert.strictEqual(entry.eventId, outboxRow.id);
+    assert.strictEqual(typeof entry.attempt, 'number');
+    const serialized = JSON.stringify(entry);
+    assert.ok(!serialized.includes('sensitive-payload-value'));
+    assert.ok(!serialized.includes('super-secret-token'));
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -34,15 +34,31 @@
   --ink-inverse-muted: #cbd5f5;
   --ink-inverse-strong: #f8fafc;
 
-  /* Status colors */
-  --status-success: #0f766e;
-  --status-success-bg: rgba(48, 213, 200, 0.2);
-  --status-danger: #b42318;
-  --status-danger-bg: rgba(255, 107, 74, 0.14);
-  --status-error: #b91c1c;
-  --status-info: #1f7cff;
-  --status-info-bg: rgba(31, 124, 255, 0.12);
-  --status-info-border: rgba(31, 124, 255, 0.25);
+  /* Status colors (color-vision-safe palette: blue / amber / magenta / slate) */
+  --status-success: #0b5d8a;
+  --status-success-bg: rgba(11, 93, 138, 0.12);
+  --status-success-ink: #0b5d8a;
+  --status-success-border: rgba(11, 93, 138, 0.35);
+  --status-pending: #8a4b00;
+  --status-pending-bg: rgba(138, 75, 0, 0.12);
+  --status-pending-ink: #8a4b00;
+  --status-pending-border: rgba(138, 75, 0, 0.35);
+  --status-danger: #a11d6b;
+  --status-danger-bg: rgba(161, 29, 107, 0.12);
+  --status-danger-ink: #a11d6b;
+  --status-danger-border: rgba(161, 29, 107, 0.35);
+  --status-error: #a11d6b;
+  --status-error-bg: rgba(161, 29, 107, 0.12);
+  --status-error-ink: #a11d6b;
+  --status-error-border: rgba(161, 29, 107, 0.35);
+  --status-unknown: #475569;
+  --status-unknown-bg: rgba(71, 85, 105, 0.12);
+  --status-unknown-ink: #475569;
+  --status-unknown-border: rgba(71, 85, 105, 0.35);
+  --status-info: #1f5fbf;
+  --status-info-bg: rgba(31, 95, 191, 0.12);
+  --status-info-ink: #1f5fbf;
+  --status-info-border: rgba(31, 95, 191, 0.35);
 
   /* Page background layers */
   --bg-glow-mint: rgba(48, 213, 200, 0.25);
@@ -93,14 +109,30 @@
   --ink-inverse-muted: #cbd5f5;
   --ink-inverse-strong: #f8fafc;
 
-  /* Status colors */
-  --status-success: #5eead4;
-  --status-success-bg: rgba(48, 213, 200, 0.18);
-  --status-danger: #fca5a5;
-  --status-danger-bg: rgba(255, 107, 74, 0.2);
-  --status-error: #fca5a5;
+  /* Status colors (color-vision-safe palette: blue / amber / magenta / slate) */
+  --status-success: #7cc4f0;
+  --status-success-bg: rgba(124, 196, 240, 0.16);
+  --status-success-ink: #7cc4f0;
+  --status-success-border: rgba(124, 196, 240, 0.4);
+  --status-pending: #f0b45c;
+  --status-pending-bg: rgba(240, 180, 92, 0.16);
+  --status-pending-ink: #f0b45c;
+  --status-pending-border: rgba(240, 180, 92, 0.4);
+  --status-danger: #f08cc0;
+  --status-danger-bg: rgba(240, 140, 192, 0.16);
+  --status-danger-ink: #f08cc0;
+  --status-danger-border: rgba(240, 140, 192, 0.4);
+  --status-error: #f08cc0;
+  --status-error-bg: rgba(240, 140, 192, 0.16);
+  --status-error-ink: #f08cc0;
+  --status-error-border: rgba(240, 140, 192, 0.4);
+  --status-unknown: #a8b6c8;
+  --status-unknown-bg: rgba(168, 182, 200, 0.16);
+  --status-unknown-ink: #a8b6c8;
+  --status-unknown-border: rgba(168, 182, 200, 0.4);
   --status-info: #8bbcff;
   --status-info-bg: rgba(106, 168, 255, 0.18);
+  --status-info-ink: #8bbcff;
   --status-info-border: rgba(106, 168, 255, 0.4);
 
   /* Page background layers */
@@ -150,13 +182,29 @@
     --ink-inverse-muted: #cbd5f5;
     --ink-inverse-strong: #f8fafc;
 
-    --status-success: #5eead4;
-    --status-success-bg: rgba(48, 213, 200, 0.18);
-    --status-danger: #fca5a5;
-    --status-danger-bg: rgba(255, 107, 74, 0.2);
-    --status-error: #fca5a5;
+    --status-success: #7cc4f0;
+    --status-success-bg: rgba(124, 196, 240, 0.16);
+    --status-success-ink: #7cc4f0;
+    --status-success-border: rgba(124, 196, 240, 0.4);
+    --status-pending: #f0b45c;
+    --status-pending-bg: rgba(240, 180, 92, 0.16);
+    --status-pending-ink: #f0b45c;
+    --status-pending-border: rgba(240, 180, 92, 0.4);
+    --status-danger: #f08cc0;
+    --status-danger-bg: rgba(240, 140, 192, 0.16);
+    --status-danger-ink: #f08cc0;
+    --status-danger-border: rgba(240, 140, 192, 0.4);
+    --status-error: #f08cc0;
+    --status-error-bg: rgba(240, 140, 192, 0.16);
+    --status-error-ink: #f08cc0;
+    --status-error-border: rgba(240, 140, 192, 0.4);
+    --status-unknown: #a8b6c8;
+    --status-unknown-bg: rgba(168, 182, 200, 0.16);
+    --status-unknown-ink: #a8b6c8;
+    --status-unknown-border: rgba(168, 182, 200, 0.4);
     --status-info: #8bbcff;
     --status-info-bg: rgba(106, 168, 255, 0.18);
+    --status-info-ink: #8bbcff;
     --status-info-border: rgba(106, 168, 255, 0.4);
 
     --bg-glow-mint: rgba(48, 213, 200, 0.14);

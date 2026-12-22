@@ -56,6 +56,18 @@ const NETWORK_ALIASES = {
   mainnet: 'public',
 };
 
+// Stellar network passphrases. Used to stamp ingested events with the ledger
+// identity they were observed on so payment-intent reconciliation can match on
+// (network, tx_hash) and flag cross-network mismatches instead of reconciling
+// an intent against a transaction from a different network.
+const NETWORK_PASSPHRASES = {
+  testnet: 'Test SDF Network ; September 2015',
+  public: 'Public Global Stellar Network ; September 2015',
+};
+
+const resolveNetworkPassphrase = (networkId) =>
+  NETWORK_PASSPHRASES[networkId] || null;
+
 const deriveNetwork = () => {
   const explicit = process.env.HORIZON_NETWORK;
   if (explicit) {
@@ -74,6 +86,7 @@ const deriveNetwork = () => {
 };
 
 const NETWORK_ID = deriveNetwork();
+const NETWORK_PASSPHRASE = resolveNetworkPassphrase(NETWORK_ID);
 
 // ---------------------------------------------------------------------------
 // Asset precision & exact amount conversion (#384)
@@ -478,11 +491,18 @@ const watchAccount = (accountId, startCursor = 'now') => {
 
             // Attach exact monetary units and network identity so downstream
             // ingestion upserts key on (network, tx_hash) and store amounts as
-            // exact integers rather than floats.
+            // exact integers rather than floats. The network passphrase and
+            // ledger sequence travel with the event so payment-intent
+            // reconciliation can verify the ledger identity it matched on.
             const assetPrecision = resolveAssetPrecision(payment);
+            const ledgerSequence = Number.isInteger(payment.ledger)
+              ? payment.ledger
+              : null;
             const enrichedPayment = {
               ...payment,
               network: NETWORK_ID,
+              network_passphrase: NETWORK_PASSPHRASE,
+              ledger_sequence: ledgerSequence,
               asset_precision: assetPrecision,
               amount_units: toAmountUnits(payment.amount, assetPrecision),
               fee_units: toAmountUnits(payment.fee_paid, assetPrecision),
@@ -656,6 +676,8 @@ module.exports = {
   HORIZON_RECONNECT_MAX_MS,
   deriveNetwork,
   NETWORK_ID,
+  NETWORK_PASSPHRASE,
+  resolveNetworkPassphrase,
   toAmountUnits,
   resolveAssetPrecision,
   DEFAULT_ASSET_PRECISION,

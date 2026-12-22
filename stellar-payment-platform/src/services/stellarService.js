@@ -32,6 +32,17 @@ const HORIZON_BASE = process.env.HORIZON_BASE || 'https://horizon-testnet.stella
 // An explicit override is supported via STELLAR_NETWORK.
 const KNOWN_NETWORKS = ['pubnet', 'testnet', 'futurenet', 'sandbox'];
 
+// Network passphrases are the canonical Stellar network identity used when
+// signing/verifying transactions. Reconciliation compares the passphrase
+// (not just a friendly name) so a misconfigured Horizon base can never be
+// mistaken for another network.
+const NETWORK_PASSPHRASES = Object.freeze({
+  pubnet: 'Public Global Stellar Network ; September 2015',
+  testnet: 'Test SDF Network ; September 2015',
+  futurenet: 'Test SDF Future Network ; October 2022',
+  sandbox: 'Local Sandbox Stellar Network ; September 2022',
+});
+
 function deriveNetworkFromHorizonBase(base) {
   const url = String(base || '').toLowerCase();
   if (url.includes('testnet')) return 'testnet';
@@ -53,6 +64,19 @@ const STELLAR_NETWORK = (() => {
   }
   return deriveNetworkFromHorizonBase(HORIZON_BASE);
 })();
+
+/**
+ * Resolve the passphrase for a network identifier. An explicit
+ * STELLAR_NETWORK_PASSPHRASE override is honoured for custom/private networks
+ * and is only applied to the configured network so cross-network lookups
+ * cannot silently inherit it.
+ */
+function networkPassphraseFor(network) {
+  const resolved = resolveNetwork(network);
+  const override = (process.env.STELLAR_NETWORK_PASSPHRASE || '').trim();
+  if (override && resolved === STELLAR_NETWORK) return override;
+  return NETWORK_PASSPHRASES[resolved] || null;
+}
 
 // ---------------------------------------------------------------------------
 // Exact amount helpers
@@ -279,12 +303,49 @@ async function loadAccount(accountId) {
 }
 
 /**
+ * Extract the ledger sequence from a Horizon record. Horizon exposes it as
+ * `ledger_attr` on transaction records and `ledger` on operations; both are
+ * integers. Returns `null` when absent or malformed so callers can reject
+ * ambiguous references instead of guessing.
+ */
+function extractLedgerSequence(record) {
+  if (!record || typeof record !== 'object') return null;
+  const raw = record.ledger_attr !== undefined ? record.ledger_attr : record.ledger;
+  if (raw === undefined || raw === null || raw === '') return null;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) return null;
+  return value;
+}
+
+/**
+ * Attach network identity (name + passphrase) and ledger sequence to a
+ * Horizon record or page without mutating the original object (Horizon
+ * records may be frozen). The ledger sequence is only set when the record
+ * carries one; pages are annotated with the network only.
+ */
+function annotateNetwork(record, network) {
+  if (!record || typeof record !== 'object') return record;
+  const resolved = resolveNetwork(network);
+  const annotation = {
+    network: resolved,
+    network_passphrase: networkPassphraseFor(resolved),
+  };
+  const ledgerSequence = extractLedgerSequence(record);
+  if (ledgerSequence !== null) annotation.ledger_sequence = ledgerSequence;
+  if (Object.isFrozen(record)) {
+    return Object.assign(Object.create(Object.getPrototypeOf(record)), record, annotation);
+  }
+  return Object.assign(record, annotation);
+}
+
+/**
  * Fetch a single transaction by hash.
  *
  * Transaction hashes are only unique per network, so the result is annotated
- * with the network identity it was fetched from. Callers may pass an explicit
- * `network` (e.g. when ingesting historical data for another network) which
- * is validated against the configured Horizon base.
+ * with the network identity (name + passphrase) and ledger sequence it was
+ * fetched from. Callers may pass an explicit `network` (e.g. when ingesting
+ * historical data for another network) which is validated against the
+ * configured Horizon base.
  */
 const fetchTransactionBreaker = createBreaker(
   ({ txHash, network }) => horizon.transactions().transaction(txHash).call(),
@@ -298,7 +359,9 @@ async function fetchTransaction(txHash, network = STELLAR_NETWORK) {
 
 /**
  * Fetch all payment operations for a given transaction.
- * Returns the page annotated with the network identity.
+ * Returns the page annotated with the network identity; each record is
+ * annotated with the network and its ledger sequence so reconciliation can
+ * compare network passphrase + ledger sequence.
  */
 const fetchPaymentsForTransactionBreaker = createBreaker(
   ({ txHash, network }) => horizon.payments().forTransaction(txHash).call(),
@@ -310,6 +373,9 @@ async function fetchPaymentsForTransaction(txHash, network = STELLAR_NETWORK) {
     txHash,
     network: resolvedNetwork,
   });
+  if (page && Array.isArray(page.records)) {
+    page.records = page.records.map((record) => annotateNetwork(record, resolvedNetwork));
+  }
   return annotateNetwork(page, resolvedNetwork);
 }
 
@@ -330,15 +396,52 @@ function resolveNetwork(network) {
 }
 
 /**
- * Attach the network identity to a Horizon record or page without mutating
- * the original object (Horizon records may be frozen).
+ * Assert that a reference (network + ledger sequence) matches the configured
+ * network and, when supplied, the expected ledger sequence. Throws a typed
+ * error so reconciliation callers can reject cross-network or ambiguous
+ * references instead of silently reconciling the wrong ledger entry.
  */
-function annotateNetwork(record, network) {
-  if (!record || typeof record !== 'object') return record;
-  if (Object.isFrozen(record)) {
-    return Object.assign(Object.create(Object.getPrototypeOf(record)), record, { network });
+function assertNetworkIdentity({ network, ledgerSequence, expectedLedgerSequence } = {}) {
+  const resolved = resolveNetwork(network);
+  if (resolved !== STELLAR_NETWORK) {
+    const err = new Error(
+      `Network mismatch: reference is for "${resolved}" but service is configured for "${STELLAR_NETWORK}"`,
+    );
+    err.name = 'NetworkMismatchError';
+    err.code = 'NETWORK_MISMATCH';
+    throw err;
   }
-  return Object.assign(record, { network });
+  if (ledgerSequence === undefined || ledgerSequence === null) {
+    const err = new Error('Ledger sequence is required for reconciliation');
+    err.name = 'AmbiguousLedgerReferenceError';
+    err.code = 'AMBIGUOUS_LEDGER_REFERENCE';
+    throw err;
+  }
+  const actual = Number(ledgerSequence);
+  if (!Number.isSafeInteger(actual) || actual < 0) {
+    const err = new Error(`Invalid ledger sequence "${ledgerSequence}"`);
+    err.name = 'AmbiguousLedgerReferenceError';
+    err.code = 'AMBIGUOUS_LEDGER_REFERENCE';
+    throw err;
+  }
+  if (expectedLedgerSequence !== undefined && expectedLedgerSequence !== null) {
+    const expected = Number(expectedLedgerSequence);
+    if (!Number.isSafeInteger(expected) || expected < 0) {
+      const err = new Error(`Invalid expected ledger sequence "${expectedLedgerSequence}"`);
+      err.name = 'AmbiguousLedgerReferenceError';
+      err.code = 'AMBIGUOUS_LEDGER_REFERENCE';
+      throw err;
+    }
+    if (actual !== expected) {
+      const err = new Error(
+        `Ledger sequence mismatch: reference is at ledger ${actual} but expected ${expected}`,
+      );
+      err.name = 'LedgerSequenceMismatchError';
+      err.code = 'LEDGER_SEQUENCE_MISMATCH';
+      throw err;
+    }
+  }
+  return { network: resolved, network_passphrase: networkPassphraseFor(resolved), ledger_sequence: actual };
 }
 
 /**
@@ -584,8 +687,12 @@ module.exports = {
   // Network identity
   STELLAR_NETWORK,
   KNOWN_NETWORKS,
+  NETWORK_PASSPHRASES,
   deriveNetworkFromHorizonBase,
   resolveNetwork,
+  networkPassphraseFor,
+  extractLedgerSequence,
+  assertNetworkIdentity,
 
   // Exact amount helpers (integer units at asset precision)
   STELLAR_ASSET_PRECISION,

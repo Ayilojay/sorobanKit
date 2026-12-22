@@ -7,6 +7,12 @@ const CACHE_EXPIRATION_SECONDS = 24 * 60 * 60; // 24 hours
 // Durable retention window for persisted idempotency records. Records older
 // than this are eligible for cleanup by `cleanupExpiredIdempotencyRecords`.
 const RECORD_RETENTION_SECONDS = 24 * 60 * 60; // 24 hours
+// Maximum accepted length of a client-supplied idempotency key. Longer keys
+// are rejected with INVALID_INPUT rather than silently truncated.
+const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+// Header set on replayed responses so clients can distinguish a cached outcome
+// from a freshly executed command.
+const REPLAY_HEADER = 'X-Idempotent-Replay';
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -21,17 +27,50 @@ const computeRequestFingerprint = (req) => {
 
 /**
  * Delete persisted idempotency records whose retention window has elapsed.
- * Intended to be invoked from a scheduled job.
+ * Intended to be invoked from a scheduled job. Deletes in bounded batches so a
+ * large backlog cannot hold a long transaction or exhaust memory.
  *
  * @param {object} prismaClient Prisma client (or wrapper exposing `idempotencyRecord`)
  * @param {Date} [now]
+ * @param {{ batchSize?: number, maxBatches?: number }} [options]
  * @returns {Promise<number>} number of deleted records
  */
-const cleanupExpiredIdempotencyRecords = async (prismaClient, now = new Date()) => {
-  const result = await prismaClient.idempotencyRecord.deleteMany({
-    where: { expiresAt: { lt: now } },
-  });
-  return result.count;
+const cleanupExpiredIdempotencyRecords = async (
+  prismaClient,
+  now = new Date(),
+  options = {}
+) => {
+  const requestedBatch = Number(options.batchSize);
+  const batchSize =
+    Number.isInteger(requestedBatch) && requestedBatch > 0
+      ? Math.min(requestedBatch, MAX_CLEANUP_BATCH_SIZE)
+      : DEFAULT_CLEANUP_BATCH_SIZE;
+  const requestedMaxBatches = Number(options.maxBatches);
+  const maxBatches =
+    Number.isInteger(requestedMaxBatches) && requestedMaxBatches > 0
+      ? requestedMaxBatches
+      : Infinity;
+
+  let totalDeleted = 0;
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const expired = await prismaClient.idempotencyRecord.findMany({
+      where: { expiresAt: { lt: now } },
+      select: { id: true },
+      take: batchSize,
+    });
+    if (!expired.length) {
+      break;
+    }
+    const ids = expired.map((record) => record.id);
+    const result = await prismaClient.idempotencyRecord.deleteMany({
+      where: { id: { in: ids }, expiresAt: { lt: now } },
+    });
+    totalDeleted += result.count;
+    if (expired.length < batchSize) {
+      break;
+    }
+  }
+  return totalDeleted;
 };
 
 // Methods that create or mutate server-side state and therefore benefit from
@@ -68,8 +107,13 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
 
     // 2. Validate the key (basic length check to prevent massive keys)
     const key = idempotencyKey.trim();
-    if (!key || key.length > 128) {
-      return next(new ApiError('INVALID_INPUT', 'Invalid or too long X-Idempotency-Key'));
+    if (!key || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+      return next(
+        new ApiError(
+          'INVALID_INPUT',
+          `Invalid or too long ${IDEMPOTENCY_HEADER} (must be 1-${MAX_IDEMPOTENCY_KEY_LENGTH} characters)`
+        )
+      );
     }
 
     // Include the method and path in the cache key so identical keys on
@@ -79,7 +123,7 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
     const fingerprint = computeRequestFingerprint(req);
 
     const replayFromCache = (cached) => {
-      res.setHeader('X-Idempotent-Replay', 'true');
+      res.setHeader(REPLAY_HEADER, 'true');
       return res.status(cached.status).json(cached.body);
     };
 
@@ -113,12 +157,18 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
         const existing = await prismaClient.idempotencyRecord.findUnique({
           where: { keyHash },
         });
-        if (existing) {
+        // Records past their retention window are treated as absent so the key
+        // can be reused; cleanup will remove them on its next run.
+        const isExpired =
+          existing &&
+          existing.expiresAt &&
+          new Date(existing.expiresAt).getTime() <= Date.now();
+        if (existing && !isExpired) {
           if (existing.requestFingerprint !== fingerprint) {
             return next(
               new ApiError(
                 'CONFLICT',
-                'X-Idempotency-Key was reused with a different request payload'
+                `${IDEMPOTENCY_HEADER} was reused with a different request payload`
               )
             );
           }
@@ -130,7 +180,10 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
           }
           // Record exists but the original request is still in flight.
           return next(
-            new ApiError('CONFLICT', 'A request with this X-Idempotency-Key is already in progress')
+            new ApiError(
+              'CONFLICT',
+              `A request with this ${IDEMPOTENCY_HEADER} is already in progress`
+            )
           );
         }
       } catch (err) {
@@ -181,19 +234,18 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
         // loser of the race observes the winner's stored outcome.
         if (prismaClient) {
           const expiresAt = new Date(Date.now() + RECORD_RETENTION_SECONDS * 1000);
+          const recordData = {
+            keyHash,
+            requestFingerprint: fingerprint,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            responseBody: body,
+            expiresAt,
+          };
           prismaClient.idempotencyRecord
-            .create({
-              data: {
-                keyHash,
-                requestFingerprint: fingerprint,
-                method: req.method,
-                path: req.path,
-                status: res.statusCode,
-                responseBody: body,
-                expiresAt,
-              },
-            })
-            .catch((err) => {
+            .create({ data: recordData })
+            .catch(async (err) => {
               // P2002 = unique constraint violation; a concurrent request
               // already persisted this key, which is the expected outcome.
               if (err && err.code === 'P2002') {
@@ -216,7 +268,15 @@ const idempotencyMiddleware = (redisClient, prismaClient) => {
 module.exports = {
   idempotencyMiddleware,
   IDEMPOTENCY_HEADER,
+  REPLAY_HEADER,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+  CACHE_EXPIRATION_SECONDS,
   computeRequestFingerprint,
   cleanupExpiredIdempotencyRecords,
+  resolveRecordRetentionSeconds,
   RECORD_RETENTION_SECONDS,
+  DEFAULT_RECORD_RETENTION_SECONDS,
+  MAX_RECORD_RETENTION_SECONDS,
+  DEFAULT_CLEANUP_BATCH_SIZE,
+  MAX_CLEANUP_BATCH_SIZE,
 };

@@ -36,10 +36,85 @@ function resolveNetwork() {
 const NETWORK = resolveNetwork()
 const isMainnet = NETWORK === 'mainnet'
 
+// Centralized, color-vision-safe status tokens. Each status pairs a distinct
+// hue with a distinct icon shape and text label so state is never conveyed by
+// color alone (WCAG 1.4.1). Keep these in sync with the theme's status palette.
+const STATUS_TOKENS = {
+  mainnet: {
+    label: 'Mainnet',
+    backgroundColor: '#D1FAE5',
+    color: '#065F46',
+    borderColor: '#6EE7B7',
+    iconColor: '#059669',
+  },
+  testnet: {
+    label: 'Testnet',
+    backgroundColor: '#FEF3C7',
+    color: '#92400E',
+    borderColor: '#FCD34D',
+    iconColor: '#D97706',
+  },
+}
+
+function StatusIcon({ status, color }) {
+  if (status === 'mainnet') {
+    // Shield/check glyph: distinct shape from the testnet warning triangle.
+    return (
+      <svg
+        width="12"
+        height="12"
+        viewBox="0 0 12 12"
+        fill="none"
+        style={{ flexShrink: 0 }}
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path
+          d="M6 1L10.5 2.75V6C10.5 8.5 8.5 10.25 6 11C3.5 10.25 1.5 8.5 1.5 6V2.75L6 1Z"
+          fill={color}
+        />
+        <path
+          d="M4.1 6.1L5.4 7.4L8 4.8"
+          stroke="#FFFFFF"
+          strokeWidth="1.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    )
+  }
+
+  // Warning triangle glyph for testnet.
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      fill="none"
+      style={{ flexShrink: 0 }}
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M6 1.25L11 10.25H1L6 1.25Z" fill={color} />
+      <path
+        d="M6 4.5V7"
+        stroke="#FFFFFF"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
+      <circle cx="6" cy="8.75" r="0.7" fill="#FFFFFF" />
+    </svg>
+  )
+}
+
 export default function NetworkBadge() {
+  const status = isMainnet ? 'mainnet' : 'testnet'
+  const token = STATUS_TOKENS[status]
+
   return (
     <span
       className="network-badge"
+      data-status={status}
       style={{
         display: 'inline-flex',
         alignItems: 'center',
@@ -49,23 +124,14 @@ export default function NetworkBadge() {
         fontSize: '12px',
         fontWeight: 600,
         letterSpacing: '0.03em',
-        backgroundColor: isMainnet ? '#D1FAE5' : '#FEF3C7',
-        color: isMainnet ? '#065F46' : '#92400E',
-        border: `1px solid ${isMainnet ? '#6EE7B7' : '#FCD34D'}`,
+        backgroundColor: token.backgroundColor,
+        color: token.color,
+        border: `1px solid ${token.borderColor}`,
       }}
-      aria-label={`Network: ${isMainnet ? 'Mainnet' : 'Testnet'}`}
+      aria-label={`Network: ${token.label}`}
     >
-      <span
-        style={{
-          width: '7px',
-          height: '7px',
-          borderRadius: '50%',
-          backgroundColor: isMainnet ? '#059669' : '#D97706',
-          flexShrink: 0,
-        }}
-        aria-hidden="true"
-      />
-      {isMainnet ? 'Mainnet' : 'Testnet'}
+      <StatusIcon status={status} color={token.iconColor} />
+      {token.label}
     </span>
   )
 }

@@ -11,6 +11,7 @@ import {
 import { NAV_STORAGE_KEY, formatShortAddress, useNavState, useWalletMenu } from './shared';
 import { useFocusAnnouncement } from '../focusAnnouncement';
 import { getApiErrorMessage } from '../apiErrorCatalog';
+import { useTableDensity } from '../useTableDensity';
 
 const HISTORY_CACHE_KEY = 'stellar-history-cache';
 
@@ -178,6 +179,7 @@ function HistoryPage({
   /** @type {[string | null, (value: string | null) => void]} */
   const [lastFetchedAt, setLastFetchedAt] = useState(null);
   const [isFromCache, setIsFromCache] = useState(false);
+  const { density, toggleDensity, isCompact } = useTableDensity();
   const {
     menuRef,
     isOpen: isWalletMenuOpen,
@@ -558,6 +560,21 @@ function HistoryPage({
                   <path d="M20 4v6h-6" />
                 </svg>
               </button>
+              <button
+                type="button"
+                className="density-toggle"
+                onClick={toggleDensity}
+                aria-pressed={isCompact}
+                aria-label={
+                  isCompact
+                    ? "Switch to comfortable table density"
+                    : "Switch to compact table density"
+                }
+                data-testid="history-density-toggle"
+                data-density={density}
+              >
+                {isCompact ? "Comfortable view" : "Compact view"}
+              </button>
             </div>
           </div>
           {isOffline && (
@@ -601,80 +618,86 @@ function HistoryPage({
           {userPublicKey &&
             !historyError &&
             history.length > 0 && (
-              <table className="history-table" data-testid="history-table">
-                <thead>
-                  <tr>
-                    <th>Counterparty</th>
-                    <th>Direction</th>
-                    <th>Amount</th>
-                    <th>Status</th>
-                    <th>Details</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {history.map((entry) => (
-                    <Fragment key={entry.id}>
-                      <tr data-testid="history-row" data-entry-id={entry.id}>
-                        <td>{formatShortAddress(entry.counterparty)}</td>
-                        <td>{entry.direction}</td>
-                        <td>{entry.amount}</td>
-                        <td>{entry.status}</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="details-button"
-                            onClick={() =>
-                              setExpandedId((current) =>
-                                current === entry.id ? null : entry.id,
-                              )
-                            }
-                          >
-                            {expandedId === entry.id ? "Hide" : "View"}
-                          </button>
-                        </td>
-                      </tr>
-                      {expandedId === entry.id && (
-                        <tr className="details-row">
-                          <td colSpan={5}>
-                            <div className="details-panel">
-                              <div>
-                                <strong>Type:</strong> {entry.type}
-                              </div>
-                              <div>
-                                <strong>Counterparty:</strong>{" "}
-                                {entry.counterparty}
-                              </div>
-                              <div>
-                                <strong>Asset:</strong> {entry.asset}
-                              </div>
-                              <div>
-                                <strong>Time:</strong>{" "}
-                                {new Date(entry.createdAt).toLocaleString()}
-                              </div>
-                              <div>
-                                <strong>Hash:</strong>{" "}
-                                {entry.transactionHash || "Unavailable"}
-                              </div>
-                              {entry.explorerLink && (
-                                <div>
-                                  <a
-                                    className="details-link"
-                                    href={entry.explorerLink}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                  >
-                                    View on Stellar Expert
-                                  </a>
-                                </div>
-                              )}
-                            </div>
+              <div
+                className={`payment-table ${isCompact ? "payment-table--compact" : ""}`}
+                data-testid="history-table-container"
+                data-density={density}
+              >
+                <table className="history-table" data-testid="history-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Counterparty</th>
+                      <th scope="col">Direction</th>
+                      <th scope="col">Amount</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {history.map((entry) => (
+                      <Fragment key={entry.id}>
+                        <tr data-testid="history-row" data-entry-id={entry.id}>
+                          <td>{formatShortAddress(entry.counterparty)}</td>
+                          <td>{entry.direction}</td>
+                          <td>{entry.amount}</td>
+                          <td>{entry.status}</td>
+                          <td>
+                            <button
+                              type="button"
+                              className="details-button"
+                              onClick={() =>
+                                setExpandedId((current) =>
+                                  current === entry.id ? null : entry.id,
+                                )
+                              }
+                            >
+                              {expandedId === entry.id ? "Hide" : "View"}
+                            </button>
                           </td>
                         </tr>
-                      )}
-                    </Fragment>
-                  ))}
-                </tbody>
-              </table>
+                        {expandedId === entry.id && (
+                          <tr className="details-row">
+                            <td colSpan={5}>
+                              <div className="details-panel">
+                                <div>
+                                  <strong>Type:</strong> {entry.type}
+                                </div>
+                                <div>
+                                  <strong>Counterparty:</strong>{" "}
+                                  {entry.counterparty}
+                                </div>
+                                <div>
+                                  <strong>Asset:</strong> {entry.asset}
+                                </div>
+                                <div>
+                                  <strong>Time:</strong>{" "}
+                                  {new Date(entry.createdAt).toLocaleString()}
+                                </div>
+                                <div>
+                                  <strong>Hash:</strong>{" "}
+                                  {entry.transactionHash || "Unavailable"}
+                                </div>
+                                {entry.explorerLink && (
+                                  <div>
+                                    <a
+                                      className="details-link"
+                                      href={entry.explorerLink}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      View on Stellar Expert
+                                    </a>
+                                  </div>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           {userPublicKey && !historyError && (
             <div className="pagination-controls" data-testid="history-pagination">

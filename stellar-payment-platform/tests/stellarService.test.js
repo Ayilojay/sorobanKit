@@ -220,6 +220,58 @@ describe('StellarService — Circuit Breaker', () => {
 
       await expect(fetchTransaction('abc123')).rejects.toThrow('timeout');
     });
+
+    it('annotates the returned transaction with the resolved network identity', async () => {
+      const mockTx = { hash: 'abc123', ledger: 12345, created_at: '2024-01-01T00:00:00Z' };
+      __mockTransactionCall.mockResolvedValue(mockTx);
+
+      const result = await fetchTransaction('abc123', { network: 'testnet' });
+
+      expect(result.network).toBe('testnet');
+      expect(result.ledger).toBe(12345);
+      expect(result.hash).toBe('abc123');
+    });
+
+    it('rejects an invalid network identifier without calling Horizon', async () => {
+      __mockTransactionCall.mockClear();
+
+      await expect(
+        fetchTransaction('abc123', { network: 'not-a-network' })
+      ).rejects.toThrow();
+
+      expect(__mockTransactionCall).not.toHaveBeenCalled();
+    });
+
+    it('rejects an ambiguous network identifier without leaking it in the error', async () => {
+      const ambiguous = 'testnet/mainnet';
+
+      let caught;
+      try {
+        await fetchTransaction('abc123', { network: ambiguous });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeDefined();
+      expect(String(caught.message)).not.toContain(ambiguous);
+      expect(JSON.stringify(caught)).not.toContain(ambiguous);
+    });
+
+    it('rejects a transaction whose ledger sequence is missing or invalid', async () => {
+      __mockTransactionCall.mockResolvedValue({ hash: 'abc123', ledger: 'not-a-number' });
+
+      await expect(
+        fetchTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
+    });
+
+    it('rejects a transaction whose ledger sequence is not a positive integer', async () => {
+      __mockTransactionCall.mockResolvedValue({ hash: 'abc123', ledger: 0 });
+
+      await expect(
+        fetchTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
+    });
   });
 
   describe('fetchPaymentsForTransaction', () => {
@@ -229,6 +281,64 @@ describe('StellarService — Circuit Breaker', () => {
 
       const result = await fetchPaymentsForTransaction('abc123');
       expect(result).toEqual(mockPayments);
+    });
+
+    it('annotates returned payments with the resolved network identity', async () => {
+      const mockPayments = {
+        records: [{ id: 1, ledger: 12345, type: 'payment' }],
+      };
+      __mockCallFn.mockResolvedValue(mockPayments);
+
+      const result = await fetchPaymentsForTransaction('abc123', { network: 'mainnet' });
+
+      expect(result.network).toBe('mainnet');
+      expect(result.records[0].network).toBe('mainnet');
+      expect(result.records[0].ledger).toBe(12345);
+    });
+
+    it('rejects an invalid network identifier without calling Horizon', async () => {
+      __mockCallFn.mockClear();
+
+      await expect(
+        fetchPaymentsForTransaction('abc123', { network: 'bogus' })
+      ).rejects.toThrow();
+
+      expect(__mockCallFn).not.toHaveBeenCalled();
+    });
+
+    it('rejects an ambiguous network identifier without leaking it in the error', async () => {
+      const ambiguous = 'mainnet,testnet';
+
+      let caught;
+      try {
+        await fetchPaymentsForTransaction('abc123', { network: ambiguous });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeDefined();
+      expect(String(caught.message)).not.toContain(ambiguous);
+      expect(JSON.stringify(caught)).not.toContain(ambiguous);
+    });
+
+    it('rejects payments with a missing or invalid ledger sequence', async () => {
+      __mockCallFn.mockResolvedValue({
+        records: [{ id: 1, ledger: undefined, type: 'payment' }],
+      });
+
+      await expect(
+        fetchPaymentsForTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
+    });
+
+    it('rejects payments with a non-integer ledger sequence', async () => {
+      __mockCallFn.mockResolvedValue({
+        records: [{ id: 1, ledger: 12.5, type: 'payment' }],
+      });
+
+      await expect(
+        fetchPaymentsForTransaction('abc123', { network: 'testnet' })
+      ).rejects.toThrow();
     });
   });
 

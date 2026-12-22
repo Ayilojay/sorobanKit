@@ -24,19 +24,25 @@ describe('NetworkBadge', () => {
   it('renders "Testnet" when VITE_STELLAR_NETWORK is "testnet"', () => {
     import.meta.env.VITE_STELLAR_NETWORK = 'testnet';
 
-    render(<NetworkBadge />);
+    const { container } = render(<NetworkBadge />);
 
     expect(screen.getByText(/testnet/i)).toBeInTheDocument();
     expect(warnSpy).not.toHaveBeenCalled();
+    // Color-vision-safe status token is applied to the badge
+    expect(container.firstChild).toHaveClass('status-badge--testnet');
+    // An icon accompanies the color so status is not conveyed by color alone
+    expect(container.querySelector('svg')).toBeInTheDocument();
   });
 
   it('renders "Mainnet" when VITE_STELLAR_NETWORK is "mainnet"', () => {
     import.meta.env.VITE_STELLAR_NETWORK = 'mainnet';
 
-    render(<NetworkBadge />);
+    const { container } = render(<NetworkBadge />);
 
     expect(screen.getByText(/mainnet/i)).toBeInTheDocument();
     expect(warnSpy).not.toHaveBeenCalled();
+    expect(container.firstChild).toHaveClass('status-badge--mainnet');
+    expect(container.querySelector('svg')).toBeInTheDocument();
   });
 
   it('falls back to the heuristic and logs a warning when VITE_STELLAR_NETWORK is unset', () => {
@@ -44,9 +50,20 @@ describe('NetworkBadge', () => {
     // Point API base at a testnet-like URL so the heuristic infers "Testnet"
     import.meta.env.VITE_API_BASE = 'https://horizon-testnet.stellar.org';
 
-    render(<NetworkBadge />);
+    const { container } = render(<NetworkBadge />);
 
     expect(warnSpy).toHaveBeenCalled();
     expect(screen.getByText(/testnet/i)).toBeInTheDocument();
+    expect(container.firstChild).toHaveClass('status-badge--testnet');
+    expect(container.querySelector('svg')).toBeInTheDocument();
+  });
+
+  it('exposes the status label to assistive technology alongside the icon', () => {
+    import.meta.env.VITE_STELLAR_NETWORK = 'mainnet';
+
+    render(<NetworkBadge />);
+
+    const badge = screen.getByRole('status');
+    expect(badge).toHaveAccessibleName(/mainnet/i);
   });
 });
