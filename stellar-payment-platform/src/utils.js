@@ -188,6 +188,228 @@ function validateAmount(value, options = {}) {
   }
 }
 
+// #642 — trusted proxy configuration. Operators declare which immediate peers
+// (reverse proxies / load balancers) may supply client-IP headers. Forwarded
+// headers are only honoured when the direct peer matches this list, so a
+// client cannot spoof its own address by sending X-Forwarded-For.
+const TRUSTED_PROXY_ERROR_PREFIX = 'Invalid trusted proxy configuration';
+
+class TrustedProxyConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'TrustedProxyConfigError';
+    this.code = 'TRUSTED_PROXY_CONFIG_INVALID';
+  }
+}
+
+function parseIPv4ToInt(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    value = value * 256 + octet;
+  }
+  return value >>> 0;
+}
+
+function parseIPv6ToBigInt(ip) {
+  if (typeof ip !== 'string' || !ip.includes(':')) return null;
+  // Reject zone identifiers (e.g. fe80::1%eth0) — they are not routable addresses.
+  if (ip.includes('%')) return null;
+  const doubleColon = ip.indexOf('::');
+  if (doubleColon !== -1 && ip.indexOf('::', doubleColon + 2) !== -1) return null;
+
+  let head = ip;
+  let tail = '';
+  if (doubleColon !== -1) {
+    head = ip.slice(0, doubleColon);
+    tail = ip.slice(doubleColon + 2);
+  }
+  const headParts = head ? head.split(':') : [];
+  const tailParts = tail ? tail.split(':') : [];
+
+  // Expand an embedded IPv4 suffix (e.g. ::ffff:192.0.2.1) into two hextets.
+  const expand = (parts) => {
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.includes('.')) {
+        if (i !== parts.length - 1) return null;
+        const v4 = parseIPv4ToInt(part);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16).toString(16));
+        out.push((v4 & 0xffff).toString(16));
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+        out.push(part);
+      }
+    }
+    return out;
+  };
+
+  const headHextets = expand(headParts);
+  const tailHextets = expand(tailParts);
+  if (headHextets === null || tailHextets === null) return null;
+
+  let hextets;
+  if (doubleColon !== -1) {
+    const missing = 8 - (headHextets.length + tailHextets.length);
+    if (missing < 1) return null;
+    hextets = [...headHextets, ...new Array(missing).fill('0'), ...tailHextets];
+  } else {
+    if (headHextets.length !== 8) return null;
+    hextets = headHextets;
+  }
+
+  let value = 0n;
+  for (const hextet of hextets) {
+    value = (value << 16n) | BigInt(parseInt(hextet, 16));
+  }
+  return value;
+}
+
+function normalizeIpAddress(address) {
+  if (typeof address !== 'string') return null;
+  let candidate = address.trim();
+  if (!candidate) return null;
+  // Strip brackets from bracketed IPv6 literals (e.g. "[::1]").
+  if (candidate.startsWith('[') && candidate.endsWith(']')) {
+    candidate = candidate.slice(1, -1);
+  }
+  // Strip an optional IPv4-mapped IPv6 prefix so ::ffff:192.0.2.1 matches 192.0.2.1.
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(candidate);
+  if (mapped) {
+    const v4 = parseIPv4ToInt(mapped[1]);
+    return v4 === null ? null : { family: 4, value: BigInt(v4) };
+  }
+  if (candidate.includes(':')) {
+    const v6 = parseIPv6ToBigInt(candidate);
+    return v6 === null ? null : { family: 6, value: v6 };
+  }
+  const v4 = parseIPv4ToInt(candidate);
+  return v4 === null ? null : { family: 4, value: BigInt(v4) };
+}
+
+function parseTrustedProxyEntry(entry) {
+  const raw = typeof entry === 'string' ? entry.trim() : '';
+  if (!raw) {
+    throw new TrustedProxyConfigError(`${TRUSTED_PROXY_ERROR_PREFIX}: empty entry.`);
+  }
+  const slashIndex = raw.indexOf('/');
+  const addressPart = slashIndex === -1 ? raw : raw.slice(0, slashIndex);
+  const prefixPart = slashIndex === -1 ? null : raw.slice(slashIndex + 1);
+
+  const address = normalizeIpAddress(addressPart);
+  if (!address) {
+    throw new TrustedProxyConfigError(
+      `${TRUSTED_PROXY_ERROR_PREFIX}: "${raw}" is not a valid IP address or CIDR range.`
+    );
+  }
+
+  const maxPrefix = address.family === 4 ? 32 : 128;
+  let prefixLength = maxPrefix;
+  if (prefixPart !== null) {
+    if (!/^\d{1,3}$/.test(prefixPart)) {
+      throw new TrustedProxyConfigError(
+        `${TRUSTED_PROXY_ERROR_PREFIX}: "${raw}" has an invalid prefix length.`
+      );
+    }
+    prefixLength = Number(prefixPart);
+    if (prefixLength < 0 || prefixLength > maxPrefix) {
+      throw new TrustedProxyConfigError(
+        `${TRUSTED_PROXY_ERROR_PREFIX}: "${raw}" prefix length must be between 0 and ${maxPrefix}.`
+      );
+    }
+  }
+
+  const bits = BigInt(maxPrefix);
+  const hostBits = bits - BigInt(prefixLength);
+  const mask = hostBits === bits ? 0n : ((1n << bits) - 1n) ^ ((1n << hostBits) - 1n);
+  return {
+    family: address.family,
+    prefixLength,
+    network: address.value & mask,
+    mask,
+  };
+}
+
+function parseTrustedProxies(input) {
+  if (input === undefined || input === null) return [];
+  const entries = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+      ? input.split(',')
+      : null;
+  if (entries === null) {
+    throw new TrustedProxyConfigError(
+      `${TRUSTED_PROXY_ERROR_PREFIX}: expected a comma-separated string or an array of IP/CIDR entries.`
+    );
+  }
+  const parsed = [];
+  for (const entry of entries) {
+    if (typeof entry === 'string' && entry.trim() === '') {
+      // Tolerate trailing commas / blank segments in operator config.
+      continue;
+    }
+    parsed.push(parseTrustedProxyEntry(entry));
+  }
+  return parsed;
+}
+
+function isTrustedProxy(address, trustedProxies) {
+  const candidate = normalizeIpAddress(address);
+  if (!candidate) return false;
+  const ranges = Array.isArray(trustedProxies) ? trustedProxies : [];
+  for (const range of ranges) {
+    if (!range || range.family !== candidate.family) continue;
+    if ((candidate.value & range.mask) === range.network) return true;
+  }
+  return false;
+}
+
+function extractForwardedIps(headerValue) {
+  if (headerValue === undefined || headerValue === null) return [];
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : String(headerValue);
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+// Resolve the effective client IP. Forwarded headers are only consulted when
+// the immediate peer is a trusted proxy; otherwise the peer address is
+// returned unchanged. Walking right-to-left skips trusted hops so a client
+// cannot prepend a forged address to X-Forwarded-For.
+function resolveClientIp(req, trustedProxies) {
+  const ranges = Array.isArray(trustedProxies) ? trustedProxies : [];
+  const peer = req && (req.socket?.remoteAddress || req.connection?.remoteAddress || req.ip);
+  if (!peer) return null;
+  if (!isTrustedProxy(peer, ranges)) return peer;
+
+  const headers = (req && req.headers) || {};
+  const forwarded = extractForwardedIps(headers['x-forwarded-for']);
+  if (forwarded.length > 0) {
+    for (let i = forwarded.length - 1; i >= 0; i -= 1) {
+      const candidate = forwarded[i];
+      if (!normalizeIpAddress(candidate)) continue;
+      if (!isTrustedProxy(candidate, ranges)) return candidate;
+    }
+    // Every hop was trusted — fall back to the left-most valid entry.
+    for (const candidate of forwarded) {
+      if (normalizeIpAddress(candidate)) return candidate;
+    }
+  }
+
+  const realIp = extractForwardedIps(headers['x-real-ip'])[0];
+  if (realIp && normalizeIpAddress(realIp)) return realIp;
+
+  return peer;
+}
+
 module.exports = {
   normalizeNameTag,
   validateMemo,
@@ -208,4 +430,8 @@ module.exports = {
   formatAmount,
   isValidAmount,
   validateAmount,
+  TrustedProxyConfigError,
+  parseTrustedProxies,
+  isTrustedProxy,
+  resolveClientIp,
 };
