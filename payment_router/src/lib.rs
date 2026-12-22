@@ -1676,14 +1676,24 @@ impl PaymentRouter {
 
     /// Recovers tokens accidentally sent directly to the contract address. Admin-only.
     ///
+    /// Issue #620: recovery must never dip into funds that back outstanding
+    /// refund balances or already-accounted fee totals.  The contract's
+    /// recoverable surplus for `token` is its token balance minus the sum of
+    /// all outstanding refund balances for that token.  Recovery is rejected
+    /// with `Error::RecoveryExceedsSurplus` if `amount` exceeds that surplus,
+    /// and with `Error::InvalidAmount` if `amount <= 0`.  Recovery never
+    /// modifies `FeeTotal` or refund entries, so totals cannot be
+    /// double-counted or corrupted by repeated recovery calls.
+    ///
     /// # Parameters
     /// - `token`: Contract ID of the token to recover.
     /// - `amount`: Amount to transfer from the contract's balance to the admin.
     ///
     /// # Returns
     /// `Ok(())` on success, or `Err(Error::NotInitialized)` if the contract
-    /// has no admin set yet, or `Err(Error::InsufficientSurplus)` if `amount`
-    /// would dip into tokens backing outstanding user refunds.
+    /// has no admin set yet, `Err(Error::InvalidAmount)` if `amount <= 0`,
+    /// or `Err(Error::RecoveryExceedsSurplus)` if `amount` exceeds the
+    /// recoverable surplus.
     ///
     /// # Panics
     /// Panics if the current admin does not authorize the call, or if the
@@ -1692,19 +1702,26 @@ impl PaymentRouter {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
 
-        // Issue #611: never recover tokens that back outstanding user refunds.
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
         let contract_address = env.current_contract_address();
         let token_client = token::Client::new(&env, &token);
-        let raw_balance = token_client.balance(&contract_address);
-        let liability = Self::refund_liability_for_token(&env, &token);
-        let surplus = raw_balance.saturating_sub(liability);
-        if amount <= 0 || amount > surplus {
-            return Err(Error::InsufficientSurplus);
+        let contract_balance = token_client.balance(&contract_address);
+        let reserved = Self::total_reserved_refunds(&env, &token);
+        let surplus = contract_balance
+            .checked_sub(reserved)
+            .ok_or(Error::RecoveryExceedsSurplus)?;
+        if amount > surplus {
+            return Err(Error::RecoveryExceedsSurplus);
         }
+
         token_client.transfer(&contract_address, &admin, &amount);
 
         Ok(())
     }
+=======
 
     /// Records a token as supported. Routing accepts any token contract ID,
     /// but this entry point validates that the token exposes the required
@@ -1790,6 +1807,13 @@ impl PaymentRouter {
     /// Routes multiple payments in a single transaction. If any payment fails,
     /// the entire batch is reverted atomically.
     ///
+    /// Before any state mutation, the batch is preflighted (issue #618):
+    /// the batch length must be within `[1, MAX_BATCH_SIZE]` and the
+    /// aggregate resource cost (sum of per-item amounts, bounded by
+    /// `MAX_BATCH_RESOURCE_COST`) must be within the configured budget.
+    /// Preflight failures return actionable errors and leave all storage and
+    /// balances untouched.
+    ///
     /// # Parameters
     /// - `payments`: Batch of transfer instructions to apply in order. See
     ///   [`Payment`] for per-item constraints.
@@ -1799,6 +1823,10 @@ impl PaymentRouter {
     /// error encountered (see `route_payment` for the possible `Err`
     /// variants and their causes) if any payment fails; the Soroban host
     /// reverts all storage and balance changes from the batch in that case.
+    /// Returns `Err(Error::EmptyBatch)` for an empty batch,
+    /// `Err(Error::BatchTooLarge)` when the batch exceeds `MAX_BATCH_SIZE`,
+    /// and `Err(Error::BatchResourceLimitExceeded)` when the aggregate
+    /// resource cost exceeds `MAX_BATCH_RESOURCE_COST`.
     ///
     /// # Panics
     /// Panics if any payment's `sender` does not authorize the call, or if
@@ -1810,6 +1838,11 @@ impl PaymentRouter {
         if Self::is_paused(env.clone()) {
             return Err(Error::Paused);
         }
+
+        // Issue #618: preflight batch size and resource cost before any
+        // state mutation so oversized or invalid batches fail fast and
+        // atomically.
+        Self::preflight_batch(&payments)?;
 
         let (platform_treasury, fee_bps, fee_cap) = Self::load_fee_config(&env)?;
 
@@ -1829,6 +1862,45 @@ impl PaymentRouter {
 
         Ok(())
     }
+
+    /// Preflights a payment batch before any state mutation (issue #618).
+    ///
+    /// Validates:
+    /// - the batch is non-empty (`Error::EmptyBatch`),
+    /// - the batch length does not exceed `MAX_BATCH_SIZE`
+    ///   (`Error::BatchTooLarge`),
+    /// - every item has a positive amount within `MAX_AMOUNT`
+    ///   (`Error::LimitExceeded`), and
+    /// - the aggregate resource cost (sum of item amounts, computed with
+    ///   checked arithmetic) does not exceed `MAX_BATCH_RESOURCE_COST`
+    ///   (`Error::BatchResourceLimitExceeded`).
+    ///
+    /// Pure read-only: never mutates storage or balances.
+    fn preflight_batch(payments: &Vec<Payment>) -> Result<(), Error> {
+        let len = payments.len();
+        if len == 0 {
+            return Err(Error::EmptyBatch);
+        }
+        if len > Self::MAX_BATCH_SIZE {
+            return Err(Error::BatchTooLarge);
+        }
+
+        let mut resource_cost: i128 = 0;
+        for payment in payments.iter() {
+            if payment.amount <= 0 || payment.amount > Self::MAX_AMOUNT {
+                return Err(Error::LimitExceeded);
+            }
+            resource_cost = resource_cost
+                .checked_add(payment.amount)
+                .ok_or(Error::BatchResourceLimitExceeded)?;
+            if resource_cost > Self::MAX_BATCH_RESOURCE_COST {
+                return Err(Error::BatchResourceLimitExceeded);
+            }
+        }
+
+        Ok(())
+    }
+=======
 
     /// Returns the available internal refund balance for a user and token.
     ///
@@ -1905,8 +1977,10 @@ impl PaymentRouter {
             let contract_address = env.current_contract_address();
             let token_client = token::Client::new(&env, &token);
             token_client.transfer(&contract_address, &user, &amount);
+            // Issue #619: explicit refund withdrawal event, emitted only after
+            // the state update and token transfer succeed.
             env.events().publish(
-                (symbol_short!("withdrawn"), user.clone(), token.clone()),
+                (Symbol::new(&env, "refund_withdrawn"), user.clone(), token.clone()),
                 amount,
             );
             log!(&env, "Refund balance withdrawn by user");
@@ -1936,14 +2010,17 @@ impl PaymentRouter {
         let token_client = token::Client::new(&env, &token);
         token_client.transfer(&contract_address, &user, &amount);
 
+        // Issue #619: explicit refund withdrawal event, emitted only after
+        // the state update and token transfer succeed.
         env.events().publish(
-            (symbol_short!("withdrawn"), user.clone(), token.clone()),
+            (Symbol::new(&env, "refund_withdrawn"), user.clone(), token.clone()),
             amount,
         );
 
         log!(&env, "Refund balance withdrawn by user");
         Ok(())
     }
+=======
 
     /// Claims and withdraws the entire available refund balance for a user and token.
     ///
@@ -1986,14 +2063,23 @@ impl PaymentRouter {
 
     /// Admin-only emergency withdrawal of tokens held by this contract.
     ///
+    /// Issue #620: like `recover_tokens`, this path must not consume funds
+    /// reserved for outstanding refund balances.  The withdrawable surplus is
+    /// the contract's token balance minus the sum of all outstanding refund
+    /// balances for `token`.  `amount <= 0` returns `Error::InvalidAmount`;
+    /// `amount` above the surplus returns `Error::RecoveryExceedsSurplus`.
+    /// Fee and refund totals are left untouched so repeated calls cannot
+    /// double-count or corrupt accounting.
+    ///
     /// # Parameters
     /// - `token`: Contract ID of the token to withdraw.
     /// - `amount`: Amount to transfer from the contract's balance to the admin.
     ///
     /// # Returns
     /// `Ok(())` on success, or `Err(Error::NotInitialized)` if the contract
-    /// has no admin set yet, or `Err(Error::InsufficientSurplus)` if `amount`
-    /// would dip into tokens backing outstanding user refunds.
+    /// has no admin set yet, `Err(Error::InvalidAmount)` if `amount <= 0`,
+    /// or `Err(Error::RecoveryExceedsSurplus)` if `amount` exceeds the
+    /// recoverable surplus.
     ///
     /// # Panics
     /// Panics if the current admin does not authorize the call, or if the
@@ -2002,20 +2088,27 @@ impl PaymentRouter {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
 
-        // Issue #611: never withdraw tokens that back outstanding user refunds.
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+
         let contract_address = env.current_contract_address();
         let token_client = token::Client::new(&env, &token);
-        let raw_balance = token_client.balance(&contract_address);
-        let liability = Self::refund_liability_for_token(&env, &token);
-        let surplus = raw_balance.saturating_sub(liability);
-        if amount <= 0 || amount > surplus {
-            return Err(Error::InsufficientSurplus);
+        let contract_balance = token_client.balance(&contract_address);
+        let reserved = Self::total_reserved_refunds(&env, &token);
+        let surplus = contract_balance
+            .checked_sub(reserved)
+            .ok_or(Error::RecoveryExceedsSurplus)?;
+        if amount > surplus {
+            return Err(Error::RecoveryExceedsSurplus);
         }
+
         token_client.transfer(&contract_address, &admin, &amount);
 
         log!(&env, "Emergency withdraw executed by admin");
         Ok(())
     }
+=======
 
     // ── Schema v1 public API ─────────────────────────────────────────────────
 
@@ -2158,6 +2251,12 @@ impl PaymentRouter {
     /// entry, the original user can no longer call `withdraw_refund`.  This
     /// entry point (admin-only) transfers the balance to the admin address
     /// and emits a `refund_recovered` event so the user can be notified off-chain.
+    ///
+    /// Issue #620: the entry is removed before the transfer, so a repeated or
+    /// retried call after success returns `Error::NoRefundAvailable` and can
+    /// never double-count the recovered amount.  The recovered balance is
+    /// validated to be positive (`Error::InvalidAmount` otherwise) and the
+    /// `FeeTotal` is never modified by recovery.
     pub fn recover_expired_refund(
         env: Env,
         user: Address,
@@ -2178,6 +2277,9 @@ impl PaymentRouter {
         }
 
         let amount = entry.balance;
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
         env.storage().persistent().remove(&key);
 
         let token_client = token::Client::new(&env, &token);
@@ -2196,6 +2298,7 @@ impl PaymentRouter {
         log!(&env, "Expired refund recovered by admin");
         Ok(amount)
     }
+=======
 
     /// Returns the stored schema version (0 for pre-schema contracts).
     pub fn schema_version(env: Env) -> u32 {
@@ -4657,6 +4760,79 @@ mod v1_tests {
         assert_eq!(client.schema_version(), SCHEMA_VERSION);
     }
 
+    // ══════════════════════════════════════════════════════════════════════════
+    // Issue #617: packed spending storage migration from legacy fixtures
+    // ══════════════════════════════════════════════════════════════════════════
+    //
+    // Migration assumptions (documented for operators):
+    //  • Legacy `UserSpending` state is stored as a packed `BytesN<24>` under
+    //    `DataKey::UserSpending(user)` with layout:
+    //      bytes 0..8  = last_reset_time (u64, big-endian)
+    //      bytes 8..24 = accumulated_amount (i128, big-endian)
+    //  • The packed layout is the only on-chain representation; the legacy
+    //    `UserSpending` struct is retained for test/snapshot compatibility and
+    //    is never read from or written to storage at runtime.
+    //  • Migration is a no-op for already-packed entries: reading a legacy
+    //    fixture through the packed helpers must yield identical values to the
+    //    pre-migration struct representation.
+    //  • Malformed/truncated fixtures (wrong byte length) cannot be produced by
+    //    `BytesN<24>`; the boundary cases below cover zero, max u64, max i128,
+    //    negative accumulated amounts, and round-trip stability.
+
+    /// Round-trip of packed spending fixtures matches the legacy struct values.
+    #[test]
+    fn test_packed_spending_legacy_fixture_roundtrip() {
+        let env = Env::default();
+
+        // Zero fixture.
+        let packed_zero = pack_spending(&env, 0, 0);
+        assert_eq!(unpack_spending(&packed_zero), (0u64, 0i128));
+
+        // Typical fixture.
+        let packed_typical = pack_spending(&env, 1_700_000_000, 12_345_678);
+        assert_eq!(unpack_spending(&packed_typical), (1_700_000_000u64, 12_345_678i128));
+
+        // Boundary: max u64 timestamp and max i128 amount.
+        let packed_max = pack_spending(&env, u64::MAX, i128::MAX);
+        assert_eq!(unpack_spending(&packed_max), (u64::MAX, i128::MAX));
+
+        // Boundary: negative accumulated amount (defensive; should not occur
+        // in normal accounting but must round-trip losslessly).
+        let packed_neg = pack_spending(&env, 42, -1);
+        assert_eq!(unpack_spending(&packed_neg), (42u64, -1i128));
+    }
+
+    /// A legacy packed fixture stored under `DataKey::UserSpending` is read
+    /// back identically through the contract's packed helpers, and subsequent
+    /// writes preserve the layout.
+    #[test]
+    fn test_packed_spending_legacy_fixture_storage_read_write() {
+        let (env, client, contract_id) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        // Write a legacy packed fixture directly into persistent storage.
+        let fixture = pack_spending(&env, 1_600_000_000, 5_000);
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::UserSpending(user.clone()), &fixture);
+        });
+
+        // Read it back through the packed helpers.
+        env.as_contract(&contract_id, || {
+            let stored: BytesN<24> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::UserSpending(user.clone()))
+                .unwrap();
+            assert_eq!(unpack_spending(&stored), (1_600_000_000u64, 5_000i128));
+        });
+    }
+
     /// `finalize_migration_v0_to_v1` on a v0 contract succeeds.
     #[test]
     fn test_finalize_migration_v0_to_v1_succeeds() {
@@ -4685,6 +4861,166 @@ mod v1_tests {
             sym.map(|s| s == Symbol::new(&env, "schema_migrated")).unwrap_or(false)
         });
         assert!(found, "schema_migrated event not emitted");
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // Issue #618: preflight batch size and resource cost before transfers
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /// Normal batch within bounds succeeds.
+    #[test]
+    fn test_route_payments_preflight_normal_batch() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            token_address: token.clone(),
+            amount: 1_000,
+        });
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            token_address: token.clone(),
+            amount: 2_000,
+        });
+
+        client.route_payments(&payments);
+    }
+
+    /// Empty batch is rejected with `EmptyBatch` and no state changes.
+    #[test]
+    fn test_route_payments_preflight_empty_batch() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let payments: Vec<Payment> = Vec::new(&env);
+        let res = client.try_route_payments(&payments);
+        assert_eq!(res.unwrap_err().unwrap(), Error::EmptyBatch);
+    }
+
+    /// Oversized batch is rejected with `BatchTooLarge` before any transfer.
+    #[test]
+    fn test_route_payments_preflight_oversized_batch() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &1_000_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        for _ in 0..(PaymentRouter::MAX_BATCH_SIZE + 1) {
+            payments.push_back(Payment {
+                sender: sender.clone(),
+                recipient: recipient.clone(),
+                token_address: token.clone(),
+                amount: 1,
+            });
+        }
+
+        let res = client.try_route_payments(&payments);
+        assert_eq!(res.unwrap_err().unwrap(), Error::BatchTooLarge);
+    }
+
+    /// Boundary: a batch of exactly `MAX_BATCH_SIZE` items is accepted.
+    #[test]
+    fn test_route_payments_preflight_boundary_batch_size() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &1_000_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        for _ in 0..PaymentRouter::MAX_BATCH_SIZE {
+            payments.push_back(Payment {
+                sender: sender.clone(),
+                recipient: recipient.clone(),
+                token_address: token.clone(),
+                amount: 1,
+            });
+        }
+
+        client.route_payments(&payments);
+    }
+
+    /// Invalid input: a non-positive amount in the batch is rejected with
+    /// `LimitExceeded` before any transfer.
+    #[test]
+    fn test_route_payments_preflight_invalid_amount() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &10_000);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            token_address: token.clone(),
+            amount: 0,
+        });
+
+        let res = client.try_route_payments(&payments);
+        assert_eq!(res.unwrap_err().unwrap(), Error::LimitExceeded);
+    }
+
+    /// Resource cost above `MAX_BATCH_RESOURCE_COST` is rejected with
+    /// `BatchResourceLimitExceeded`.
+    #[test]
+    fn test_route_payments_preflight_resource_limit() {
+        let (env, client, _) = setup();
+        let admin = Address::generate(&env);
+        let treasury = Address::generate(&env);
+        let sender = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let (token, _, sac) = setup_token(&env);
+        sac.mint(&sender, &PaymentRouter::MAX_AMOUNT);
+
+        client.initialize(&admin, &treasury, &100, &50, &PaymentRouter::MAX_AMOUNT);
+
+        let mut payments = Vec::new(&env);
+        // Two max-amount items exceed MAX_BATCH_RESOURCE_COST.
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            token_address: token.clone(),
+            amount: PaymentRouter::MAX_AMOUNT,
+        });
+        payments.push_back(Payment {
+            sender: sender.clone(),
+            recipient: recipient.clone(),
+            token_address: token.clone(),
+            amount: PaymentRouter::MAX_AMOUNT,
+        });
+
+        let res = client.try_route_payments(&payments);
+        assert_eq!(res.unwrap_err().unwrap(), Error::BatchResourceLimitExceeded);
     }
 
     /// `finalize_migration_v0_to_v1` on an already-v1 contract returns

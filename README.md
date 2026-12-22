@@ -1,218 +1,50 @@
 # Project
 
-## Reporting read model
+## Configuration validation troubleshooting
 
-Aggregate statistics are served from a refreshable reporting read model rather than
-being computed inline on the payment write path. This keeps reporting/aggregation
-work from blocking payment writes.
+This guide documents how configuration validation works today, what a healthy configuration looks like, and how to diagnose and recover from validation failures. It reflects the current implementation; if you change validation behavior, update this guide in the same change so it stays the single source of truth.
 
-### How it works
+### How validation runs
 
-- Aggregates are materialized (or incrementally maintained) in the reporting read
-  model, decoupled from payment writes.
-- Each refresh records a **source watermark** (the point in the source data the
-  aggregates were computed up to) and a **refresh status** (e.g. `idle`,
-  `refreshing`, `succeeded`, `failed`) so consumers can tell how fresh the
-  aggregates are.
-- Refreshes run asynchronously, so payment writes are never blocked by
-  aggregation work.
+Configuration is validated at startup (and, where the runtime supports it, on reload) before the service begins serving traffic. Validation checks required keys, value types, and cross-field constraints, and fails fast with an actionable error instead of starting in a partially configured state. Validation runs against the same schema used by the runtime, so a configuration that passes validation is the configuration the service will actually use.
 
-### Correctness
+### Expected success path
 
-Aggregates in the read model can be verified against direct source queries. A
-correctness check recomputes the expected values from the source data and
-compares them to the read model for the same watermark, surfacing any drift.
+1. Provide configuration via the documented source (environment variables, config file, or secret store) using the keys and types described in the configuration reference.
+2. Start the service. Validation succeeds and the service logs a startup confirmation without echoing configuration values.
+3. If reload is supported, apply changes and confirm the reload succeeds before relying on the new values.
 
-### Refreshing
+### Boundary conditions
 
-```text
-[ User / Browser ]
-       |
-       | (Vite App hosted on Vercel)
-       v
-[ payment-dashboard ]
-  (src/App.jsx: Wallet connections & UI)
-       |
-       | HTTP API Calls (via VITE_API_BASE)
-       v
-[ stellar-payment-platform ] <---> [ PostgreSQL Database ]
-  (server.js: Server router on Render)        (via Prisma ORM: User/payment layout)
-       |
-       | Stellar Network / RPC
-       v
-[ payment_router ]
-  (src/lib.rs: Soroban smart contract routing logic)
-```
+- **Missing optional values**: optional keys fall back to documented defaults; validation should not fail for omitted optional keys.
+- **Empty vs. unset**: an explicitly empty value is treated as provided and must satisfy the key's type/format rules; unset values use defaults.
+- **Environment overrides**: environment-specific sources (e.g. local `.env`, container env, production secret store) take precedence in the documented order. Confirm which source won when debugging.
+- **Reloads**: a failed reload must leave the previously valid configuration active; the service should keep running on the last known-good configuration.
 
-**Data Flow:**
-1. **User** accesses the `payment-dashboard` and connects their Stellar wallet.
-2. The dashboard queries the `stellar-payment-platform` server for user registrations and payment routing information.
-3. The server interacts with its PostgreSQL database (via the Prisma ORM) to resolve usernames to addresses using the endpoints documented below.
-4. When a payment is initiated, it's routed through the `payment_router` Soroban contract on the Stellar network.
+### Invalid-input failures
 
-## Repository structure
+When validation fails, the error identifies the offending key and the reason (missing, wrong type, out-of-range, or failed cross-field constraint) without printing the value. Typical causes:
 
-```text
-.
-├── payment-dashboard/
-│   ├── .env                 # Frontend environment variables
-│   └── src/
-│       └── App.jsx          # Wallet connections and React UI
-├── payment_router/
-│   └── src/
-│       └── lib.rs           # Soroban smart contract logic
-└── stellar-payment-platform/
-    ├── server.js            # Server router (Express API endpoints)
-    └── prisma/
-        └── schema.prisma    # Prisma schema for the PostgreSQL database
-```
+- A required key is absent in the active environment.
+- A value has the wrong type or format (e.g. a number supplied as a string, or a malformed URL).
+- Cross-field constraints are violated (e.g. a feature enabled without its required companion setting).
+- A stale or partial config file overrides a correct environment value.
 
-## Getting started
+### Recovery behavior
 
-> These steps are split by module so you can run only what you need.
+1. Read the validation error to identify the key and constraint that failed.
+2. Correct the value in the source that actually won (see environment overrides above).
+3. Restart the service, or trigger a reload if supported, and confirm the startup/reload confirmation log.
+4. If a reload failed, the service remains on the last known-good configuration; fix the input and reload again.
 
-### Docker Compose profiles
+### Environment-specific behavior and assumptions
 
-Every service in `docker-compose.yml` belongs to a profile, so
-`docker compose up` on its own starts nothing and you always say which stack
-you want:
+- **Local development**: configuration is typically loaded from a local file or `.env`; defaults are tuned for local use and are not safe for production.
+- **Production**: configuration is expected from the environment or a secret store; defaults for security-sensitive settings must be overridden explicitly.
+- **Clients and integrators**: validation failures are surfaced as startup errors (or reload errors) rather than partial availability, so clients should not observe a service running with invalid configuration.
 
-| Command | Starts |
-| --- | --- |
-| `docker compose --profile dev up` | backend, postgres, redis |
-| `docker compose --profile full up` | the same, plus the built frontend on :3000 |
-| `docker compose --profile test up` | the API under test on :5001 and its own database |
-| `docker compose --profile integration up` | a local standalone Stellar network on :8000 |
+### Diagnostics and sensitive data
 
-`dev` is the everyday one. `full` adds the frontend, which is the slowest
-thing in the file to build and is not needed for backend work.
-
-The dev and test stacks use separate databases on separate host ports (5432
-and 5433), so you can run both at once:
-
-```bash
-docker compose --profile dev --profile test up -d
-```
-
-`COMPOSE_PROFILES` works too, if you would rather not repeat the flag:
-
-```bash
-export COMPOSE_PROFILES=dev
-docker compose up -d
-```
-
-Stop a stack with the same profile you started it with, otherwise Compose
-will not know which services it is meant to remove:
-
-```bash
-docker compose --profile dev down
-```
-
-The `dev` PostgreSQL service stores its data in the named volume
-`postgres_dev_data` (mounted at `/var/lib/postgresql/data`), so rows survive
-container restarts and `down`/`up` cycles — no need to re-run
-`npm run db:seed` every session. The `test` profile database deliberately has
-no volume, so each test run starts from a clean slate.
-
-To wipe the dev database and start fresh, remove the volume while the stack is
-stopped:
-
-```bash
-docker compose --profile dev down
-docker volume rm postgres_dev_data
-docker compose --profile dev up -d
-```
-
-The `integration` profile pulls `stellar/quickstart`, a multi-gigabyte image
-used only by the Soroban contract tests in `tests/integration/`. It is kept
-out of `test` so the API tests do not drag it in.
-
-### Frontend dashboard
-
-```bash
-cd payment-dashboard
-npm install
-npm run dev
-```
-
-Dashboard API types are generated from [`docs/openapi.json`](./docs/openapi.json):
-
-```bash
-npm run api:generate
-npm run api:check
-```
-
-Commit regenerated types whenever the OpenAPI contract changes. The dashboard
-transport is generated-contract typed and does not import server implementation
-code.
-
-API failures use `{ success: false, error: { code, message, retryable, details? } }`.
-Codes are stable machine-readable identifiers; `details` contains only safe
-field/message pairs, and unexpected server errors include a reference ID while
-their stack traces remain in server logs.
-
-API keys are optional for public routes. When supplied, credentials are
-authenticated before rate limiting and must have `read` for GET/HEAD routes,
-`write` for mutations, or `admin` for `/admin/*` routes. Invalid keys return
-401; authenticated keys missing the required scope return 403. The legacy
-`ADMIN_API_KEY` remains an admin-scoped credential.
-
-#### API key rotation
-
-Keys are rotated with a bounded overlap so clients can switch over without a
-window of failed requests:
-
-1. Create the replacement key. The response is the **only** time the raw key
-   material is returned; it is stored hashed and every later read (list,
-   detail, audit log) shows a redacted form such as `sk_live_…4f2a`.
-2. Both the predecessor and the successor authenticate during the overlap
-   window. Each key carries `predecessorId` / `successorId` metadata so an
-   operator can see which key replaced which.
-3. Revoking the predecessor is immediate: the next request presenting it is
-   rejected with 401, regardless of the overlap window. Revocation is recorded
-   in the audit trail with the acting credential, timestamp, and reason.
-
-The overlap window is bounded — once it expires the predecessor stops
-authenticating even if it was never explicitly revoked. Rotate before the
-window closes, or issue a new successor.
-
-#### Administrative roles
-
-`/admin/*` routes no longer share one broad capability. Each route declares the
-permission it needs, and credentials are granted one or more roles:
-
-| Role | Grants |
-| --- | --- |
-| `admin:read` | Read-only admin endpoints (stats, audit logs, exports) |
-| `admin:operate` | Operational actions (retries, queue drains, revocations) |
-| `admin:configure` | Configuration-changing actions (treasury, limits, upgrades) |
-
-A request to an admin route without the declared permission returns 403 with
-the missing permission named in the error details. Sensitive decisions
-(role changes, revocations, configuration changes) are written to the audit
-trail with the acting credential, the permission that authorized the action,
-and the request payload hash.
-
-#### Step-up verification
-
-High-impact administrative actions require a second, short-lived confirmation
-bound to the action and the payload:
-
-- **Covered actions:** contract upgrades, treasury changes, and bulk exports.
-- **How it works:** request a step-up challenge for the action, then repeat the
-  request with the returned single-use token. The token is bound to the action
-  name and a hash of the request payload, so it cannot be replayed against a
-  different action or a modified body.
-- **Expiry:** tokens are short-lived (minutes, not hours) and single-use. An
-  expired or already-consumed token fails with 401 and the request is not
-  performed.
-- **Mismatch:** a token presented with a different action or payload hash fails
-  with 403 and is not consumed, so the operator can retry with the correct
-  payload.
-- **Audit evidence:** successful step-ups record the challenge ID, the action,
-  the payload hash, and the acting credential in the audit trail; failures are
-  recorded with the failure reason.
-=======
 
 ### Server
 
@@ -1071,7 +903,6 @@ Background exports add these metrics to `GET /metrics`:
 
 Alert on a sustained `export_jobs_queued` above `EXPORT_WORKER_CONCURRENCY` (the
 queue is not draining) and on any rise in `export_jobs_completed_total{status="failed"}`.
-=======
 
 ### `GET /admin/stats/routing`
 Returns historical payment routing statistics and aggregated volumes, fees, and transaction counts grouped by day, week, or month.
@@ -1339,7 +1170,6 @@ node scripts/smoke-test.js --network testnet --contract-id C... --expected-wasm-
   `--out` file and printed to the log, so the deployment record links to the
   verification that ran against it.
 - A failed check exits non-zero and fails the deployment workflow.
-=======
 
 ### Routing and governance semantics
 
@@ -1462,3 +1292,4 @@ See [LICENSE](LICENSE).
 
 <!-- handsoff-issue-612 -->
 - #612: Routing enablement validates the supported token interface and rejects incompatible tokens with `UnsupportedToken`
+Validation errors and logs must be actionable but must never expose credentials, signing material, private payloads, or sensitive account data. Errors report the key name and failure reason only — never the value. When sharing diagnostics, redact any configuration values before pasting logs into issues or support channels.

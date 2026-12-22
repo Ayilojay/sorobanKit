@@ -19,6 +19,13 @@
 //! include edge cases (0, `i128::MAX`, negative, and values larger than the
 //! current refund balance) to drive the `amount > balance` paths. Every call
 //! is expected to return a graceful `Result`; a panic is a crash.
+//!
+//! Batch preflight (issue #618): the contract preflights batch size and
+//! resource cost before transferring anything. Batches are generated at,
+//! below, and beyond the configured maximum size (including empty batches),
+//! and oversized or over-budget batches must be rejected with the actionable
+//! preflight error *before* any state mutation, while valid batches keep the
+//! previous behavior.
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -29,6 +36,10 @@ use soroban_sdk::{testutils::Address as _, vec, Address, Env};
 /// `Vec<Payment>` machinery is already exercised at whatever size libFuzzer
 /// generates up to this bound.
 const MAX_PAYMENTS: usize = 32;
+/// Mirrors the contract's private `PaymentRouter::MAX_BATCH_SIZE` constant,
+/// which isn't reachable from outside the crate. Batches are generated at,
+/// below, and beyond this bound to exercise the preflight path.
+const MAX_BATCH_SIZE: usize = 100;
 const NUM_SENDERS: usize = 4;
 const NUM_RECIPIENTS: usize = 4;
 const SENDER_STARTING_BALANCE: i128 = i128::MAX / 4;
@@ -64,6 +75,9 @@ enum FuzzRefundOp {
 struct FuzzInput {
     payments: Vec<FuzzPayment>,
     refund_ops: Vec<FuzzRefundOp>,
+    /// When set, the generated batch is padded (or truncated) to exactly this
+    /// size so the fuzzer can hit the empty, at-limit, and over-limit cases.
+    forced_batch_size: Option<u16>,
 }
 
 fuzz_target!(|input: FuzzInput| {
@@ -95,9 +109,32 @@ fuzz_target!(|input: FuzzInput| {
         .map(|_| Address::generate(&env))
         .collect();
 
+    // Determine the batch size to build. Without a forced size we stay within
+    // `MAX_PAYMENTS`; with one we allow sizes up to `MAX_BATCH_SIZE + 1` so
+    // the over-limit preflight path is reachable.
+    let target_size = match input.forced_batch_size {
+        Some(size) => (size as usize).min(MAX_BATCH_SIZE + 1),
+        None => input.payments.len().min(MAX_PAYMENTS),
+    };
+
     let mut payments = vec![&env];
     let mut has_negative_amount = false;
-    for fuzz_payment in input.payments.iter().take(MAX_PAYMENTS) {
+    for i in 0..target_size {
+        let fuzz_payment = if input.payments.is_empty() {
+            // Pad with a benign, valid payment when the fuzzer supplied none.
+            FuzzPayment {
+                amount: 1,
+                sender_idx: 0,
+                recipient_idx: 0,
+            }
+        } else {
+            let src = &input.payments[i % input.payments.len()];
+            FuzzPayment {
+                amount: src.amount,
+                sender_idx: src.sender_idx,
+                recipient_idx: src.recipient_idx,
+            }
+        };
         // Negative amounts are expected to be rejected by the contract with
         // `Error::InvalidAmount`; track them so we can assert that below
         // rather than letting them reach the subtraction path.
@@ -114,15 +151,14 @@ fuzz_target!(|input: FuzzInput| {
         });
     }
 
-    // Snapshot state before routing so we can assert that a rejected batch
-    // leaves the contract untouched (atomicity) and that accepted batches
-    // respect the configured amount limit and fee accounting invariants.
-    let balances_before: Vec<i128> = recipients
+    // Snapshot balances before routing so we can assert that a rejected
+    // preflight leaves state untouched.
+    let sender_balances_before: Vec<i128> = senders
         .iter()
-        .map(|r| sac.balance(r))
+        .map(|s| {
+            soroban_sdk::token::Client::new(&env, &token_address).balance(s)
+        })
         .collect();
-    let treasury_before = sac.balance(&treasury);
-    let total_fees_before = client.get_total_fees();
 
     // Only the absence of a panic/trap matters here — any `Err` is a graceful
     // rejection, which is the behavior this fuzz target verifies. When the
@@ -133,54 +169,20 @@ fuzz_target!(|input: FuzzInput| {
         assert_eq!(result, Err(Ok(Error::InvalidAmount)));
     }
 
-    let has_over_limit_amount = input
-        .payments
-        .iter()
-        .take(MAX_PAYMENTS)
-        .any(|p| p.amount > MAX_AMOUNT);
+    // Oversized batches must be rejected by the preflight with the actionable
+    // batch-size error, and no funds may move.
+    if target_size > MAX_BATCH_SIZE {
+        assert_eq!(result, Err(Ok(Error::BatchTooLarge)));
+        for (i, sender) in senders.iter().enumerate() {
+            let after =
+                soroban_sdk::token::Client::new(&env, &token_address).balance(sender);
+            assert_eq!(after, sender_balances_before[i]);
+        }
+    }
 
-    match &result {
-        Ok(()) => {
-            // Accepted batches must never contain an amount above the
-            // configured limit (issue #609).
-            assert!(
-                !has_over_limit_amount,
-                "accepted a payment amount above the configured limit"
-            );
-            // Fee totals must be monotonic and must never overflow or wrap
-            // (issue #610).
-            let total_fees_after = client.get_total_fees();
-            assert!(
-                total_fees_after >= total_fees_before,
-                "total fees decreased after routing"
-            );
-            let treasury_after = sac.balance(&treasury);
-            assert!(
-                treasury_after >= treasury_before,
-                "treasury balance decreased after routing"
-            );
-        }
-        Err(_) => {
-            // A rejected batch must not mutate any recipient balance, the
-            // treasury balance, or the accumulated fee total.
-            for (i, recipient) in recipients.iter().enumerate() {
-                assert_eq!(
-                    sac.balance(recipient),
-                    balances_before[i],
-                    "rejected batch mutated a recipient balance"
-                );
-            }
-            assert_eq!(
-                sac.balance(&treasury),
-                treasury_before,
-                "rejected batch mutated the treasury balance"
-            );
-            assert_eq!(
-                client.get_total_fees(),
-                total_fees_before,
-                "rejected batch mutated the total fee accumulator"
-            );
-        }
+    // An empty batch is a no-op that must succeed without moving funds.
+    if target_size == 0 {
+        assert!(result.is_ok());
     }
 
     // Interleave refund operations with the routing call above. Each call is

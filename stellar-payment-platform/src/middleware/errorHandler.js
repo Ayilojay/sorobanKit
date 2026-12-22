@@ -11,6 +11,41 @@ const {
 } = require('../errors');
 
 /**
+ * Recognises deadline/timeout failures from the deadline utility, Node's
+ * AbortSignal, and common driver error shapes (Prisma P2024, pg 57014,
+ * generic `code === 'ETIMEDOUT'`).
+ */
+const isTimeoutError = (err) => {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+
+  if (err.code === 'REQUEST_TIMEOUT' || err.code === 'ETIMEDOUT') {
+    return true;
+  }
+
+  // Prisma: "Timed out fetching a new connection from the connection pool".
+  if (err.code === 'P2024') {
+    return true;
+  }
+
+  // PostgreSQL: query_canceled (statement_timeout).
+  if (err.code === '57014') {
+    return true;
+  }
+
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+    return true;
+  }
+
+  if (err.isTimeout === true || err.timeout === true) {
+    return true;
+  }
+
+  return false;
+};
+
+/**
  * Maps errors thrown by libraries, which carry their own conventions rather
  * than a code, onto the platform's codes.
  */
@@ -52,6 +87,19 @@ const classify = (err, req, isPrismaConnectionError) => {
 
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
     return { code: 'INVALID_INPUT', statusCode: 400, message: 'Malformed JSON payload' };
+  }
+
+  // Request deadline / timeout errors (e.g. from the deadline utility or a
+  // driver-level query timeout). These are expected, retryable failures and
+  // must never surface query text or driver internals to the client.
+  if (isTimeoutError(err)) {
+    return {
+      code: 'REQUEST_TIMEOUT',
+      statusCode: 504,
+      message: DEFAULT_MESSAGES.REQUEST_TIMEOUT,
+      retryable: true,
+      expected: true,
+    };
   }
 
   const statusCode = err.statusCode || err.status || 500;
@@ -124,4 +172,4 @@ const notFoundHandler = (req, res) =>
     }),
   );
 
-module.exports = { buildErrorHandler, notFoundHandler, classify };
+module.exports = { buildErrorHandler, notFoundHandler, classify, isTimeoutError };

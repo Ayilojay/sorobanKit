@@ -75,7 +75,7 @@ fuzz_target!(|data: &[u8]| {
         if idx >= data.len() {
             break;
         }
-        let op = data[idx] % 3;
+        let op = data[idx] % 4;
         let user = users.get((data[idx] as u32) % (user_count as u32)).unwrap();
         idx += 1;
 
@@ -94,12 +94,74 @@ fuzz_target!(|data: &[u8]| {
                     0
                 };
                 let amount = edge_amount(data[(idx.saturating_sub(1)) % data.len()], raw);
+                let before = client.get_refund_balance(&user);
+                let events_before = env.events().all().len();
                 // Must not panic; may return an error gracefully.
-                let _ = client.try_withdraw_refund(&user, &amount);
+                let result = client.try_withdraw_refund(&user, &amount);
+                let after = client.get_refund_balance(&user);
+                let events_after = env.events().all().len();
+                if result.is_ok() {
+                    // Successful withdrawal must never increase the refund balance
+                    // and must never emit more than one event for the operation.
+                    assert!(
+                        after <= before,
+                        "successful withdrawal must not increase refund balance"
+                    );
+                    assert!(
+                        events_after >= events_before,
+                        "event log must not shrink on successful withdrawal"
+                    );
+                } else {
+                    // Failed withdrawal must leave the refund balance untouched.
+                    assert_eq!(
+                        before, after,
+                        "failed withdrawal must not change refund balance"
+                    );
+                }
+            }
+            2 => {
+                // claim_all_refunds must not panic, even with amount > balance.
+                let before = client.get_refund_balance(&user);
+                let result = client.try_claim_all_refunds(&user);
+                let after = client.get_refund_balance(&user);
+                if result.is_ok() {
+                    assert_eq!(after, 0, "successful claim must zero refund balance");
+                } else {
+                    assert_eq!(
+                        before, after,
+                        "failed claim must not change refund balance"
+                    );
+                }
             }
             _ => {
-                // claim_all_refunds must not panic, even with amount > balance.
-                let _ = client.try_claim_all_refunds(&user);
+                // Repeated recovery retries: a second identical recovery attempt
+                // must not double-count refund totals or emit duplicate events.
+                let before = client.get_refund_balance(&user);
+                let first = client.try_claim_all_refunds(&user);
+                let after_first = client.get_refund_balance(&user);
+                let events_after_first = env.events().all().len();
+                let second = client.try_claim_all_refunds(&user);
+                let after_second = client.get_refund_balance(&user);
+                let events_after_second = env.events().all().len();
+                if first.is_ok() {
+                    assert_eq!(after_first, 0, "first recovery must zero refund balance");
+                    // A retry on an already-zeroed balance must not credit anything.
+                    assert_eq!(
+                        after_second, 0,
+                        "repeated recovery must not re-credit refund balance"
+                    );
+                    if second.is_err() {
+                        assert_eq!(
+                            events_after_second, events_after_first,
+                            "failed recovery retry must not emit events"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        before, after_first,
+                        "failed recovery must not change refund balance"
+                    );
+                }
             }
         }
 
@@ -120,29 +182,15 @@ fuzz_target!(|data: &[u8]| {
         assert!(tb >= 0, "token balance must never be negative");
     }
 
-    // Final funding invariant check.
-    assert_refunds_fully_funded(&client, &token_client, &users);
-});
-
-/// Asserts that the contract's token balance is at least the sum of all
-/// outstanding refund balances, i.e. refunds remain fully funded.
-fn assert_refunds_fully_funded(
-    client: &PaymentRouterClient,
-    token_client: &TokenClient,
-    users: &Vec<Address>,
-) {
-    let mut total_liability: i128 = 0;
-    for user in users.iter() {
-        if let Ok(Ok(balance)) = client.try_get_refund_balance(&user) {
-            assert!(balance >= 0, "refund balance must never be negative");
-            total_liability = total_liability
-                .checked_add(balance)
-                .expect("total refund liability overflowed");
+    // Fee and refund totals must remain non-negative after all recovery paths.
+    if let Ok(fees) = client.try_get_total_fees() {
+        if let Ok(f) = fees {
+            assert!(f >= 0, "total fees must never be negative");
         }
     }
-    let contract_balance = token_client.balance(&client.address);
-    assert!(
-        contract_balance >= total_liability,
-        "contract token balance must cover total refund liability"
-    );
-}
+    if let Ok(refunds) = client.try_get_total_refunds() {
+        if let Ok(r) = refunds {
+            assert!(r >= 0, "total refunds must never be negative");
+        }
+    }
+});

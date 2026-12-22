@@ -39,16 +39,52 @@ const sanitiseStellarAddresses = (value) => {
 
 const SANITISE_PII = LOG_LEVEL === 'debug';
 
+// W3C trace context propagation: when an active span is present (e.g. via
+// @opentelemetry/api), attach trace_id/span_id to every log record so logs can
+// be correlated with distributed traces. The lookup is lazy and defensive so
+// the logger keeps working when tracing is not installed or not active.
+const getActiveTraceContext = () => {
+  try {
+    // eslint-disable-next-line global-require
+    const { trace, context } = require('@opentelemetry/api');
+    const span = trace.getSpan(context.active());
+    if (!span) return null;
+    const spanContext = span.spanContext();
+    if (!spanContext || !spanContext.traceId || !spanContext.spanId) return null;
+    // All-zero trace ids indicate an invalid/unsampled context; skip them.
+    if (/^0+$/.test(spanContext.traceId)) return null;
+    return {
+      trace_id: spanContext.traceId,
+      span_id: spanContext.spanId,
+      trace_flags: typeof spanContext.traceFlags === 'number'
+        ? spanContext.traceFlags.toString(16).padStart(2, '0')
+        : undefined,
+    };
+  } catch {
+    return null;
+  }
+};
+
 const logger = pino({
   level: IS_TEST ? 'silent' : LOG_LEVEL,
-  hooks: SANITISE_PII
-    ? {
-        logMethod(args, method) {
-          const sanitised = args.map((arg) => sanitiseStellarAddresses(arg));
-          return method.apply(this, sanitised);
-        },
-      }
-    : undefined,
+  hooks: {
+    logMethod(args, method) {
+      const traceContext = getActiveTraceContext();
+      const prepared = traceContext
+        ? args.map((arg) => {
+            if (arg && typeof arg === 'object' && !Array.isArray(arg) && !(arg instanceof Error)) {
+              // Merge trace fields without overwriting explicit caller fields.
+              return { ...traceContext, ...arg };
+            }
+            return arg;
+          })
+        : args;
+      const sanitised = SANITISE_PII
+        ? prepared.map((arg) => sanitiseStellarAddresses(arg))
+        : prepared;
+      return method.apply(this, sanitised);
+    },
+  },
   // Attach service name and version to every log record so records from
   // multiple services can be filtered in aggregated logging platforms
   // (Grafana Loki, Datadog, etc.) without ambiguity.
@@ -147,6 +183,22 @@ const exportJobLogger = {
   recovered: (fields) => logExportJobEvent(EXPORT_JOB_EVENTS.RECOVERED, fields),
 };
 
+// Extract the W3C traceparent header (version-traceid-spanid-flags) so the
+// request log record carries the incoming trace context even before a span is
+// started. Invalid or malformed headers are ignored rather than logged.
+const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?$/i;
+
+const parseTraceparent = (headerValue) => {
+  if (typeof headerValue !== 'string') return null;
+  const match = TRACEPARENT_RE.exec(headerValue.trim());
+  if (!match) return null;
+  const [, version, traceId, spanId, flags] = match;
+  // Version 00 is the only defined version; ff is invalid.
+  if (version.toLowerCase() === 'ff') return null;
+  if (/^0+$/.test(traceId) || /^0+$/.test(spanId)) return null;
+  return { trace_id: traceId.toLowerCase(), span_id: spanId.toLowerCase(), trace_flags: flags.toLowerCase() };
+};
+
 const httpLogger = pinoHttp({
   logger,
   autoLogging: true,
@@ -166,6 +218,17 @@ const httpLogger = pinoHttp({
       if (req.raw && req.raw.body) {
         serialized.body = redactSensitive(req.raw.body);
       }
+
+      // Propagate W3C trace context from the incoming request so request logs
+      // correlate with upstream traces. Only the non-sensitive trace ids are
+      // surfaced; the raw traceparent header stays redacted with the headers.
+      const rawHeaders = (req.raw && req.raw.headers) || req.headers || {};
+      const traceContext = parseTraceparent(rawHeaders.traceparent);
+      if (traceContext) {
+        serialized.trace_id = traceContext.trace_id;
+        serialized.span_id = traceContext.span_id;
+        serialized.trace_flags = traceContext.trace_flags;
+      }
       
       return serialized;
     },
@@ -181,4 +244,6 @@ module.exports = {
   sanitiseStellarAddresses,
   exportJobLogger,
   EXPORT_JOB_EVENTS,
+  getActiveTraceContext,
+  parseTraceparent,
 };
