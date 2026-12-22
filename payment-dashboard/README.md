@@ -9,6 +9,17 @@ The payment history view preserves its sort and filter selections in the URL que
 - User interactions with sort and filter controls update the URL in place, keeping the URL as the single source of truth for history view state.
 - Account and network changes reset or revalidate history state so stale filters from a previous context are not applied to the new context.
 
+## Cancelling stale dashboard reads on route changes
+
+Dashboard reads (wallet data, API data, and payment history) are scoped to the route and context that requested them. When the route changes, any in-flight read from the previous route is cancelled or its result is discarded so stale data is never rendered.
+
+- Each read is associated with the route (and account/network context) that initiated it. On route change, in-flight reads for the previous route are aborted where the transport supports cancellation, and their results are ignored if they resolve late.
+- A read that resolves after its route is no longer active is discarded rather than applied to the current view, so slow responses cannot overwrite newer data.
+- Failed or aborted reads from a stale route do not surface errors in the current view; only failures for the active route are reported.
+- Account and network changes follow the same cancellation path, so reads from a previous account or network cannot populate the new context.
+- The success path is unchanged: reads for the active route resolve and render normally, and the latest active read remains the single source of truth for the view.
+- Diagnostics for cancelled or failed reads are actionable and never include credentials, signing material, private payloads, or sensitive account data.
+
 ## Exporting filtered payment history as CSV
 
 The payment history view can export the currently filtered result set as a CSV download.
