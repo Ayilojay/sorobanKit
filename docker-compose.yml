@@ -83,7 +83,6 @@
 # Diagnostics from the smoke test print only profile names and service names —
 # never environment values — so credentials in `.env` files are not echoed.
 services:
-  # ── dev ────────────────────────────────────────────────────────────────────
   postgres:
     profiles: ["dev", "full"]
     image: postgres:16.9-alpine@sha256:7c2f1e5b8f7c4c0f9d3f0f6f5f0b1a2c3d4e5f60718293a4b5c6d7e8f9012345
@@ -93,12 +92,9 @@ services:
         max-size: "10m"
         max-file: "3"
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: stellar_tags
-    ports:
-      # 127.0.0.1 only: reachable from the host, not from the network.
-      - "127.0.0.1:5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-app}
     volumes:
       # Named volume so seed and manual test data survive `docker compose down`
       # and the next `up`. Reset to a clean database with:
@@ -121,13 +117,12 @@ services:
     ports:
       - "6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-app}"]
+      interval: 10s
+      timeout: 5s
       retries: 5
 
   backend:
-    profiles: ["dev", "full"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -184,14 +179,19 @@ services:
         max-size: "10m"
         max-file: "3"
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: stellar_tags_test
-    # 5433 on the host so a dev postgres can stay up on 5432. Bound to
-    # 127.0.0.1 so the test database is not reachable from the network.
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
+      PORT: ${PORT:-3000}
+      # Network selection: testnet or mainnet. Must match the deployed contract set.
+      STELLAR_NETWORK: ${STELLAR_NETWORK:-testnet}
+      STELLAR_HORIZON_URL: ${STELLAR_HORIZON_URL:?STELLAR_HORIZON_URL must be set}
+      STELLAR_NETWORK_PASSPHRASE: ${STELLAR_NETWORK_PASSPHRASE:?STELLAR_NETWORK_PASSPHRASE must be set}
+      # Contract IDs are environment-specific; never reuse testnet IDs on mainnet.
+      FEDERATION_CONTRACT_ID: ${FEDERATION_CONTRACT_ID:?FEDERATION_CONTRACT_ID must be set}
+      # Signing material is injected at runtime and must never be committed.
+      SIGNING_SECRET: ${SIGNING_SECRET:?SIGNING_SECRET must be set}
     ports:
-      - "127.0.0.1:5433:5432"
-    # No volume: a test database should start empty every time.
+      - "${PORT:-3000}:${PORT:-3000}"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
