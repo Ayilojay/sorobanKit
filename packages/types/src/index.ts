@@ -21,6 +21,45 @@ export interface UsernameIdentity {
 }
 
 /**
+ * Asset identity used by selectors (issue #540):
+ *
+ * A ticker alone is not a unique asset identifier: the same ticker can be
+ * issued by different issuers, and the native asset has no issuer. Selectors
+ * for wallets, API data, and payment history must match on the full asset
+ * identity rather than on the ticker string alone.
+ *
+ * - `code` is the asset ticker (e.g. `XLM`, `USDC`).
+ * - `issuer` is the issuing account for non-native assets. It is `undefined`
+ *   for the native asset, which is distinguished by `native: true`.
+ * - `native` explicitly marks the network's native asset so it can never be
+ *   confused with an issued asset that happens to share the same code.
+ *
+ * This type is the single source of truth for asset identity; clients should
+ * derive selector keys from it (see `assetIdentityKey`) instead of comparing
+ * tickers directly.
+ */
+export interface AssetIdentity {
+  /** Asset ticker, e.g. `XLM` or `USDC`. */
+  code: string;
+  /** Issuing account for non-native assets; omitted for the native asset. */
+  issuer?: string;
+  /** True only for the network's native asset. */
+  native: boolean;
+}
+
+/**
+ * Stable, comparable key for an `AssetIdentity`. Selectors should key on this
+ * value rather than on `code` alone so that assets sharing a ticker but issued
+ * by different issuers (or the native asset) never collide.
+ */
+export function assetIdentityKey(asset: AssetIdentity): string {
+  if (asset.native) {
+    return `native:${asset.code}`;
+  }
+  return `${asset.code}:${asset.issuer ?? ''}`;
+}
+
+/**
  * Full destination context shown before signature (issue #557):
  *
  * Before a user signs a payment, clients must present the complete
@@ -42,8 +81,8 @@ export interface DestinationContext {
   recipient: UsernameIdentity;
   /** Amount to be authorized, as a decimal string to avoid precision loss. */
   amount: string;
-  /** Asset or currency identifier for the payment. */
-  asset: string;
+  /** Asset identity for the payment; selectors must match on identity, not ticker alone. */
+  asset: AssetIdentity;
   /** Recovery choices available to the user before signing. */
   recovery: RecoveryChoice[];
 }
