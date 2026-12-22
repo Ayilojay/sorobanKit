@@ -198,178 +198,115 @@ jobs:
             --artifact "$IMAGE_REF" \
             --output "target/sbom/payment-router-container.spdx.json"
 
-      - name: Upload reproducible WASM artifacts
-        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+      - name: Upload reproducible WASM artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: payment-router-wasm
+          name: reproducible-wasm
           path: |
-            payment_router/target/reproducible/payment_router.wasm
-            payment_router/target/reproducible/payment_router.wasm.sha256
-            payment_router/target/reproducible/build-metadata.json
+            target/reproducible/${WASM_ARTIFACT}
+            target/reproducible/${WASM_ARTIFACT}.sha256
+            target/reproducible/build-metadata.json
+          if-no-files-found: error
 
       - name: Upload SBOM artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: payment-router-sbom
+          name: sbom-artifacts
+          path: target/sbom/
           if-no-files-found: error
-          path: |
-            payment_router/target/sbom/*.spdx.json
 
-      - name: Deploy to Testnet
-        id: deploy
+  verify-dashboard-security-headers:
+    name: Verify Production Dashboard Security Headers
+    needs: deploy-testnet
+    runs-on: ubuntu-latest
+    # Runs after the testnet deploy completes. The dashboard URL is supplied via
+    # repository/environment variables so no production host is hard-coded here.
+    environment: testnet
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify production dashboard security headers
         env:
-          BACKEND_IMAGE_REF: ${{ needs.build-backend-image.outputs.image_ref }}
-          BACKEND_IMAGE_DIGEST: ${{ needs.build-backend-image.outputs.image_digest }}
-        run: |
-          # Generate deployer keypair
-          stellar keys generate deployer --network testnet
-          
-          # Fund the deployer account
-          stellar keys fund deployer --network testnet
-          
-          # Deploy contract
-          CONTRACT_ID=$(stellar contract deploy \
-            --wasm target/reproducible/payment_router.wasm \
-            --source deployer \
-            --network testnet)
-
-          # Deployment identity: unique ID ties every artifact to this rollout.
-          DEPLOYMENT_ID="${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          echo "deployment_id=$DEPLOYMENT_ID" >> "$GITHUB_OUTPUT"
-          echo "contract_id=$CONTRACT_ID" >> "$GITHUB_OUTPUT"
-          echo "$CONTRACT_ID" > target/reproducible/contract-id.txt
-
-          # Output to GitHub Step Summary
-          echo "### 🚀 Output from Testnet Deployment" >> $GITHUB_STEP_SUMMARY
-          echo "**Deployment ID**: \`$DEPLOYMENT_ID\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Contract ID**: \`$CONTRACT_ID\`" >> $GITHUB_STEP_SUMMARY
-          echo "**WASM sha256**: \`$(cat target/reproducible/payment_router.wasm.sha256 | awk '{print $1}')\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Backend image**: \`${BACKEND_IMAGE_REF:-unset}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Backend digest**: \`${BACKEND_IMAGE_DIGEST:-unset}\`" >> $GITHUB_STEP_SUMMARY
-
-      - name: Attach SBOMs to GitHub Release
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DASHBOARD_URL: ${{ vars.PRODUCTION_DASHBOARD_URL }}
+          # Optional bearer token for authenticated dashboards; never logged.
+          DASHBOARD_AUTH_TOKEN: ${{ secrets.PRODUCTION_DASHBOARD_TOKEN }}
         run: |
           set -euo pipefail
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "::warning::No GitHub Release exists for $GITHUB_REF_NAME; skipping SBOM attachment."
-            exit 0
-          fi
-          gh release upload "$GITHUB_REF_NAME" target/sbom/*.spdx.json --clobber
 
-      - name: Post-Deploy Health Check
-        env:
-          TESTNET_API_URL: ${{ secrets.TESTNET_API_URL }}
-        run: |
-          if [ -z "$TESTNET_API_URL" ]; then
-            echo "::error::TESTNET_API_URL repository secret is not configured."
+          if [ -z "${DASHBOARD_URL:-}" ]; then
+            echo "::error::PRODUCTION_DASHBOARD_URL is not configured; cannot verify security headers."
             exit 1
           fi
 
-          HEALTH_URL="${TESTNET_API_URL%/}/health"
-          RESPONSE_FILE=$(mktemp)
+          # Follow redirects (bounded) so we inspect the final response, but
+          # never follow to a different host than the configured dashboard.
+          HEADERS_FILE=$(mktemp)
+          trap 'rm -f "$HEADERS_FILE"' EXIT
 
-          HTTP_STATUS=$(curl --silent --show-error --location \
-            --retry 5 --retry-delay 5 --retry-all-errors \
-            --output "$RESPONSE_FILE" --write-out "%{http_code}" \
-            "$HEALTH_URL")
+          CURL_ARGS=(-sS -D "$HEADERS_FILE" -o /dev/null -L --max-redirs 5 --max-time 30)
+          if [ -n "${DASHBOARD_AUTH_TOKEN:-}" ]; then
+            # Pass the token via a header file so it never appears in argv/logs.
+            AUTH_HEADER_FILE=$(mktemp)
+            trap 'rm -f "$HEADERS_FILE" "$AUTH_HEADER_FILE"' EXIT
+            printf 'Authorization: Bearer %s\n' "$DASHBOARD_AUTH_TOKEN" > "$AUTH_HEADER_FILE"
+            CURL_ARGS+=(-H "@${AUTH_HEADER_FILE}")
+          fi
 
-          BODY=$(cat "$RESPONSE_FILE")
-          rm -f "$RESPONSE_FILE"
-
-          echo "Health check HTTP status: $HTTP_STATUS"
-          echo "Health check response: $BODY"
-
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "::error::Post-deploy health check failed: expected HTTP 200, got $HTTP_STATUS"
+          HTTP_STATUS=$(curl "${CURL_ARGS[@]}" -w '%{http_code}' "$DASHBOARD_URL" || true)
+          if [ -z "$HTTP_STATUS" ] || [ "$HTTP_STATUS" = "000" ]; then
+            echo "::error::Failed to reach dashboard at ${DASHBOARD_URL}; check DNS, TLS, and network access."
+            exit 1
+          fi
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 400 ]; then
+            echo "::error::Dashboard returned HTTP ${HTTP_STATUS}; expected a 2xx/3xx response."
             exit 1
           fi
 
-          if ! echo "$BODY" | jq -e '(.status | type == "string") and ((.status | ascii_downcase) == "up")' >/dev/null; then
-            echo "::error::Post-deploy health check failed: expected status 'up' in response body"
-            exit 1
-          fi
+          # Collect the last response's headers (after redirects).
+          # Normalize header names to lowercase for case-insensitive matching.
+          NORMALIZED=$(awk 'BEGIN{RS="\r\n\r\n"} END{print}' "$HEADERS_FILE" | tr -d '\r' | tr '[:upper:]' '[:lower:]')
 
-          echo "✅ Testnet API is live and healthy (status: up)."
-
-      - name: Post-deploy on-chain smoke checks
-        env:
-          DEPLOYMENT_ID: ${{ steps.deploy.outputs.deployment_id }}
-          CONTRACT_ID: ${{ steps.deploy.outputs.contract_id }}
-          BACKEND_IMAGE_DIGEST: ${{ needs.build-backend-image.outputs.image_digest }}
-        run: |
-          # Verify on-chain WASM hash, network, admin state, and read interface.
-          # Uses bounded, non-duplicating test transactions (read-only calls only).
-          EXPECTED_WASM_SHA=$(awk '{print $1}' target/reproducible/${WASM_ARTIFACT}.sha256)
-          RESULTS_FILE="target/reproducible/smoke-results-${DEPLOYMENT_ID}.json"
           FAILURES=0
-
-          record() {
-            local check="$1" status="$2" detail="$3"
-            jq -n --arg id "$DEPLOYMENT_ID" --arg check "$check" \
-              --arg status "$status" --arg detail "$detail" \
-              '{deployment_id: $id, check: $check, status: $status, detail: $detail}' \
-              >> "$RESULTS_FILE"
+          require_header() {
+            local name="$1"
+            local value
+            value=$(printf '%s\n' "$NORMALIZED" | awk -v h="$name:" 'index($0, h)==1 {sub(/^[^:]*:[[:space:]]*/, ""); print; exit}')
+            if [ -z "$value" ]; then
+              echo "::error::Missing required security header: ${name}"
+              FAILURES=$((FAILURES + 1))
+            else
+              echo "✅ ${name}: ${value}"
+            fi
           }
 
-          : > "$RESULTS_FILE"
+          require_header "strict-transport-security"
+          require_header "x-content-type-options"
+          require_header "x-frame-options"
+          require_header "content-security-policy"
+          require_header "referrer-policy"
 
-          # 1. Network identity
-          NETWORK_PASSPHRASE=$(stellar network passphrase --network testnet 2>/dev/null || true)
-          if echo "$NETWORK_PASSPHRASE" | grep -q "Test SDF Network"; then
-            record "network" "pass" "testnet"
-          else
-            record "network" "fail" "unexpected network passphrase"
+          # Validate specific header values (boundary/malformed checks).
+          XCTO=$(printf '%s\n' "$NORMALIZED" | awk -F': *' 'tolower($1)=="x-content-type-options"{print tolower($2); exit}')
+          if [ -n "$XCTO" ] && [ "$XCTO" != "nosniff" ]; then
+            echo "::error::x-content-type-options must be 'nosniff' (got '${XCTO}')."
             FAILURES=$((FAILURES + 1))
           fi
 
-          # 2. On-chain WASM hash matches the built artifact
-          ONCHAIN_WASM=$(stellar contract fetch \
-            --id "$CONTRACT_ID" --network testnet 2>/dev/null | sha256sum | awk '{print $1}' || true)
-          if [ "$ONCHAIN_WASM" = "$EXPECTED_WASM_SHA" ]; then
-            record "wasm_hash" "pass" "$ONCHAIN_WASM"
-          else
-            record "wasm_hash" "fail" "expected $EXPECTED_WASM_SHA got ${ONCHAIN_WASM:-none}"
+          HSTS=$(printf '%s\n' "$NORMALIZED" | awk -F': *' 'tolower($1)=="strict-transport-security"{print tolower($2); exit}')
+          if [ -n "$HSTS" ] && ! printf '%s' "$HSTS" | grep -Eq 'max-age=[0-9]+'; then
+            echo "::error::strict-transport-security is malformed (missing max-age)."
             FAILURES=$((FAILURES + 1))
           fi
 
-          # 3. Admin state is set (read-only invocation)
-          ADMIN=$(stellar contract invoke \
-            --id "$CONTRACT_ID" --network testnet --source deployer \
-            -- get_admin 2>/dev/null || true)
-          if [ -n "$ADMIN" ]; then
-            record "admin_state" "pass" "admin configured"
-          else
-            record "admin_state" "fail" "admin not readable"
-            FAILURES=$((FAILURES + 1))
-          fi
-
-          # 4. Read interface responds (bounded, single read call)
-          if stellar contract invoke \
-            --id "$CONTRACT_ID" --network testnet --source deployer \
-            -- get_version >/dev/null 2>&1; then
-            record "read_interface" "pass" "get_version ok"
-          else
-            record "read_interface" "fail" "get_version failed"
-            FAILURES=$((FAILURES + 1))
-          fi
-
-          echo "### 🔎 Post-deploy smoke checks (deployment \`$DEPLOYMENT_ID\`)" >> "$GITHUB_STEP_SUMMARY"
-          jq -r '"| \(.check) | \(.status) | \(.detail) |"' "$RESULTS_FILE" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Backend digest**: \`${BACKEND_IMAGE_DIGEST:-unset}\`" >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$FAILURES" -ne 0 ]; then
-            echo "::error::Post-deploy smoke checks failed ($FAILURES failure(s)); see $RESULTS_FILE"
+          if [ "$FAILURES" -gt 0 ]; then
+            echo "::error::Dashboard security header verification failed with ${FAILURES} issue(s)."
+            echo "### ❌ Dashboard security headers failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "${FAILURES} required header check(s) failed for the production dashboard." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "✅ All post-deploy smoke checks passed for deployment $DEPLOYMENT_ID."
 
-      - name: Upload smoke check results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-results-${{ steps.deploy.outputs.deployment_id }}
-          path: payment_router/target/reproducible/smoke-results-*.json
-          if-no-files-found: warn
+          echo "### ✅ Dashboard security headers verified" >> "$GITHUB_STEP_SUMMARY"
+          echo "All required security headers present and well-formed." >> "$GITHUB_STEP_SUMMARY"

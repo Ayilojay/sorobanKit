@@ -281,7 +281,7 @@
         "tags": ["Tags"],
         "summary": "Create payment intents in bulk",
         "operationId": "createTagsBulk",
-        "description": "Creates multiple payment intents atomically. Each request carries a client-supplied `batchId` (stable batch identifier) and each item carries a client-supplied `externalId` (stable item identifier). Persistence is all-or-nothing: if any item fails validation, no items are written and the response is `400` with per-item validation details. Item ordering in the response matches the request order. Retries are safe: repeating a request with the same `batchId` and `externalId` values returns the previously created batch (`200`) instead of creating duplicates; reusing an `externalId` with different content is rejected with `409 Conflict`.",
+        "description": "Creates multiple payment intents atomically. Each request carries a client-supplied `batchId` (stable batch identifier) and each item carries a client-supplied `externalId` (stable item identifier). Persistence is all-or-nothing: if any item fails validation, no items are written and the response is `400` with per-item validation details. Item ordering in the response matches the request order. Retries are safe: repeating a request with the same `batchId` and `externalId` values returns the previously created batch (`200`) instead of creating duplicates; reusing an `externalId` with different content is rejected with `409 Conflict`.\n\nBefore any transfer is submitted, the batch is preflighted for size and resource cost: the item count, the aggregate transfer amount, and the estimated resource cost of the whole batch are checked against the configured limits. A batch that exceeds a limit is rejected atomically before any transfer is attempted, with `400 INVALID_INPUT` (or `413 PAYLOAD_TOO_LARGE` when the batch exceeds the maximum item count) and `error.details` naming the offending field and the limit. No partial batch is ever submitted, and a rejected batch can be retried unchanged after the caller reduces its size or cost.",
         "security": [{ "bearerAuth": [] }],
         "requestBody": {
           "required": true,
@@ -316,7 +316,13 @@
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
-          "409": { "$ref": "#/components/responses/Conflict" }
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": {
+            "description": "Batch exceeds the maximum item count or resource-cost limit; rejected before any transfer is attempted",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Error" } }
+            }
+          }
         }
       }
     },
@@ -1451,7 +1457,9 @@
                   "STEP_UP_REQUIRED",
                   "STEP_UP_CHALLENGE_EXPIRED",
                   "STEP_UP_CHALLENGE_REUSED",
-                  "STEP_UP_CHALLENGE_MISMATCH"
+                  "STEP_UP_CHALLENGE_MISMATCH",
+                  "BATCH_TOO_LARGE",
+                  "RESOURCE_COST_EXCEEDED"
                 ]
               },
               "message": {
@@ -1628,6 +1636,40 @@
       "PaymentEventStream": {
         "type": "string",
         "description": "SSE stream. Each `payment.status` event carries an `id` (reconnect cursor), `event` name, and JSON `data` with `version`, `sequence`, `paymentId`, and `status`. Heartbeats are sent as SSE comments (`: heartbeat`)."
+      },
+      "RefundCreatedEvent": {
+        "type": "object",
+        "description": "Contract event emitted when a refund is created. Topic name: `refund_created`. Emitted exactly once per refund, in the same transaction that records the refund, so observers can reconstruct refund totals from the event stream alone. Additive: new payload fields may be appended within the same major version.",
+        "required": ["refundId", "paymentId", "amount", "createdAt"],
+        "properties": {
+          "refundId": { "type": "string", "description": "Stable identifier of the created refund" },
+          "paymentId": { "type": "string", "description": "Payment the refund applies to" },
+          "amount": { "type": "string", "description": "Refund amount in the token's smallest unit, as a decimal string" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "reason": { "type": "string", "description": "Optional operator-supplied reason; never contains credentials or private payloads" }
+        }
+      },
+      "RefundWithdrawnEvent": {
+        "type": "object",
+        "description": "Contract event emitted when a refund is withdrawn (recovered) back to the treasury. Topic name: `refund_withdrawn`. Emitted exactly once per withdrawal in the same transaction that moves the tokens, so fee and refund totals remain reconcilable from events. Additive: new payload fields may be appended within the same major version.",
+        "required": ["refundId", "amount", "withdrawnAt"],
+        "properties": {
+          "refundId": { "type": "string", "description": "Refund that was withdrawn" },
+          "amount": { "type": "string", "description": "Withdrawn amount in the token's smallest unit, as a decimal string" },
+          "withdrawnAt": { "type": "string", "format": "date-time" },
+          "recipient": { "type": "string", "description": "Treasury address that received the recovered tokens" }
+        }
+      },
+      "RecoveryAccountingGuarantee": {
+        "type": "object",
+        "description": "Operator-visible guarantee for token recovery paths: fee and refund totals are protected across recovery. Recovery moves only the recoverable balance; accrued fee and refund totals are never reduced, overwritten, or double-counted by a recovery path. Each recovery emits `refund_withdrawn` (or the corresponding recovery event) in the same transaction as the token movement, so totals can be reconciled from events and on-chain state. A recovery that would violate these invariants fails atomically and leaves state unchanged.",
+        "required": ["feeTotalsPreserved", "refundTotalsPreserved", "atomic"],
+        "properties": {
+          "feeTotalsPreserved": { "type": "boolean", "const": true },
+          "refundTotalsPreserved": { "type": "boolean", "const": true },
+          "atomic": { "type": "boolean", "const": true },
+          "reconcilableFromEvents": { "type": "boolean", "const": true }
+        }
       },
       "RestoreTagInput": {
         "type": "object",

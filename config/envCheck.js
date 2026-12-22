@@ -5,6 +5,33 @@
  *
  * Fails fast on missing required configuration and warns about optional
  * configuration that enables Redis-backed features.
+ *
+ * Troubleshooting guide (see also docs/configuration-validation.md):
+ *
+ * 1. Required variables
+ *    - DATABASE_URL, JWT_SECRET, STELLAR_NETWORK must be non-empty.
+ *    - Failure: checkEnv() reports "Missing required environment variable: <NAME>"
+ *      and validateEnv() throws before the process starts.
+ *    - Recovery: set the variable in your .env / deployment config and restart.
+ *
+ * 2. Tool versions (options.checkTools)
+ *    - Node.js >= 18, PostgreSQL >= 14, Redis >= 6, Docker >= 20.
+ *    - Failure: actionable upgrade instructions are returned per tool.
+ *    - Environment note: Node version is read from process.versions.node when
+ *      tools.node is not supplied; other tools are only checked when provided.
+ *
+ * 3. Production guard (options.checkProduction)
+ *    - NODE_ENV=production and production-looking DATABASE_URL hosts are rejected
+ *      for the local bootstrap. Error messages intentionally include the matched
+ *      DATABASE_URL so operators can identify the target; never log JWT_SECRET
+ *      or other credentials.
+ *
+ * 4. Redis-dependent features
+ *    - ENABLE_IDEMPOTENCY, ENABLE_RATE_LIMITER, ENABLE_FEDERATION_CACHE and
+ *      ENABLE_WEBHOOK_WORKER warn when REDIS_URL is unset. This is a warning,
+ *      not a startup failure; set REDIS_URL or start Redis via Docker Compose.
+ *
+ * Diagnostics never include secret values (e.g. JWT_SECRET) or private payloads.
  */
 
 const REQUIRED_VARS = [
@@ -176,11 +203,231 @@ function validateEnv(env = process.env, logger = console, options = {}) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Cross-target configuration drift detection
+// ---------------------------------------------------------------------------
+
+const crypto = require('crypto');
+
+// Variable names whose values are treated as secrets. Their values are never
+// emitted in resolved snapshots or drift reports; only a salted hash is kept.
+const SECRET_KEY_PATTERNS = [
+  /SECRET/i,
+  /PASSWORD/i,
+  /PASSWD/i,
+  /TOKEN/i,
+  /PRIVATE/i,
+  /CREDENTIAL/i,
+  /API_?KEY/i,
+  /ACCESS_?KEY/i,
+  /SIGNING/i,
+  /_DSN$/i,
+  /^DATABASE_URL$/i,
+  /^REDIS_URL$/i,
+  /^SENTRY_DSN$/i,
+];
+
+// Values that are safe to compare verbatim even when the key looks secret-ish
+// (e.g. booleans or short enum-like flags).
+const NON_SECRET_VALUE_PATTERN = /^(true|false|yes|no|on|off|0|1|development|staging|production|test)$/i;
+
+function isSecretKey(name) {
+  const key = String(name);
+  return SECRET_KEY_PATTERNS.some((pattern) => pattern.test(key));
+}
+
+function hashValue(value, salt) {
+  return crypto
+    .createHash('sha256')
+    .update(`${salt || ''}\u0000${String(value)}`)
+    .digest('hex');
+}
+
+/**
+ * Resolve a single target's environment into a canonical, redacted snapshot.
+ *
+ * @param {object} env - raw environment object for the target
+ * @param {object} [options]
+ * @param {string} [options.salt] - optional salt used when hashing secret values
+ * @returns {{keys: string[], entries: object}}
+ */
+function resolveTargetConfig(env = {}, options = {}) {
+  const salt = options.salt || '';
+  const keys = [];
+  const entries = {};
+
+  for (const name of Object.keys(env || {}).sort()) {
+    const raw = env[name];
+    const present = raw !== undefined && raw !== null && String(raw).trim() !== '';
+    keys.push(name);
+
+    if (!present) {
+      entries[name] = { present: false, secret: isSecretKey(name) };
+      continue;
+    }
+
+    const value = String(raw);
+    const secret = isSecretKey(name) && !NON_SECRET_VALUE_PATTERN.test(value.trim());
+
+    if (secret) {
+      entries[name] = { present: true, secret: true, hash: hashValue(value, salt) };
+    } else {
+      entries[name] = { present: true, secret: false, value };
+    }
+  }
+
+  return { keys, entries };
+}
+
+function describeEntry(entry) {
+  if (!entry || !entry.present) return '<unset>';
+  if (entry.secret) return `<redacted sha256:${String(entry.hash).slice(0, 12)}>`;
+  return entry.value;
+}
+
+/**
+ * Compare a target's resolved config against a baseline and report drift.
+ *
+ * @param {object} baseline - resolved snapshot from resolveTargetConfig
+ * @param {object} target - resolved snapshot from resolveTargetConfig
+ * @param {object} [options]
+ * @param {string} [options.targetName] - label used in the report
+ * @returns {{target: string, missing: string[], extra: string[], mismatched: object[], hasDrift: boolean}}
+ */
+function diffTargetConfig(baseline, target, options = {}) {
+  const baseEntries = (baseline && baseline.entries) || {};
+  const targetEntries = (target && target.entries) || {};
+  const targetName = options.targetName || 'target';
+
+  const baseKeys = new Set(Object.keys(baseEntries));
+  const targetKeys = new Set(Object.keys(targetEntries));
+
+  const missing = [];
+  const extra = [];
+  const mismatched = [];
+
+  for (const key of Array.from(baseKeys).sort()) {
+    if (!targetKeys.has(key)) {
+      missing.push(key);
+      continue;
+    }
+    const baseEntry = baseEntries[key];
+    const targetEntry = targetEntries[key];
+
+    if (Boolean(baseEntry.present) !== Boolean(targetEntry.present)) {
+      mismatched.push({
+        key,
+        baseline: describeEntry(baseEntry),
+        target: describeEntry(targetEntry),
+        secret: Boolean(baseEntry.secret || targetEntry.secret),
+      });
+      continue;
+    }
+
+    if (!baseEntry.present && !targetEntry.present) continue;
+
+    const baseComparable = baseEntry.secret ? baseEntry.hash : baseEntry.value;
+    const targetComparable = targetEntry.secret ? targetEntry.hash : targetEntry.value;
+
+    if (baseComparable !== targetComparable) {
+      mismatched.push({
+        key,
+        baseline: describeEntry(baseEntry),
+        target: describeEntry(targetEntry),
+        secret: Boolean(baseEntry.secret || targetEntry.secret),
+      });
+    }
+  }
+
+  for (const key of Array.from(targetKeys).sort()) {
+    if (!baseKeys.has(key)) {
+      extra.push(key);
+    }
+  }
+
+  return {
+    target: targetName,
+    missing,
+    extra,
+    mismatched,
+    hasDrift: missing.length > 0 || extra.length > 0 || mismatched.length > 0,
+  };
+}
+
+/**
+ * Detect configuration drift across deploy targets.
+ *
+ * @param {object} targets - map of target name -> raw env object
+ * @param {object} [options]
+ * @param {string} [options.baseline] - name of the baseline target (defaults to first key)
+ * @param {string} [options.salt] - salt used when hashing secret values
+ * @returns {{baseline: string, reports: object[], hasDrift: boolean}}
+ */
+function detectConfigDrift(targets = {}, options = {}) {
+  const names = Object.keys(targets || {});
+  if (names.length === 0) {
+    return { baseline: null, reports: [], hasDrift: false };
+  }
+
+  const baselineName = options.baseline && targets[options.baseline] !== undefined ? options.baseline : names[0];
+  const salt = options.salt || '';
+  const resolved = {};
+  for (const name of names) {
+    resolved[name] = resolveTargetConfig(targets[name], { salt });
+  }
+
+  const reports = [];
+  for (const name of names) {
+    if (name === baselineName) continue;
+    reports.push(diffTargetConfig(resolved[baselineName], resolved[name], { targetName: name }));
+  }
+
+  return {
+    baseline: baselineName,
+    reports,
+    hasDrift: reports.some((report) => report.hasDrift),
+  };
+}
+
+/**
+ * Format a drift report into human-readable, redacted lines.
+ */
+function formatDriftReport(result) {
+  const lines = [];
+  if (!result || !result.baseline) {
+    return ['No deploy targets provided for drift detection.'];
+  }
+  if (!result.hasDrift) {
+    return [`No configuration drift detected against baseline "${result.baseline}".`];
+  }
+  for (const report of result.reports) {
+    if (!report.hasDrift) continue;
+    lines.push(`Drift detected for target "${report.target}" (baseline "${result.baseline}"):`);
+    for (const key of report.missing) {
+      lines.push(`  - missing: ${key}`);
+    }
+    for (const key of report.extra) {
+      lines.push(`  + extra: ${key}`);
+    }
+    for (const mismatch of report.mismatched) {
+      lines.push(
+        `  ~ mismatched: ${mismatch.key} (baseline=${mismatch.baseline}, target=${mismatch.target})`
+      );
+    }
+  }
+  return lines;
+}
+
 module.exports = {
   checkEnv,
   validateEnv,
   checkToolVersions,
   checkNotProduction,
+  resolveTargetConfig,
+  diffTargetConfig,
+  detectConfigDrift,
+  formatDriftReport,
+  isSecretKey,
   REQUIRED_VARS,
   REDIS_DEPENDENT_FLAGS,
   MIN_NODE_MAJOR,
@@ -188,4 +435,5 @@ module.exports = {
   MIN_REDIS_MAJOR,
   MIN_DOCKER_MAJOR,
   PRODUCTION_DB_PATTERNS,
+  SECRET_KEY_PATTERNS,
 };
