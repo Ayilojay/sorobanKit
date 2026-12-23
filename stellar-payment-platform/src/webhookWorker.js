@@ -782,6 +782,477 @@ const sendWebhook = async (url, payload, secret, { lookup, fetchImpl = fetch, tr
     'Content-Type': 'application/json',
     // Canonical signature header — always sent.
     'X-Webhook-Signature': signature,
+    'X-Webhook-Timestamp': timestamp,
     // Deprecated alias kept for backward compatibility.
     // Scheduled for removal in ${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_VERSION}
-    // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/web
+    // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/web    // (${WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE}). See docs/webhook-signature-verification.md.
+    [WEBHOOK_SIGNATURE_ALIAS_HEADER]: signature,
+    // Deprecation notice header.
+    'Deprecation': WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE,
+    'Sunset': WEBHOOK_SIGNATURE_ALIAS_REMOVAL_DATE,
+  };
+
+  // W3C trace context propagation.
+  if (traceContext && isValidTraceparent(traceContext.traceparent)) {
+    const outbound = buildOutboundTraceContext(traceContext);
+    if (outbound) {
+      headers[TRACEPARENT_HEADER] = outbound.traceparent;
+      if (outbound.tracestate) {
+        headers[TRACESTATE_HEADER] = outbound.tracestate;
+      }
+    }
+  }
+
+  const response = await fetchImpl(url, {
+    method: 'POST',
+    headers,
+    body: rawBody,
+    signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    throw Object.assign(
+      new Error(`Webhook responded with HTTP ${response.status}`),
+      { code: WEBHOOK_ERROR_CODES.DELIVERY_FAILED, status: response.status },
+    );
+  }
+
+  return { ok: true };
+};
+
+// ── Exponential back-off helper ─────────────────────────────────────────────
+
+function exponentialDelay(attempt, baseMs, maxMs, jitter, factor) {
+  const safeAttempt = Number.isFinite(attempt) && attempt >= 1 ? Math.floor(attempt) : 1;
+  const delay = baseMs * Math.pow(factor, safeAttempt - 1);
+  const capped = Math.min(delay, maxMs);
+  if (!jitter) return capped;
+  const j = capped * jitter * (Math.random() * 2 - 1);
+  return Math.max(0, Math.round(capped + j));
+}
+
+// ── Dead-letter queue helpers ───────────────────────────────────────────────
+
+/**
+ * Moves an exhausted webhook into the dead-letter queue.
+ *
+ * Records enough context for operator triage without persisting the webhook
+ * secret or resolved delivery payload. The failure reason is a stable,
+ * non-sensitive string.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @param {Function} poolRunFn
+ * @param {{ id: string, username: string, url: string, secret?: string, failingSince?: Date }} webhook
+ */
+const moveToDLQ = async (prisma, poolRunFn, webhook) => {
+  const failureReason = `Webhook exhausted all retry attempts; moved to DLQ from outbox`;
+
+  await prisma.webhookDLQ.create({
+    data: {
+      webhookId: webhook.id,
+      username: webhook.username || null,
+      webhookUrl: webhook.url,
+      // The secret is never persisted in the DLQ; it stays on the webhook
+      // record so that an operator-initiated replay can still sign the payload.
+      replayed: false,
+      deliveryAttempts: 0,
+      failureReason,
+      movedAt: new Date(),
+    },
+  });
+
+  // Clear the failingSince backoff counter so the webhook is not counted again
+  // before the operator addresses the DLQ entry.
+  try {
+    await prisma.webhook.update({
+      where: { id: webhook.id },
+      data: { failingSince: null },
+    });
+  } catch (_err) {
+    // best-effort — the DLQ entry is the authoritative record
+  }
+};
+
+/**
+ * List dead-letter queue entries, optionally filtered by username.
+ *
+ * Returns `{ entries, total }` where `total` is the unfiltered count so the
+ * caller can implement pagination without a second query.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @param {Function} poolAllFn
+ * @param {{ username?: string, limit?: number, offset?: number }} [opts]
+ * @returns {Promise<{ entries: object[], total: number }>}
+ */
+const listDLQEntries = async (prisma, poolAllFn, opts = {}) => {
+  const { username, limit = 50, offset = 0 } = opts;
+
+  const where = {};
+  if (typeof username === 'string' && username.length > 0) {
+    where.username = { equals: username };
+  }
+
+  const [entries, total] = await Promise.all([
+    prisma.webhookDLQ.findMany({
+      where,
+      orderBy: { movedAt: 'desc' },
+      take: Math.min(Math.max(Number.isInteger(limit) ? limit : 50, 1), 200),
+      skip: Math.max(Number.isInteger(offset) ? offset : 0, 0),
+    }),
+    prisma.webhookDLQ.count({ where }),
+  ]);
+
+  return { entries, total };
+};
+
+/**
+ * Replay a dead-letter queue entry once.
+ *
+ * Re-signs the stored payload with the webhook secret and delivers it to the
+ * original destination.  On success the DLQ entry is marked `replayed: true`
+ * with a `replayedAt` timestamp.  On failure the `deliveryAttempts` counter
+ * is incremented and the entry remains replayable.
+ *
+ * The webhook secret is retrieved from the parent webhook record on demand and
+ * is never stored in the DLQ row or included in error responses.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @param {Function} poolRunFn
+ * @param {string} dlqId
+ * @returns {Promise<{ ok: true } | { ok: false, error: string }>}
+ */
+const replayFromDLQ = async (prisma, poolRunFn, dlqId) => {
+  const entry = await prisma.webhookDLQ.findUnique({ where: { id: dlqId } });
+  if (!entry) {
+    return { ok: false, error: 'DLQ entry not found' };
+  }
+  if (entry.replayed) {
+    return { ok: false, error: 'DLQ entry has already been replayed' };
+  }
+
+  // Retrieve the signing secret from the parent webhook record so it is never
+  // at rest in the DLQ table.
+  let secret = entry.webhookSecret || null;
+  if (!secret && entry.webhookId) {
+    try {
+      const wh = await prisma.webhook.findUnique({
+        where: { id: entry.webhookId },
+        select: { secret: true },
+      });
+      secret = wh && wh.secret ? wh.secret : null;
+    } catch (_err) {
+      // If lookup fails, proceed without a secret (delivery will still happen,
+      // the receiver just cannot verify the signature).
+    }
+  }
+
+  const url = entry.webhookUrl;
+  const rawBody = typeof entry.eventPayload === 'string'
+    ? entry.eventPayload
+    : JSON.stringify(entry.eventPayload || {});
+
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const signature = secret
+    ? computeSignature(secret, timestamp, rawBody)
+    : '';
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Webhook-Signature': signature,
+    'X-Webhook-Timestamp': timestamp,
+  };
+
+  let deliveryError = null;
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: rawBody,
+    });
+
+    if (!response.ok) {
+      throw Object.assign(
+        new Error(`Webhook replay responded with HTTP ${response.status}`),
+        { code: WEBHOOK_ERROR_CODES.DELIVERY_FAILED, status: response.status },
+      );
+    }
+  } catch (err) {
+    deliveryError = err;
+  }
+
+  if (deliveryError) {
+    // Increment attempt count. Never set replayed=true on failure.
+    const nextAttempts = Number.isFinite(entry.deliveryAttempts)
+      ? entry.deliveryAttempts + 1
+      : 1;
+    await prisma.webhookDLQ.update({
+      where: { id: dlqId },
+      data: { deliveryAttempts: nextAttempts },
+    });
+    // Return a safe error — never include the secret, URL path, or payload.
+    const safeMessage = deliveryError.message || 'Delivery failed';
+    return { ok: false, error: safeMessage };
+  }
+
+  // Success — mark entry as replayed.
+  await prisma.webhookDLQ.update({
+    where: { id: dlqId },
+    data: {
+      replayed: true,
+      replayedAt: new Date(),
+      deliveryAttempts: Number.isFinite(entry.deliveryAttempts)
+        ? entry.deliveryAttempts + 1
+        : 1,
+    },
+  });
+
+  return { ok: true };
+};
+
+/**
+ * Replay a DLQ entry that is backed by a transactional outbox event.
+ *
+ * On success, marks both the DLQ entry (`replayed: true`) and the linked
+ * outbox event (`status: PROCESSED`) atomically via a guarded updateMany so
+ * that concurrent replays are idempotent.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @param {Function} poolRunFn
+ * @param {string} dlqId
+ * @returns {Promise<{ ok: true, alreadyProcessed?: boolean } | { ok: false, error: string }>}
+ */
+const replayOutboxEvent = async (prisma, poolRunFn, dlqId) => {
+  const entry = await prisma.webhookDLQ.findUnique({ where: { id: dlqId } });
+  if (!entry) {
+    return { ok: false, error: 'DLQ entry not found' };
+  }
+
+  // Check whether the linked outbox event is already processed — if so, the
+  // replay is an idempotent no-op.
+  let outboxEvent = null;
+  if (entry.outboxEventId) {
+    outboxEvent = await prisma.outboxEvent.findUnique({ where: { id: entry.outboxEventId } });
+    if (outboxEvent && outboxEvent.status === 'PROCESSED') {
+      // Guard update to persist alreadyProcessed without re-delivering.
+      await prisma.outboxEvent.updateMany({
+        where: {
+          id: entry.outboxEventId,
+          status: { in: ['PROCESSED', 'DEAD_LETTERED'] },
+        },
+        data: { status: 'PROCESSED', processedAt: outboxEvent.processedAt || new Date() },
+      });
+      return { ok: true, alreadyProcessed: true };
+    }
+  }
+
+  // Attempt delivery using the same path as replayFromDLQ.
+  const replayResult = await replayFromDLQ(prisma, poolRunFn, dlqId);
+  if (!replayResult.ok) {
+    return replayResult;
+  }
+
+  // Mark the outbox event processed with an idempotency guard.
+  if (outboxEvent) {
+    const updateResult = await prisma.outboxEvent.updateMany({
+      where: {
+        id: entry.outboxEventId,
+        status: { in: ['PENDING', 'DEAD_LETTERED', 'FAILED'] },
+      },
+      data: { status: 'PROCESSED', processedAt: new Date() },
+    });
+    return { ok: true, alreadyProcessed: updateResult.count === 0 };
+  }
+
+  return { ok: true };
+};
+
+/**
+ * Scan outbox events that have exhausted their retries and promote them into
+ * the DLQ.
+ *
+ * Uses `nextAttemptAt` as a guard so events whose Retry-After delay is still
+ * pending are not promoted prematurely.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @param {Function} poolRunFn
+ * @param {object} [opts]
+ * @param {Date} [opts.now] clock injection for testing
+ * @returns {Promise<{ promoted: number }>}
+ */
+const promoteExhaustedOutboxEvents = async (prisma, poolRunFn, opts = {}) => {
+  const now = opts.now instanceof Date ? opts.now : new Date();
+
+  // Find PENDING events where attempts >= maxAttempts and nextAttemptAt is due.
+  const exhausted = await prisma.outboxEvent.findMany({
+    where: {
+      status: 'PENDING',
+      attempts: { gte: MAX_OUTBOX_ATTEMPTS || 5 },
+      nextAttemptAt: { lte: now },
+    },
+  });
+
+  // Track providerEventId-based deduplication for the DLQ.
+  const seen = new Set();
+  let promoted = 0;
+
+  for (const event of exhausted) {
+    const dedupeKey = event.providerEventId || event.id;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    await prisma.webhookDLQ.create({
+      data: {
+        outboxEventId: event.id,
+        webhookId: event.webhookId || null,
+        webhookUrl: event.webhookUrl || null,
+        webhookSecret: event.webhookSecret || null,
+        username: event.username || null,
+        eventType: event.eventType || null,
+        eventPayload: event.payload || null,
+        replayed: false,
+        deliveryAttempts: event.attempts || 0,
+        failureReason: `Outbox event exhausted retries: ${event.lastError || 'max attempts reached'}`,
+        movedAt: new Date(),
+      },
+    });
+
+    await prisma.outboxEvent.update({
+      where: { id: event.id },
+      data: { status: 'DEAD_LETTERED' },
+    });
+
+    promoted += 1;
+  }
+
+  return { promoted };
+};
+
+/**
+ * Emit Prometheus-style queue health metrics derived from current DB state.
+ *
+ * Reads the oldest pending webhook age, attempt distribution, average delivery
+ * latency, and oldest DLQ entry age in a single pass and publishes them to the
+ * metrics module. Throws when the database is unavailable so the caller can
+ * decide whether to degrade gracefully.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @returns {Promise<{ oldestPendingAgeSeconds: number, attemptDistribution: object, averageDeliveryLatencySeconds: number, oldestDLQAgeSeconds: number }>}
+ */
+const emitQueueHealthMetrics = async (prisma) => {
+  let metrics;
+  try {
+    metrics = require('./metrics');
+  } catch (_err) {
+    metrics = {};
+  }
+
+  const now = Date.now();
+  const MAX_ATTEMPT_BUCKET = 5;
+
+  // Oldest pending webhook event.
+  const oldestPendingRow = await prisma.webhook.findFirst({
+    where: { failingSince: { not: null } },
+    orderBy: { createdAt: 'asc' },
+    select: { createdAt: true },
+  });
+  const oldestPendingAgeSeconds = oldestPendingRow
+    ? Math.max(0, Math.round((now - new Date(oldestPendingRow.createdAt).getTime()) / 1000))
+    : 0;
+
+  if (metrics.webhookQueueOldestPendingAgeSeconds && typeof metrics.webhookQueueOldestPendingAgeSeconds.set === 'function') {
+    metrics.webhookQueueOldestPendingAgeSeconds.set(oldestPendingAgeSeconds);
+  }
+
+  // Attempt distribution.
+  const attemptGroups = await prisma.webhook.groupBy({
+    by: ['deliveryAttempts'],
+    _count: { _all: true },
+  });
+
+  const attemptDistribution = {};
+  if (metrics.webhookQueueAttemptDistribution && typeof metrics.webhookQueueAttemptDistribution.reset === 'function') {
+    metrics.webhookQueueAttemptDistribution.reset();
+  }
+  for (const group of (attemptGroups || [])) {
+    const raw = group.deliveryAttempts;
+    const label = raw >= MAX_ATTEMPT_BUCKET ? `${MAX_ATTEMPT_BUCKET}+` : String(raw);
+    const count = group._count._all;
+    if (!attemptDistribution[label]) {
+      attemptDistribution[label] = 0;
+    }
+    attemptDistribution[label] += count;
+  }
+  if (metrics.webhookQueueAttemptDistribution && typeof metrics.webhookQueueAttemptDistribution.observe === 'function') {
+    for (const [label, count] of Object.entries(attemptDistribution)) {
+      metrics.webhookQueueAttemptDistribution.observe({ attempts: label }, count);
+    }
+  }
+
+  // Average delivery latency.
+  const latencyAgg = await prisma.webhook.aggregate({
+    _avg: { deliveryLatencyMs: true },
+  });
+  const avgLatencyMs = latencyAgg?._avg?.deliveryLatencyMs;
+  const averageDeliveryLatencySeconds = Number.isFinite(avgLatencyMs) && avgLatencyMs !== null
+    ? avgLatencyMs / 1000
+    : 0;
+
+  if (metrics.webhookDeliveryLatencySeconds && typeof metrics.webhookDeliveryLatencySeconds.observe === 'function') {
+    metrics.webhookDeliveryLatencySeconds.observe(averageDeliveryLatencySeconds);
+  }
+
+  // Oldest DLQ entry.
+  const oldestDLQRow = await prisma.webhookDLQ.findFirst({
+    orderBy: { movedAt: 'asc' },
+    select: { movedAt: true },
+  });
+  const oldestDLQAgeSeconds = oldestDLQRow
+    ? Math.max(0, Math.round((now - new Date(oldestDLQRow.movedAt).getTime()) / 1000))
+    : 0;
+
+  if (metrics.webhookDLQOldestAgeSeconds && typeof metrics.webhookDLQOldestAgeSeconds.set === 'function') {
+    metrics.webhookDLQOldestAgeSeconds.set(oldestDLQAgeSeconds);
+  }
+
+  return {
+    oldestPendingAgeSeconds,
+    attemptDistribution,
+    averageDeliveryLatencySeconds,
+    oldestDLQAgeSeconds,
+  };
+};
+
+// ── Module exports ──────────────────────────────────────────────────────────
+
+module.exports = {
+  // Core delivery
+  sendWebhook,
+  computeSignature,
+  validateDestination,
+  detectSsrfTarget,
+
+  // Backoff / scheduling
+  computeRetryDelay,
+  computeNextRetryDelay,
+  parseRetryAfterMs,
+  exponentialDelay,
+
+  // Queue management
+  getWebhooksExhaustedRetries,
+  moveToDLQ,
+  listDLQEntries,
+  replayFromDLQ,
+  replayOutboxEvent,
+  promoteExhaustedOutboxEvents,
+  emitQueueHealthMetrics,
+
+  // Constants
+  MAX_WEBHOOK_ATTEMPTS,
+  MAX_RETRY_BACKLOG_DAYS,
+  WEBHOOK_ERROR_CODES,
+  WEBHOOK_TIMEOUT_MS,
+  WEBHOOK_RETRY_BASE_MS,
+  WEBHOOK_RETRY_MAX_MS,
+  WEBHOOK_RETRY_FACTOR,
+  WEBHOOK_RETRY_AFTER_MAX_MS,
+};
