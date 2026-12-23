@@ -46,6 +46,8 @@ import {
   createPaymentOperationId,
 } from '../paymentCoordination';
 import { getStatusToken } from '../statusTokens';
+import { normalizeCanonical } from '../utils/amounts';
+import { recordRecentPayment, findDuplicatePayment } from '../recentPayments';
 
 const ACTIVE_NETWORK = networks.testnet.networkPassphrase;
 
@@ -152,6 +154,12 @@ function Dashboard({
     tone: 'unknown',
   });
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  /**
+   * Non-null while the confirmation dialog is open and a recent identical
+   * payment was found within the warning window. The user can still proceed.
+   * @type {[{ recipientLabel: string, amount: string, minutesAgo: number } | null, Function]}
+   */
+  const [duplicateWarning, setDuplicateWarning] = useState(null);
   const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
 
   // Centralized focus + live-region announcements. Background refreshes pass
@@ -432,6 +440,31 @@ function Dashboard({
       return;
     }
 
+    // Check for a recent identical payment and surface a non-blocking warning
+    // inside the confirmation dialog. The resolved address is not available
+    // yet at this stage, so we match on the raw recipient input (nameTag.trim())
+    // exactly as it will be stored when the payment succeeds.
+    const canonicalAmount = normalizeCanonical(amount.trim()) ?? amount.trim();
+    if (userPublicKey) {
+      const duplicate = findDuplicatePayment(
+        userPublicKey,
+        ACTIVE_NETWORK,
+        { recipient: nameTag.trim(), amount: canonicalAmount },
+      );
+      if (duplicate) {
+        const minutesAgo = Math.floor((Date.now() - duplicate.sentAt) / 60000);
+        setDuplicateWarning({
+          recipientLabel: duplicate.recipientLabel || duplicate.recipient,
+          amount: duplicate.amount,
+          minutesAgo,
+        });
+      } else {
+        setDuplicateWarning(null);
+      }
+    } else {
+      setDuplicateWarning(null);
+    }
+
     setIsConfirmOpen(true);
   };
 
@@ -529,6 +562,13 @@ function Dashboard({
       toast.success("Payment submitted.", { id: toastId });
       displayMessage("Payment submitted successfully.", "success");
       announce("Payment submitted successfully.", 'polite');
+      // Record the completed payment so the duplicate-payment warning can fire
+      // if the same recipient and amount are submitted within the next 10 minutes.
+      recordRecentPayment(userPublicKey, ACTIVE_NETWORK, {
+        recipient: recipientInput,
+        recipientLabel: recipientInput,
+        amount: normalizeCanonical(String(amountValue)) ?? String(amountValue),
+      });
       clearPaymentCoordination();
       coordinationChannelRef.current?.postMessage({
         type: 'payment-finished',
@@ -548,6 +588,7 @@ function Dashboard({
       setIsProcessing(false);
       setIsSubmitting(false);
       setIsConfirmOpen(false);
+      setDuplicateWarning(null);
     }
   };
 
@@ -750,7 +791,7 @@ function Dashboard({
 
         <Dialog
           isOpen={isConfirmOpen}
-          onClose={() => setIsConfirmOpen(false)}
+          onClose={() => { setIsConfirmOpen(false); setDuplicateWarning(null); }}
           title="Confirm payment"
           description="Review the details below before submitting."
           confirmLabel="Confirm and send"
@@ -764,6 +805,13 @@ function Dashboard({
             <dt>Amount</dt>
             <dd>{formatAmount(amount) ?? amount}</dd>
           </dl>
+          {duplicateWarning && (
+            <StatusMessage
+              text={`You sent ${duplicateWarning.amount} to ${duplicateWarning.recipientLabel} ${duplicateWarning.minutesAgo} minute${duplicateWarning.minutesAgo === 1 ? '' : 's'} ago. Check History before sending again.`}
+              tone="warning"
+              testId="dashboard-duplicate-warning"
+            />
+          )}
         </Dialog>
 
         {status.text && (

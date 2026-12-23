@@ -835,6 +835,7 @@ label {
 input {
   width: 100%;
   padding: 12px;
+  min-height: 44px;
   margin-top: 8px;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -855,6 +856,7 @@ button {
   color: var(--ink-inverse-strong);
   border: none;
   padding: 12px 14px;
+  min-height: 44px;
   font-size: 15px;
   font-weight: 600;
   border-radius: 12px;
@@ -1295,5 +1297,168 @@ button.disconnect-button:hover:not(:disabled) {
   /* Preserve visible focus indicators. */
   input:focus {
     box-shadow: 0 0 0 3px var(--ring) !important;
+  }
+}
+
+/* ── Large-text and browser-zoom layout (WCAG 1.4.4, 1.4.10) ─────────────── */
+
+/*
+ * Financial amounts and long addresses must wrap rather than overflow their
+ * containers. word-break: break-word (alias for overflow-wrap: anywhere with
+ * break-word semantics) handles wallet addresses without spaces.
+ */
+.balance-value {
+  overflow-wrap: break-word;
+  word-break: break-word;
+  min-width: 0;
+}
+
+/*
+ * Confirmation dialog detail rows. The dl can contain long recipient
+ * addresses or large amounts. flex-wrap: wrap lets dt/dd pairs stack when
+ * horizontal space is insufficient (e.g. at 200% zoom).
+ */
+.confirm-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+}
+
+.confirm-details dt {
+  font-weight: 600;
+  min-width: 6rem;
+  flex-shrink: 0;
+}
+
+.confirm-details dd {
+  margin: 0;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  min-width: 0;
+  flex: 1 1 10rem;
+}
+
+/*
+ * Status messages must wrap their text at zoom rather than clip or overflow.
+ * The .status-message-text span carries the user-facing payload.
+ */
+.status-message {
+  overflow-wrap: break-word;
+  word-break: break-word;
+  overflow: visible;
+}
+
+.status-message-text {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/*
+ * Offline notice: wraps within the viewport at any zoom level.
+ */
+.offline-notice {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/*
+ * Dialog zoom safety: the overlay fills the viewport and the dialog itself
+ * is capped to 90 vh / min(90vw, 480px) so it stays on-screen at 400% zoom
+ * and scrolls rather than overflowing off the edge.
+ */
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-overlay);
+  z-index: 100;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.dialog {
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 24px;
+  box-shadow: var(--shadow);
+  width: min(90vw, 480px);
+  max-height: 90vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.dialog__title {
+  margin: 0 0 8px;
+  font-size: 20px;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.dialog__description {
+  margin: 0 0 16px;
+  color: var(--muted);
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.dialog__content {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/*
+ * Single-column reflow at 480px and below (effective viewport at ≥200% zoom
+ * on a 1280px display, and all narrow device layouts). No horizontal
+ * scrolling is introduced at this breakpoint.
+ */
+@media (max-width: 480px) {
+  .dashboard {
+    flex-direction: column;
+    padding: 16px;
+  }
+
+  .payment-form,
+  .balance-panel,
+  .receive-panel {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .confirm-details {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .confirm-details dt,
+  .confirm-details dd {
+    flex: none;
+    width: 100%;
+  }
+
+  .dialog {
+    width: 100%;
+    max-width: 100%;
+    border-radius: 12px;
+    padding: 16px;
+  }
+
+  .metric {
+    font-size: 22px;
+  }
+
+  .headline {
+    font-size: 20px;
+  }
+
+  .topbar-actions {
+    flex-wrap: wrap;
+    gap: 8px;
   }
 }

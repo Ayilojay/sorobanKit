@@ -81,3 +81,18 @@ This document must be updated whenever any of the following change:
 - `payment-dashboard/src/views/HelpPage.jsx` help content
 
 An automated test asserts that the matrix entries match the configured Playwright projects and the wallet packages declared in `payment-dashboard/package.json`.
+## Large-text and browser-zoom behavior
+
+The dashboard supports WCAG 1.4.4 (Resize Text, AA) and 1.4.10 (Reflow, AAA):
+
+- At 200% browser zoom, all payment form controls, the balance panel, status messages, confirmation dialogs, and navigation remain usable with no horizontal scrolling required at a 1280 px viewport.
+- At 400% browser zoom (effective ~320 px viewport), the layout reflows to a single-column view. No content is clipped or hidden.
+- Financial amounts and account addresses use `overflow-wrap: break-word` to prevent long strings from overflowing their containers.
+- Interactive elements (`button`, `input`) use `min-height` rather than fixed heights so they grow with system font size increases up to 2×.
+- The confirmation dialog is capped to `min(90vw, 480px)` wide and `90vh` tall; it scrolls vertically rather than overflowing off-screen at zoom.
+
+### Assumptions for operators
+
+- These layout rules apply to the default theme. Custom operator themes that override CSS custom properties (e.g. `--ink`, `--surface`) should retain `min-height` on interactive elements and `overflow-wrap: break-word` on amount/address elements.
+- RTL text direction does not break the layout structurally but is not fully localized in this release.
+- The 480 px single-column breakpoint is effective width, not device width; at 200% zoom on a 1280 px display the effective viewport is 640 px, which remains two-column. At 400% zoom (effective 320 px) the single-column reflow applies.
