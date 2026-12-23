@@ -1,6 +1,7 @@
+'use strict';
+
 const cron = require('node-cron');
 const { logger } = require('./logger');
-const { purgeExpiredIdempotencyRecords } = require('./idempotency-retention');
 
 /**
  * Number of days after which a registration is considered stale.
@@ -8,6 +9,29 @@ const { purgeExpiredIdempotencyRecords } = require('./idempotency-retention');
  * address will be removed; those that do match will be flagged instead.
  */
 const STALE_THRESHOLD_DAYS = 90;
+
+/**
+ * Number of hours an idempotency record is retained before it becomes
+ * eligible for purge.  Configurable via IDEMPOTENCY_RETENTION_HOURS.
+ * Defaults to 24 hours.  Non-positive or non-numeric values fall back to
+ * the default so that a misconfigured environment does not silently purge
+ * all records.
+ */
+function getIdempotencyRetentionHours() {
+  const raw = process.env.IDEMPOTENCY_RETENTION_HOURS;
+  if (raw === undefined || raw === null || raw === '') return 24;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 24;
+  return parsed;
+}
+
+const IDEMPOTENCY_RETENTION_DAYS = getIdempotencyRetentionHours() / 24;
+
+/**
+ * Maximum number of idempotency records deleted in a single batch.
+ * Bounded to prevent long-running transactions on large tables.
+ */
+const IDEMPOTENCY_PURGE_BATCH_SIZE = 500;
 
 function getWebhookDlqMaxAgeDays() {
   const configuredDays = Number(process.env.WEBHOOK_DLQ_MAX_AGE_DAYS);
@@ -25,6 +49,36 @@ const ACTIVE_NETWORK_ADDRESSES = new Set([
 ]);
 
 /**
+ * Purge expired idempotency records in bounded batches.
+ *
+ * Loops until a batch returns fewer rows than IDEMPOTENCY_PURGE_BATCH_SIZE,
+ * which signals the table has been drained below the cutoff.  Each batch is
+ * a separate DELETE so the work is spread across small transactions and does
+ * not hold a long-running lock.
+ *
+ * @param {import('@prisma/client').PrismaClient} prisma
+ * @returns {Promise<number>} total number of records deleted
+ */
+async function purgeExpiredIdempotencyRecords(prisma) {
+  const retentionHours = getIdempotencyRetentionHours();
+  const cutoff = new Date(Date.now() - retentionHours * 60 * 60 * 1000);
+
+  let totalPruned = 0;
+  while (true) {
+    const result = await prisma.idempotencyRecord.deleteMany({
+      where: { createdAt: { lt: cutoff } },
+      take: IDEMPOTENCY_PURGE_BATCH_SIZE,
+    });
+    const count = result.count || 0;
+    totalPruned += count;
+    if (count < IDEMPOTENCY_PURGE_BATCH_SIZE) {
+      break;
+    }
+  }
+  return totalPruned;
+}
+
+/**
  * Runs the stale-account cleanup logic against the provided Prisma client.
  * The function is exported separately so it can be unit-tested without needing
  * a live cron scheduler.
@@ -35,9 +89,11 @@ const ACTIVE_NETWORK_ADDRESSES = new Set([
  *   - Registrations older than STALE_THRESHOLD_DAYS whose address IS in
  *     ACTIVE_NETWORK_ADDRESSES are flagged by setting flaggedAt to the
  *     current timestamp (only if not already flagged).
+ *   - Webhook DLQ entries older than WEBHOOK_DLQ_MAX_AGE_DAYS are deleted.
+ *   - Expired idempotency records are purged in bounded batches.
  *
  * @param {import('@prisma/client').PrismaClient} prisma - A Prisma client.
- * @returns {Promise<{pruned: number, flagged: number}>}
+ * @returns {Promise<{ pruned: number, flagged: number, dlqPruned: number, idempotencyPruned: number }>}
  */
 async function runCleanup(prisma) {
   const cutoff = new Date();
@@ -67,12 +123,13 @@ async function runCleanup(prisma) {
     data: { flaggedAt: new Date() },
   });
 
+  // 3. Prune old webhook DLQ entries.
   const dlqPruneResult = await prisma.webhookDLQ.deleteMany({
     where: { movedAt: { lt: dlqCutoff } },
   });
 
-  // 3. Purge expired idempotency records in bounded batches.
-  const idempotencyPurged = await purgeExpiredIdempotencyRecords(prisma);
+  // 4. Purge expired idempotency records in bounded batches.
+  const idempotencyPruned = await purgeExpiredIdempotencyRecords(prisma);
 
   const pruned = pruneResult.count;
   const flagged = flagResult.count;
@@ -81,15 +138,14 @@ async function runCleanup(prisma) {
   logger.info('Purge completed', { table: 'User', operation: 'deleteMany', count: pruned });
   logger.info('Purge completed', { table: 'User', operation: 'updateMany', count: flagged });
   logger.info('[cleanup-cron] Pruned old webhook DLQ entries', { count: dlqPruned });
-  logger.info('[cleanup-cron] Purged expired idempotency records', { count: idempotencyPurged });
+  logger.info('[cleanup-cron] Pruned expired idempotency records', { count: idempotencyPruned });
 
-  return { pruned, flagged, dlqPruned, idempotencyPurged };
+  return { pruned, flagged, dlqPruned, idempotencyPruned };
 }
 
 /**
- * Default upper bound (in ms) that `stopCleanupJob` will wait for an in-flight
- * sweep to finish before giving up.  Overridable via the
- * CLEANUP_SHUTDOWN_TIMEOUT_MS environment variable.
+ * Default upper bound (in ms) that `stop` will wait for an in-flight sweep
+ * to finish before giving up.  Overridable via CLEANUP_SHUTDOWN_TIMEOUT_MS.
  */
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -125,13 +181,13 @@ function scheduleCleanupJob(prisma) {
     logger.info('[cleanup-cron] Starting stale-account sweep…');
     const run = (async () => {
       try {
-        const { pruned, flagged, dlqPruned, idempotencyPurged } = await runCleanup(prisma);
-        const total = pruned + flagged + dlqPruned + idempotencyPurged;
+        const { pruned, flagged, dlqPruned, idempotencyPruned } = await runCleanup(prisma);
+        const total = pruned + flagged + dlqPruned + idempotencyPruned;
         logger.info('[cleanup-cron] Sweep complete', {
           pruned,
           flagged,
           dlqPruned,
-          idempotencyPurged,
+          idempotencyPruned,
           total,
         });
       } catch (err) {
@@ -219,6 +275,9 @@ function scheduleCleanupJob(prisma) {
 module.exports = {
   scheduleCleanupJob,
   runCleanup,
+  purgeExpiredIdempotencyRecords,
   STALE_THRESHOLD_DAYS,
+  IDEMPOTENCY_RETENTION_DAYS,
+  IDEMPOTENCY_PURGE_BATCH_SIZE,
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
 };
