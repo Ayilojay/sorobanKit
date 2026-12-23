@@ -24,7 +24,6 @@ function formatIssues(error) {
 function withRedactedErrors(schema) {
   return schema;
 }
-=======
 
 /** GET /transactions/export query. */
 const exportQuerySchema = z

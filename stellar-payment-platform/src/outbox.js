@@ -70,7 +70,6 @@ const ZERO_TRACE_ID = '0'.repeat(32);
 const ZERO_SPAN_ID = '0'.repeat(16);
 
 const OUTBOX_STATUS = Object.freeze({
-=======
   PENDING: 'pending',
   PROCESSING: 'processing',
   PROCESSED: 'processed',

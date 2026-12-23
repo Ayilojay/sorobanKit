@@ -8,6 +8,7 @@ A payment platform built on the Stellar network.
 - [Database Setup](#database-setup)
 - [Migrations](#migrations)
 - [Configuration](#configuration)
+- [Transaction Simulation](#transaction-simulation)
 - [Graceful Shutdown](#graceful-shutdown)
 - [Audit Integrity](#audit-integrity)
 - [Horizon Stream Cursors](#horizon-stream-cursors)
@@ -102,6 +103,10 @@ The manifest is written to deployment metadata and is safe to read at any time; 
 ## Configuration
 
 Configuration is provided via environment variables. See `.env.example` for the full list.
+
+## Transaction Simulation
+
+The authenticated `POST /api/v1/payments/simulate` endpoint preflights the payment router's `route_payment` contract invocation without signing or submitting it. See the [transaction simulation guide](./docs/transaction-simulation.md) for request fields, response codes, and configuration.
 
 ## Graceful Shutdown
 

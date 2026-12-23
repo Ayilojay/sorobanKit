@@ -21,7 +21,6 @@ const DEFAULT_RATE_LIMIT_POLICY = Object.freeze({
 const MAX_REQUESTS_PER_WINDOW = 10000;
 const MAX_WINDOW_SECONDS = 3600;
 const MAX_BURST = 1000;
-=======
 
 const hashKey = (key) => crypto.createHash('sha256').update(key).digest('hex');
 

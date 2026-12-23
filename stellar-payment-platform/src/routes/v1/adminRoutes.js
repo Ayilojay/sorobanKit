@@ -368,6 +368,3 @@ router.get(
 
   return router;
 };
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>
