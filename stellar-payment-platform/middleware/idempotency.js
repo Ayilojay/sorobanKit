@@ -273,10 +273,5 @@ module.exports = {
   CACHE_EXPIRATION_SECONDS,
   computeRequestFingerprint,
   cleanupExpiredIdempotencyRecords,
-  resolveRecordRetentionSeconds,
   RECORD_RETENTION_SECONDS,
-  DEFAULT_RECORD_RETENTION_SECONDS,
-  MAX_RECORD_RETENTION_SECONDS,
-  DEFAULT_CLEANUP_BATCH_SIZE,
-  MAX_CLEANUP_BATCH_SIZE,
 };

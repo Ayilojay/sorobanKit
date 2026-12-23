@@ -233,6 +233,76 @@ const httpError = (message, statusCode) => {
   return error;
 };
 
+const FORBIDDEN_CODE = 'FORBIDDEN';
+
+const forbiddenError = (message = 'You do not have permission to access this resource.') => {
+  const error = httpError(message, 403);
+  error.code = FORBIDDEN_CODE;
+  return error;
+};
+
+const normalizePrincipal = (principal) => {
+  if (!principal || typeof principal !== 'object') {
+    return { username: null, address: null };
+  }
+  const rawUsername = principal.username;
+  const rawAddress = principal.address;
+  const username =
+    typeof rawUsername === 'string' && rawUsername.trim()
+      ? normalizeNameTag(rawUsername.trim()).toLowerCase()
+      : null;
+  const address =
+    typeof rawAddress === 'string' && rawAddress.trim() ? rawAddress.trim() : null;
+  return { username, address };
+};
+
+const isAuthenticated = (principal) => {
+  const { username, address } = normalizePrincipal(principal);
+  return Boolean(username || address);
+};
+
+const isOwner = (principal, resource) => {
+  const { username, address } = normalizePrincipal(principal);
+  if (!username && !address) return false;
+
+  let resourceUsername = null;
+  let resourceAddress = null;
+  if (typeof resource === 'string') {
+    const trimmed = resource.trim();
+    if (!trimmed) return false;
+    if (StrKey.isValidEd25519PublicKey(trimmed)) {
+      resourceAddress = trimmed;
+    } else {
+      resourceUsername = normalizeNameTag(trimmed).toLowerCase();
+    }
+  } else if (resource && typeof resource === 'object') {
+    if (typeof resource.username === 'string' && resource.username.trim()) {
+      resourceUsername = normalizeNameTag(resource.username.trim()).toLowerCase();
+    }
+    if (typeof resource.address === 'string' && resource.address.trim()) {
+      resourceAddress = resource.address.trim();
+    }
+  } else {
+    return false;
+  }
+
+  if (username && resourceUsername && username === resourceUsername) return true;
+  if (address && resourceAddress && address === resourceAddress) return true;
+  return false;
+};
+
+const canAccess = (principal, resource) => isOwner(principal, resource);
+
+const assertOwnership = (principal, resource) => {
+  if (!isAuthenticated(principal)) {
+    throw forbiddenError('Authentication required.');
+  }
+  if (!isOwner(principal, resource)) {
+    throw forbiddenError();
+  }
+  return true;
+};
+
 /**
  * Returns true when the supplied actor is an administrator.  Accepts either a
  * boolean flag (`isAdmin`) or a role string (`role === 'admin'`), so callers

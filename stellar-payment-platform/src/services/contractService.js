@@ -65,8 +65,6 @@ function summarizeInterfaceArtifact(artifact) {
 
   return summary;
 }
-=======
-
 async function getContractStatus() {
   if (!CONTRACT_ID) {
     throw new Error('CONTRACT_ID environment variable is not set');
@@ -111,8 +109,6 @@ async function getContractStatus() {
     treasury: null,
     interface: summarizeInterfaceArtifact(loadInterfaceArtifact()),
   };
-=======
-
   if (storageMap) {
     for (const mapEntry of storageMap) {
       const keyVal = mapEntry.key();

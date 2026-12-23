@@ -122,25 +122,18 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 // all downstream middleware, handlers and logs can reference the same trace.
 app.use(correlationId);
 
-// #636 — Extract inbound W3C trace context (traceparent/tracestate) before any
-// downstream middleware or handler runs so the request-scoped trace context is
-// available to logging, metrics, persistence and outbound calls. Invalid or
-// missing headers are tolerated and fall back to a freshly generated context;
-// the existing correlation ID behaviour is preserved.
+// Extract inbound trace context before downstream middleware or handlers run.
 app.use((req, res, next) => {
   try {
     const { extractTraceContext } = require("./src/utils/tracing");
-    if (typeof extractTraceContext === "function") {
-      const ctx = extractTraceContext(req.headers || {});
-      if (ctx) {
-        req.traceContext = ctx;
-        if (ctx.traceId) req.traceId = ctx.traceId;
-        if (ctx.spanId) req.spanId = ctx.spanId;
-        if (ctx.traceparent) res.setHeader("traceparent", ctx.traceparent);
-      }
+    const ctx = extractTraceContext(req.headers || {});
+    if (ctx) {
+      req.traceContext = ctx;
+      if (ctx.traceId) req.traceId = ctx.traceId;
+      if (ctx.spanId) req.spanId = ctx.spanId;
+      if (ctx.traceparent) res.setHeader("traceparent", ctx.traceparent);
     }
   } catch (err) {
-    // Tracing must never break request handling.
     logger.warn({ err }, "Failed to extract inbound trace context");
   }
   next();
@@ -1089,4 +1082,503 @@ app.get(
             row = await prisma.user.findFirst({
               where: { address, deletedAt: null },
               select: { username: true },
-              orderBy
+              orderBy: PRIMARY_USERNAME_ORDER,
+            });
+          } catch (error) {
+            if (!shouldFallbackToLocalRegistry(error)) {
+              throw error;
+            }
+            row = await getLocalUserByAddress(address);
+          }
+          return row ? { username: row.username, address } : null;
+        });
+
+        if (!result) {
+          const notFoundError = new Error(
+            "Username not found for this address",
+          );
+          notFoundError.statusCode = 404;
+          return next(notFoundError);
+        }
+
+        return res.json(result);
+      } catch (err) {
+        logger.error(err, "🚨 ACTUAL PRISMA ERROR:");
+
+        const dbError = new Error("Database lookup failed", { cause: err });
+        dbError.statusCode = 500;
+        return next(dbError);
+      }
+    }
+
+    const {
+      limit: cursorLimit,
+      cursor,
+      invalid: invalidCursor,
+    } = parseCursorQuery(req.query);
+    const { page, limit, skip } = parsePagination(req.query);
+    if (invalidCursor) {
+      return next(new ApiError("INVALID_INPUT", "Invalid cursor parameter"));
+    }
+
+    const where = {
+      deletedAt: null,
+      OR: [
+        { username: { contains: search, mode: "insensitive" } },
+        { address: { contains: search, mode: "insensitive" } },
+      ],
+    };
+
+    try {
+      let response = null;
+      try {
+        if (cursor) {
+          // Keyset mode: seek straight past the cursor row instead of skipping
+          // every preceding row, so deep pages cost the same as page one.
+          const candidates = await prisma.user.findMany({
+            where: { AND: [where, keysetWhereDesc(cursor)] },
+            orderBy: [{ createdAt: "desc" }, { username: "desc" }],
+            take: cursorLimit + 1,
+          });
+          const { rows, hasMore, nextCursor } = paginateByKeyset(
+            candidates,
+            cursorLimit,
+          );
+          response = cursorPaginatedResponse(
+            rows.map((user) => ({
+              username: user.username,
+              address: user.address,
+              created_at: user.createdAt.toISOString(),
+            })),
+            { limit: cursorLimit, nextCursor, hasMore },
+          );
+        } else {
+          const [totalCount, rows] = await prisma.$transaction([
+            prisma.user.count({ where }),
+            prisma.user.findMany({
+              where,
+              orderBy: [{ createdAt: "desc" }, { username: "desc" }],
+              skip,
+              take: limit,
+            }),
+          ]);
+
+          response = paginatedResponse(
+            rows.map((user) => ({
+              username: user.username,
+              address: user.address,
+              created_at: user.createdAt.toISOString(),
+            })),
+            totalCount,
+            { page, limit },
+          );
+        }
+      } catch (error) {
+        if (!shouldFallbackToLocalRegistry(error)) {
+          throw error;
+        }
+
+        response = await listLocalUsers(search, page, limit, cursor);
+      }
+
+      return res.json(response);
+    } catch (error) {
+      const dbError = new Error("Database lookup failed", { cause: error });
+      dbError.statusCode = 500;
+      return next(dbError);
+    }
+  },
+);
+
+/**
+ * @openapi
+ * /users:
+ *   get:
+ *     tags:
+ *       - v1
+ *     description: GET /users
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+app.get(
+  "/users",
+  validateSchema({ query: usersQuerySchema }),
+  async (req, res, next) => {
+    const {
+      limit: cursorLimit,
+      cursor,
+      invalid: invalidCursor,
+    } = parseCursorQuery(req.query);
+    const { page, limit, skip } = parsePagination(req.query);
+    if (invalidCursor) {
+      return next(new ApiError("INVALID_INPUT", "Invalid cursor parameter"));
+    }
+    const search = req.query.search ?? null;
+
+    const where = search
+      ? {
+          deletedAt: null,
+          OR: [
+            { username: { contains: search, mode: "insensitive" } },
+            { address: { contains: search, mode: "insensitive" } },
+          ],
+        }
+      : { deletedAt: null };
+
+    try {
+      if (cursor) {
+        // Keyset mode: seek straight past the cursor row instead of skipping
+        // every preceding row, so deep pages cost the same as page one.
+        const candidates = await prisma.user.findMany({
+          where: { AND: [where, keysetWhereDesc(cursor)] },
+          orderBy: [{ createdAt: "desc" }, { username: "desc" }],
+          take: cursorLimit + 1,
+        });
+        const { rows, hasMore, nextCursor } = paginateByKeyset(
+          candidates,
+          cursorLimit,
+        );
+        const data = rows.map((user) => ({
+          username: user.username,
+          address: user.address,
+          created_at: user.createdAt ? user.createdAt.toISOString() : undefined,
+        }));
+        return res.json(
+          cursorPaginatedResponse(data, {
+            limit: cursorLimit,
+            nextCursor,
+            hasMore,
+          }),
+        );
+      }
+
+      const [totalCount, rows] = await prisma.$transaction([
+        prisma.user.count({ where }),
+        prisma.user.findMany({
+          where,
+          orderBy: [{ createdAt: "desc" }, { username: "desc" }],
+          skip,
+          take: limit,
+        }),
+      ]);
+
+      const totalPages = Math.ceil(totalCount / limit);
+      const data = rows.map((user) => ({
+        username: user.username,
+        address: user.address,
+        created_at: user.createdAt ? user.createdAt.toISOString() : undefined,
+      }));
+
+      res.json({
+        data,
+        meta: {
+          total: totalCount,
+          totalCount,
+          page,
+          currentPage: page,
+          limit,
+          totalPages,
+        },
+        totalCount,
+        totalPages,
+        currentPage: page,
+      });
+    } catch (error) {
+      const dbError = new Error("Database error", { cause: error });
+      dbError.statusCode = 500;
+      return next(dbError);
+    }
+  },
+);
+// Request versioning: URI (/api/v1, /api/v2) first, then Accept-Version /
+// API-Version header, defaulting to v1. Routers below then decide routing.
+app.use(apiVersion);
+
+// RFC 8594 deprecation headers: attaches Deprecation/Sunset/Link to endpoints
+// listed in src/config/deprecations.js and logs a server-side warning.
+app.use(deprecationMiddleware());
+
+// v2 first so an explicit /api/v2 request wins over the unversioned fallback.
+app.use("/api/v2", v2Router);
+// Explicit v1 mount, then /api (no version) and the legacy unversioned root
+// both resolve to v1 so existing clients keep working unchanged.
+app.use("/api/v1", v1Router);
+// #492 — Strict rate limiter for auth/login endpoints. These are prime
+// brute-force targets, so they get a much tighter budget than the global
+// limiter. Uses the same Redis-backed store so the limit is shared across
+// all distributed nodes.
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  store: redisClient
+    ? new RedisStore({
+        sendCommand: (...args) => redisClient.sendCommand(args),
+      })
+    : undefined,
+  standardHeaders: true,
+  legacyHeaders: true,
+  message: errorBody(
+    "RATE_LIMITED",
+    "Too many requests, please try again later.",
+  ),
+  keyGenerator: (req) => getClientIp(req, trustedProxyConfig),
+});
+
+app.use("/api", v1Router);
+app.use("/", v1Router);
+// Auth endpoints (email OTP verification) - uses Redis when available
+app.use(
+  "/auth",
+  authLimiter,
+  require("./src/routes/v1/authRoutes")(redisClient),
+);
+
+// API key management endpoints (rotation, invalidation, listing)
+app.use("/auth/api-keys", require("./src/routes/v1/apiKeyRoutes")(redisClient));
+
+// #497 — Expose RSA public key as a JWKS document so external services can
+// verify RS256-signed tokens without sharing a secret.
+
+/**
+ * @openapi
+ * /.well-known/jwks.json:
+ *   get:
+ *     tags:
+ *       - v1
+ *     description: GET /.well-known/jwks.json
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+app.get("/.well-known/jwks.json", (_req, res, next) => {
+  try {
+    const { getJwks } = require("./src/utils/jwt");
+    const jwks = getJwks();
+    res.setHeader("Content-Type", "application/json");
+    // Cache for 1 hour — key rotations are infrequent and consumers should
+    // re-fetch on verification failure anyway.
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.json(jwks);
+  } catch (err) {
+    logger.warn({ err }, "JWKS endpoint: JWT_PUBLIC_KEY is not configured");
+    return next(
+      new ApiError(
+        "SERVICE_UNAVAILABLE",
+        "JWKS not available: public key not configured.",
+        { cause: err, retryable: false },
+      ),
+    );
+  }
+});
+
+/**
+ * @openapi
+ * /.well-known/stellar.toml:
+ *   get:
+ *     tags:
+ *       - v1
+ *     description: GET /.well-known/stellar.toml
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+app.get("/.well-known/stellar.toml", (_req, res) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "text/plain");
+  res.send(
+    `FEDERATION_SERVER="${process.env.FEDERATION_SERVER_URL || `https://${process.env.STELLAR_TAG_DOMAIN}/federation`}"\n`,
+  );
+});
+
+/**
+ * @openapi
+ * /api/v1/time:
+ *   get:
+ *     tags:
+ *       - v1
+ *     description: GET /api/v1/time
+ *     responses:
+ *       200:
+ *         description: Success
+ */
+app.get("/api/v1/time", (_req, res) => {
+  res.status(200).json({ time: new Date().toISOString() });
+});
+
+app.use(require("./src/routes/v1/healthRoutes")(redisClient));
+
+// #295 — Report 5xx errors to Sentry (via defaultShouldHandleError) before
+// they reach our own JSON error handler below.
+if (process.env.SENTRY_DSN) {
+  Sentry.setupExpressErrorHandler(app);
+}
+
+// Unmatched routes and every error share the standard envelope.
+app.use(notFoundHandler);
+app.use(buildErrorHandler(isPrismaConnectionError));
+
+const SHUTDOWN_TIMEOUT_MS =
+  parseInt(process.env.SHUTDOWN_TIMEOUT_MS, 10) || 10_000;
+
+// #380 — Single idempotent shutdown coordinator. Repeated SIGTERM/SIGINT
+// signals (or a signal racing a forced exit) are no-ops because the whole
+// routine is guarded by one memoised promise.
+let shutdownPromise = null;
+
+const gracefulShutdown = (
+  server,
+  prismaClient,
+  signal,
+  redis = null,
+  { timeoutMs = SHUTDOWN_TIMEOUT_MS } = {},
+) => {
+  if (shutdownPromise) {
+    logger.info(`Received ${signal} while already shutting down; ignoring.`);
+    return shutdownPromise;
+  }
+
+  shutdownPromise = (async () => {
+    logger.info(`\nReceived ${signal}. Shutting down gracefully...`);
+
+    // 1. Flip readiness so health checks report draining and load balancers
+    //    stop routing new traffic to this instance.
+    setShuttingDown(true);
+
+    // 2. Stop accepting new HTTP connections and let in-flight requests drain.
+    const closeServer = new Promise((resolve) => {
+      if (!server || typeof server.close !== "function") return resolve();
+      server.close(() => resolve());
+      // Also drop idle keep-alive sockets so close() can complete promptly.
+      if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
+    });
+
+    // 3. Abort new background scheduling and stop the pool monitor so it
+    //    doesn't produce misleading warnings during the shutdown window.
+    try {
+      poolMonitor.stop();
+    } catch (err) {
+      logger.error(err, "Error stopping pool monitor during shutdown:");
+    }
+
+    // 4. Await bounded in-flight work under a single deadline.
+    let deadlineTimer;
+    const deadline = new Promise((resolve) => {
+      deadlineTimer = setTimeout(() => {
+        logger.error(
+          `Graceful shutdown timed out after ${timeoutMs / 1000}s, forcing exit.`,
+        );
+        resolve("timeout");
+      }, timeoutMs);
+      if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+    });
+
+    const outcome = await Promise.race([
+      closeServer.then(() => "drained"),
+      deadline,
+    ]);
+
+    // 5. Close resources in order: webhook worker/queue, Redis, then Prisma.
+    try {
+      const { closeWebhookWorker } = require("./src/webhooks/worker");
+      if (typeof closeWebhookWorker === "function") {
+        await closeWebhookWorker();
+      }
+    } catch (err) {
+      logger.error(err, "Error closing webhook worker during shutdown:");
+    }
+
+    if (redis) {
+      try {
+        await redis.quit();
+      } catch (err) {
+        logger.error(err, "Error disconnecting Redis during shutdown:");
+      }
+    }
+
+    try {
+      await prismaClient.$disconnect();
+    } catch (err) {
+      logger.error(err, "Error disconnecting Prisma during shutdown:");
+    }
+
+    clearTimeout(deadlineTimer);
+    return outcome;
+  })();
+
+  return shutdownPromise;
+};
+
+if (require.main === module) {
+  const {
+    checkMigrations,
+    enforceMigrationPolicy,
+  } = require("./src/migrate-check");
+
+  const startServer = () => {
+    const server = app.listen(PORT, "0.0.0.0", () => {
+      logger.info(`Server successfully initialized on port ${PORT}`);
+    });
+
+    server.on("error", (e) => {
+      if (e.code === "EADDRINUSE") {
+        logger.error(
+          e,
+          `Port ${PORT} is in use, forcing shutdown so Railway can restart cleanly.`,
+        );
+        process.exit(1);
+      }
+    });
+
+    const onSignal = (sig) => {
+      gracefulShutdown(server, prisma, sig, redisClient)
+        .then((outcome) => {
+          process.exit(outcome === "timeout" ? 1 : 0);
+        })
+        .catch((err) => {
+          logger.error(err, "Unexpected error during graceful shutdown:");
+          process.exit(1);
+        });
+    };
+    process.on("SIGTERM", onSignal);
+    process.on("SIGINT", onSignal);
+  };
+
+  // Verify the database is not out of sync with the Prisma migrations before
+  // binding a port, so schema drift surfaces as a clear startup error instead
+  // of a cryptic failure on the first query. In strict mode this exits
+  // (non-zero) when migrations are pending; in permissive mode it warns and
+  // continues. The server only boots once the result is known.
+  checkMigrations()
+    .then((result) => {
+      const { shouldExit } = enforceMigrationPolicy(result);
+      if (shouldExit) {
+        logger.error(
+          "[migrate-check] Aborting startup: database migrations are not applied.",
+        );
+        process.exit(1);
+      }
+      startServer();
+    })
+    .catch((err) => {
+      // Unexpected failure running the check itself — refuse to start deceptively
+      // healthy when we couldn't validate schema parity.
+      logger.error(
+        err,
+        "[migrate-check] Failed to verify migration status at startup.",
+      );
+      process.exit(1);
+    });
+}
+
+module.exports = {
+  app,
+  gracefulShutdown,
+  rejectNestedObjects,
+  validateMemo,
+  isShuttingDown: () => shutdownPromise !== null,
+  trustedProxyConfig,
+  getClientIp: (req) => getClientIp(req, trustedProxyConfig),
+};

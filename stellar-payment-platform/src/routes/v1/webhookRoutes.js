@@ -10,15 +10,13 @@ const { idempotencyMiddleware } = require('../../../middleware/idempotency');
 const { authenticateUsernameOwner } = require('../../services/ownershipService');
 const { ACTIVITY_ACTIONS, recordActivity } = require('../../services/activityService');
 const { ApiError, errorBody } = require('../../errors');
-const { validateWebhookDestination } = require('../../services/webhookDestinationGuard');
-=======
 
 module.exports = (redisClient) => {
   const router = express.Router();
 
   // ── Idempotency protection for mutating webhook routes (POST /webhooks and
   // DELETE /webhooks/:id). Duplicate requests within 24h return the cached
- 2xx response. Read-only GET /webhooks is ignored. ────────────────────────
+  // 2xx response. Read-only GET /webhooks is ignored. ────────────────────────
   router.use(idempotencyMiddleware(redisClient));
 
 
